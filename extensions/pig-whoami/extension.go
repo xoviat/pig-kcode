@@ -24,10 +24,20 @@ func Extension() *sdk.Extension {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{
+			result := map[string]any{
 				"model": model,
 				"tier":  cfg.tierFor(model),
-			}, nil
+			}
+			// The host decodes a tool reply into its AgentToolResult, whose
+			// text lives under "content"; a bare map marshals with no
+			// "content" field and reaches the model as an empty result. So
+			// send the JSON as Content text and keep the object itself as
+			// StructuredContent for programmatic callers.
+			data, err := json.Marshal(result)
+			if err != nil {
+				return nil, fmt.Errorf("pig-whoami: marshal model_info result: %w", err)
+			}
+			return sdk.ToolResult{Content: string(data), StructuredContent: result}, nil
 		})
 
 	return e
