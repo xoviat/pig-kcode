@@ -70,11 +70,11 @@ break a session.
 
 | Trigger | Action |
 |---|---|
-| `session_start` | arm the mechanism; warn once when this OS has no backend; try to subscribe to pig-bg-tasks' task-busy notifications for this session |
+| `session_start` | arm the mechanism; warn once when this OS has no backend; subscribe to pig-bg-tasks' status event bus for this session |
 | `agent_start` | add the run as a hold reason: block idle system suspend (and display, if enabled) |
 | `agent_settled` | drop that reason (a run settles on abort and error too) |
-| `task-busy busy=true` (subscription) | add pig-bg-tasks' busy state as a second hold reason |
-| `task-busy busy=false`, or the link closes | drop that reason; the run's reason is untouched |
+| `pig-bg-tasks:status busy=true` (subscription) | add pig-bg-tasks' busy state as a second hold reason |
+| `pig-bg-tasks:status busy=false`, or no status within 30 s of a probe | drop that reason; the run's reason is untouched |
 | last reason down | release after a 30-second grace; a reason coming back inside the window cancels the release |
 | `session_shutdown`, `/reload` | stop the subscription, clear every reason (immediately — no grace), and join the owner goroutine |
 | process exit | the OS clears it: Windows drops the thread's state, macOS/Linux children watch the extension's pid and exit with it |
@@ -93,41 +93,55 @@ left to protect.
 
 ## pig-bg-tasks busy-watch
 
-The background-task reason comes from the pig-bg-tasks plugin's link socket,
-and **the subscription itself is the detection** — pig-pwr never inspects
-installs or version numbers:
+The background-task reason comes from the pig-bg-tasks plugin's **status
+event bus** — the `pi.events` channels that replaced its link socket's
+`watch-tasks` operation — and **the subscription itself is the
+detection**, exactly as the link's was: pig-pwr never inspects installs or
+version numbers.
 
-1. At `session_start` it derives this session's socket the way the plugin does
-   (`<os temp dir>/pig-sandbox-<safe session id>.sock`, or the plugin's
-   salted-hash `p<hash>` fallback when that readable name would overrun the
-   platform's socket-address cap — pig-bg-tasks ≥ 0.3.7) and dials it for up to
-   30 s — the plugin starts its listener inside its own `session_start`, whose
-   order relative to pig-pwr's is the host's to choose.
-2. It sends `{"v":1,"op":"watch-tasks"}` and reads the ack. An `ok:true`
-   reply (carrying the current busy snapshot) means the plugin is installed
-   and its version supports the subscription, so pig-pwr proceeds: the
-   the machine immediately, and every following `{"event":"task-busy"}` frame
-   adds or drops the reason.
-3. Anything else means no background-task hold and nothing else changes: no
-   socket (plugin not installed, link down) after the dial window, a refusal
-   such as `unknown op "watch-tasks"` (plugin older than 0.3.5), or a
-   malformed ack. The reason is written to the extension log the host keeps
-   (`PIG_EXT_LOG`) — never stderr, which the host forwards onto the terminal
-   the TUI is drawn on — the run's hold is unaffected, and pig-pwr stays
-   exactly as it was before.
-4. A closed subscription (session end, plugin reload) drops the reason: a
-   busy state nobody can retract must not keep the machine up.
+Two channels carry it, named after the plugin that owns them (one bus is
+shared by every extension of the session):
 
-`internal/bgtasks` speaks that wire; its tests cover the handshake against a
-real AF_UNIX server, and the refusal path was exercised against a live
-0.3.4 link. Against a real 0.3.5 session:
+| Channel | Direction | Carries |
+|---|---|---|
+| `pig-bg-tasks:status` | pig-bg-tasks → pig-pwr | busy-state flips, the session's initial status, and the answer to a request |
+| `pig-bg-tasks:status.request` | pig-pwr → pig-bg-tasks | "what is the status now?" |
 
-```bash
-PIG_PWR_LIVE_LINK=1 go test -run TestLiveLink -v ./internal/bgtasks
-# SUBSCRIBED pig-sandbox-<id>.sock busy=false
-# EVENT pig-sandbox-<id>.sock busy=true     # a task started
-# EVENT pig-sandbox-<id>.sock busy=false    # it finished
-```
+1. At `session_start` pig-pwr subscribes to `pig-bg-tasks:status` and
+   waits one interval — 500 ms — before asking anything: pig-bg-tasks
+   emits a status of its own from its own `session_start`
+   (`cause:"session-start"`), so in the common case it speaks first. A
+   request can only be answered *as another event* (the bus is
+   fire-and-forget: an emit returns no value), so from then on pig-pwr
+   emits `pig-bg-tasks:status.request` every 500 ms for up to 30 s — the
+   order of the two `session_start`s is the host's to choose, and a plugin
+   that starts later is caught by the retries.
+2. The first status to arrive is the snapshot: a task already running
+   counts from that moment, and every status after it adds or drops the
+   reason. A status also proves the plugin is there — it answers the
+   keepalive below.
+3. Nothing arriving within the window means no background-task hold and
+   nothing else changes: no plugin in this session, or one too old for the
+   status event bus (pig-bg-tasks < 0.4.0). The reason is written to the
+   extension log the host keeps (`PIG_EXT_LOG`) — never stderr, which the
+   host forwards onto the terminal the TUI is drawn on — the run's hold is
+   unaffected, and pig-pwr stays exactly as it was before.
+4. A fire-and-forget bus has no disconnect to notice: an emit with no
+   listener does nothing and reports nothing, so there is no EOF like the
+   link's to end the subscription on. While the hold is up pig-pwr proves
+   the plugin is still there instead — **10 minutes without a status costs
+   another request, and 30 seconds without an answer releases the hold**;
+   any status received resets both. A busy state nobody can retract must
+   not keep the machine up, and a status that arrives later takes the
+   reason again, so a plugin that comes back is not missed.
+
+`internal/bgtasks` speaks that protocol behind a `Bus` interface the
+extension adapts from the SDK, so its tests drive the handshake, the
+keepalive and the release against a fake bus without a host. To watch it
+against a real session, load the extension with pig-bg-tasks installed and
+start a background task: the `⚡` footer line appears while it runs and
+clears 30 s after the last one ends; without the plugin the extension log
+records `pig-bg-tasks busy-watch inactive:` and why.
 
 ## What it does not do
 
@@ -141,7 +155,7 @@ PIG_PWR_LIVE_LINK=1 go test -run TestLiveLink -v ./internal/bgtasks
 ## Development
 
 ```bash
-npm test                                  # keeper/reasons/link tests (offline)
+npm test                                  # keeper/reasons/bus tests (offline)
 npm run vet
 go -C extensions/pig-pwr vet ./internal/...          # same as npm run vet
 
@@ -160,7 +174,7 @@ Layout:
 package.json                      # npm Package: keyword pig-package, pi.extensions
 extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
   extension.go                    # factory: event wiring, combined hold, status
-  taskwatch.go                    # pig-bg-tasks task-busy subscription + reader
+  taskwatch.go                    # pig-bg-tasks status subscription + reader, SDK bus adapter
   internal/awake/                 # platform backends + keeper goroutine
     keeper.go                     # the one goroutine that may touch the OS
     engine.go                     # arm/acquire/release/stop, fail-soft
@@ -172,10 +186,9 @@ extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
     awake_test.go                 # call-sequence tests with a fake backend
     reasons_test.go               # reason-combination contract
   internal/diag/                  # diagnostics → extension log (PIG_EXT_LOG), never stderr
-  internal/bgtasks/               # the pig-bg-tasks link subscription client
-    bgtasks.go                    # endpoint derivation, handshake, event stream
-    bgtasks_test.go               # fake link server: ack, flips, refusal, absence
-    live_test.go                  # manual probe of a real session (opt-in)
+  internal/bgtasks/               # the pig-bg-tasks status-bus subscription client
+    bgtasks.go                    # request/reply handshake, status stream, liveness probes
+    bgtasks_test.go               # fake bus: handshake, keepalive, release, refusal, absence
 ```
 
 ## Publish

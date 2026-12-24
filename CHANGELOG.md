@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.0] - 2026-12-24
+
+- **Background-task holds move from pig-bg-tasks' link to its status event
+bus** (plugin ≥ 0.4.0): the plugin deprecated `op:"watch-tasks"` in favour
+of `pi.events`, and `internal/bgtasks` now speaks that instead of the
+AF_UNIX wire — no endpoint derivation (readable `pig-sandbox-*.sock`,
+salted-hash `p<hash>` fallback), no JSON-per-line protocol, no dialing a
+socket that may never appear. At `session_start` the watch subscribes to
+`pig-bg-tasks:status`, waits 500 ms for the status the plugin emits from
+its own `session_start` — so a plugin that is already running is taken
+over without a single request — and only then emits
+`pig-bg-tasks:status.request`, repeating it every 500 ms for up to 30 s.
+The bus is fire-and-forget, so **the first status to arrive is the
+snapshot**: a task already running counts from that moment. Detection is still the subscription: a session without
+the plugin (or with one too old for the bus) hears nothing, the watch goes
+inactive with one line in the extension log, and only the run's hold
+applies. No install or version inspection anywhere, as before.
+- **A keepalive replaces the link's EOF**: a fire-and-forget bus reports no
+disconnect — an emit with no listener does nothing and reports nothing —
+so while the hold is up the watch asks for the status **10 minutes** after
+the last one and **releases the hold 30 seconds** later if nothing has
+arrived since. Any status resets both, a status that arrives later takes
+the hold again (a plugin that comes back is not missed), and nothing is
+asked while the hold is down.
+- The subscription client now sits behind a `Bus` interface the extension
+adapts from the SDK, so its tests drive a fake bus — handshake retries,
+refusal, absence, stop during the handshake, payloads that are not
+statuses, the coalescing that keeps a listener from ever blocking the
+plugin's emitter thread, the keepalive and the release — with no host and
+no socket. The opt-in AF_UNIX live probe went with the link it probed.
+
 ## [0.2.3] - 2026-12-17
 
 - **Thirty-second release grace for the last hold reason**: when every reason

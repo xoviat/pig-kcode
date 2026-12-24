@@ -5,12 +5,12 @@
 // The lifecycle contract:
 //
 //	session_start     arm the mechanism, warn once when this OS has no
-//	                  backend, and try to subscribe to pig-bg-tasks'
-//	                  task-busy notifications for this session
+//	                  backend, and subscribe to pig-bg-tasks' status bus
 //	agent_start       add the run as a hold reason
 //	agent_settled     drop it (runs settle on abort and error too)
-//	task-busy true    add pig-bg-tasks' busy state as a hold reason
-//	task-busy false   drop it; a vanished link drops it too
+//	status busy=true  add pig-bg-tasks' busy state as a hold reason
+//	status busy=false drop it; a status that never answers a probe drops
+//	                  it too
 //	session_shutdown  stop the subscription, clear every reason, join the
 //	                  owner goroutine
 //
@@ -78,12 +78,11 @@ func Extension() *sdk.Extension {
 		}
 		diag.Logf("armed with %s", engine.Platform())
 		// The pig-bg-tasks busy-watch. Detecting the plugin is the
-		// subscription itself: no link socket (not installed) or a refused
-		// op (too old for watch-tasks) leaves this watch inactive and the
-		// agent-run reason alone. Nothing else inspects installs or versions.
-		if sessionID, err := ctx.GetSessionID(); err == nil && sessionID != "" {
-			watcher.Store(startTaskWatch(ctx, sessionID, reasons.Load()))
-		}
+		// subscription itself: no status ever arrives (plugin absent, or
+		// too old for the status event bus) leaves this watch inactive and
+		// the agent-run reason alone. Nothing else inspects installs or
+		// versions.
+		watcher.Store(startTaskWatch(ext, ctx, reasons.Load()))
 		return nil, nil
 	})
 

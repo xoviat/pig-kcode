@@ -1,346 +1,552 @@
 package bgtasks
 
 import (
-	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// fakeLink is a stand-in for pig-bg-tasks' link server: it listens on a
-// real AF_UNIX socket and lets each test decide what to answer.
-type fakeLink struct {
-	path string
-
-	mu       sync.Mutex
-	requests []string
+// fakeBus is the event bus a test drives by hand: listeners it pushes to,
+// a record of every emit, and a hook that answers a request the way
+// pig-bg-tasks does — from inside the emit, as its emitter thread does.
+type fakeBus struct {
+	mu        sync.Mutex
+	listeners []*fakeListener
+	emits     []string
+	// firstEmit is when the first emit happened, for the test that proves
+	// the handshake waits an interval before asking.
+	firstEmit time.Time
+	onErr     error
+	// answer, when set, runs inside Emit: the seam a test uses to reply
+	// on the status channel exactly when a request goes out.
+	answer func(channel string, data any)
 }
 
-// newFakeLink listens on a fresh socket and serves every connection with
-// handle, which owns writing the reply (and may stream events after it).
-// The directory is deliberately short: a Windows AF_UNIX address is
-// capped near 108 bytes, and t.TempDir()'s test-name path can exceed it.
-func newFakeLink(t *testing.T, handle func(conn net.Conn, request string)) *fakeLink {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "ppw")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	path := filepath.Join(dir, "pig-sandbox-test.sock")
-	listener, err := net.Listen("unix", path)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		t.Fatalf("listen %s: %v", path, err)
-	}
-	t.Cleanup(func() {
-		_ = listener.Close()
-		_ = os.RemoveAll(dir)
-	})
+type fakeListener struct {
+	channel string
+	handler func(any)
+	off     bool
+}
 
-	link := &fakeLink{path: path}
+func (b *fakeBus) On(channel string, handler func(any)) (func(), error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.onErr != nil {
+		return func() {}, b.onErr
+	}
+	l := &fakeListener{channel: channel, handler: handler}
+	b.listeners = append(b.listeners, l)
+	return func() {
+		b.mu.Lock()
+		l.off = true
+		b.mu.Unlock()
+	}, nil
+}
+
+func (b *fakeBus) Emit(channel string, data any) error {
+	b.mu.Lock()
+	b.emits = append(b.emits, channel)
+	if b.firstEmit.IsZero() {
+		b.firstEmit = time.Now()
+	}
+	answer := b.answer
+	live := b.liveLocked(channel)
+	b.mu.Unlock()
+	if answer != nil {
+		answer(channel, data)
+	}
+	for _, handler := range live {
+		handler(data)
+	}
+	return nil
+}
+
+// deliver pushes one payload to the listeners of channel, the way the host
+// does when an extension emits. The answer hook must not run here: a test
+// answers a request from inside Emit, never from inside its own delivery.
+func (b *fakeBus) deliver(channel string, data any) {
+	b.mu.Lock()
+	live := b.liveLocked(channel)
+	b.mu.Unlock()
+	for _, handler := range live {
+		handler(data)
+	}
+}
+
+// liveLocked is the still-subscribed listeners of channel. Callers hold
+// b.mu.
+func (b *fakeBus) liveLocked(channel string) []func(any) {
+	var live []func(any)
+	for _, l := range b.listeners {
+		if !l.off && l.channel == channel {
+			live = append(live, l.handler)
+		}
+	}
+	return live
+}
+
+func (b *fakeBus) count(channel string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, emitted := range b.emits {
+		if emitted == channel {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *fakeBus) unsubscribed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, l := range b.listeners {
+		if !l.off {
+			return false
+		}
+	}
+	return len(b.listeners) > 0
+}
+
+// payload is one pig-bg-tasks status, in the shape the host decodes for a
+// listener: numbers arrive as float64, exactly as a JSON value would.
+func payload(busy bool, cause string) map[string]any {
+	running := 0.0
+	if busy {
+		running = 1
+	}
+	return map[string]any{
+		"event":   "status",
+		"busy":    busy,
+		"running": running,
+		"session": "session-1",
+		"cause":   cause,
+		"ts":      "2026-12-17T12:00:00Z",
+	}
+}
+
+// delivery is one answer of [Watch.Next].
+type delivery struct {
+	busy bool
+	ok   bool
+}
+
+// reader drains a watch into a channel the test selects on: one reader
+// per watch, so no delivery is ever stolen by a second consumer.
+func reader(w *Watch) <-chan delivery {
+	ch := make(chan delivery, 64)
 	go func() {
 		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return // listener closed at test end
+			busy, ok := w.Next()
+			ch <- delivery{busy: busy, ok: ok}
+			if !ok {
+				return
 			}
-			go func() {
-				defer conn.Close()
-				line, err := bufio.NewReader(conn).ReadString('\n')
-				if err != nil {
-					return
-				}
-				link.mu.Lock()
-				link.requests = append(link.requests, strings.TrimSpace(line))
-				link.mu.Unlock()
-				handle(conn, strings.TrimSpace(line))
-			}()
 		}
 	}()
-	return link
+	return ch
 }
 
-func (l *fakeLink) recordedRequests() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]string(nil), l.requests...)
-}
-
-// fast is a Subscribe option set that keeps the tests quick.
-func fast(stop <-chan struct{}) Options {
-	return Options{
-		DialWindow:   2 * time.Second,
-		DialInterval: 10 * time.Millisecond,
-		AckTimeout:   2 * time.Second,
-		Stop:         stop,
+func nextStatus(t *testing.T, ch <-chan delivery, within time.Duration) delivery {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(within):
+		t.Fatalf("no status within %s", within)
+		return delivery{}
 	}
 }
 
-// TestSubscribeStreamsFlips is the whole contract: the ack snapshots the
-// state, every flip arrives on the same connection, and a closed link
-// ends the subscription with ok=false instead of a hang.
-func TestSubscribeStreamsFlips(t *testing.T) {
-	link := newFakeLink(t, func(conn net.Conn, request string) {
-		if _, err := conn.Write([]byte(`{"v":1,"ok":true,"busy":false}` + "\n")); err != nil {
+// expectSilence fails if the watch reports anything at all within d: a
+// status, or the end of the subscription.
+func expectSilence(t *testing.T, ch <-chan delivery, d time.Duration) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if !got.ok {
+			t.Fatalf("the subscription ended, want it to keep listening")
+		}
+		t.Fatalf("an unexpected status arrived (busy=%v), want none within %s", got.busy, d)
+	case <-time.After(d):
+	}
+}
+
+// waitForBusy reads deliveries until one reports want (the newest state
+// wins a backlog, but the reader may hand over an older one first).
+func waitForBusy(t *testing.T, ch <-chan delivery, want bool, within time.Duration) {
+	t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case got := <-ch:
+			if !got.ok {
+				t.Fatalf("the subscription ended while waiting for busy=%v", want)
+			}
+			if got.busy == want {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no busy=%v status within %s", want, within)
+		}
+	}
+}
+
+// answeringBus replies to the first request only — the handshake — and
+// then goes quiet, which is what a plugin that disappears looks like.
+func answeringBus(once bool) *fakeBus {
+	b := &fakeBus{}
+	b.answer = func(channel string, data any) {
+		if channel != RequestChannel {
 			return
 		}
-		conn.Write([]byte(`{"v":1,"event":"task-busy","busy":true}` + "\n"))
-		conn.Write([]byte(`{"v":1,"event":"task-busy","busy":false}` + "\n"))
-		// Returning closes the connection: the subscription ends exactly
-		// the way a stopping link ends it.
-	})
+		if !once || b.count(RequestChannel) == 1 {
+			b.deliver(StatusChannel, payload(true, "request"))
+		}
+	}
+	return b
+}
 
-	watch, err := Subscribe(link.path, fast(nil))
+func handshake(t *testing.T, b *fakeBus, opts Options) *Watch {
+	t.Helper()
+	if opts.WaitWindow == 0 {
+		opts.WaitWindow = 2 * time.Second
+	}
+	if opts.RequestInterval == 0 {
+		opts.RequestInterval = 5 * time.Millisecond
+	}
+	w, err := Subscribe(b, opts)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer watch.Close()
-
-	if watch.Busy {
-		t.Fatal("ack busy = true, want the snapshot false")
-	}
-	requests := link.recordedRequests()
-	if len(requests) != 1 || requests[0] != `{"v":1,"op":"watch-tasks"}` {
-		t.Fatalf("requests = %q, want one watch-tasks request", requests)
-	}
-
-	if busy, ok := watch.Next(); !ok || !busy {
-		t.Fatalf("first flip = (%v, %v), want (true, true)", busy, ok)
-	}
-	if busy, ok := watch.Next(); !ok || busy {
-		t.Fatalf("second flip = (%v, %v), want (false, true)", busy, ok)
-	}
-
-	// The link closes the connection: the subscription is over, and the
-	// caller learns it instead of waiting for a flip that cannot come.
-	if _, ok := watch.Next(); ok {
-		t.Fatal("Next after the link closed = ok, want false")
-	}
+	t.Cleanup(func() { _ = w.Close() })
+	return w
 }
 
-// TestSubscribeAckSnapshotBusy: a task already running at subscribe time
-// is in the ack, so the caller holds from the first moment.
-func TestSubscribeAckSnapshotBusy(t *testing.T) {
-	link := newFakeLink(t, func(conn net.Conn, _ string) {
-		conn.Write([]byte(`{"v":1,"ok":true,"busy":true}` + "\n"))
+// pig-bg-tasks emits a status of its own from its session_start
+// (`cause:"session-start"`), so a plugin that is already running is taken
+// over without a single request.
+func TestThePluginsOwnSessionStartStatusIsTakenWithoutAsking(t *testing.T) {
+	b := &fakeBus{}
+	go func() {
+		time.Sleep(5 * time.Millisecond) // the plugin's session_start, after ours
+		b.deliver(StatusChannel, payload(false, "session-start"))
+	}()
+	w, err := Subscribe(b, Options{
+		WaitWindow:      2 * time.Second,
+		RequestInterval: time.Second,
 	})
-
-	watch, err := Subscribe(link.path, fast(nil))
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer watch.Close()
-	if !watch.Busy {
-		t.Fatal("ack busy = false, want true")
+	t.Cleanup(func() { _ = w.Close() })
+	if w.Busy {
+		t.Fatal("the snapshot is the status that arrived: busy=false")
+	}
+	if n := b.count(RequestChannel); n != 0 {
+		t.Fatalf("asked %d times although the plugin spoke first", n)
 	}
 }
 
-// TestSubscribeRefusedIsReported: a plugin too old for `watch-tasks`
-// answers `unknown op` — the failure must surface so the caller knows the
-// plugin exists but does not support the subscription.
-func TestSubscribeRefusedIsReported(t *testing.T) {
-	link := newFakeLink(t, func(conn net.Conn, _ string) {
-		conn.Write([]byte(`{"v":1,"ok":false,"error":"unknown op \"watch-tasks\""}` + "\n"))
+// The plugin may be starting its session right now, so the first request
+// waits a full interval rather than being fired into the silence.
+func TestTheFirstRequestWaitsAnInterval(t *testing.T) {
+	b := &fakeBus{}
+	started := time.Now()
+	_, err := Subscribe(b, Options{
+		WaitWindow:      600 * time.Millisecond,
+		RequestInterval: 150 * time.Millisecond,
 	})
-
-	watch, err := Subscribe(link.path, fast(nil))
-	if watch != nil {
-		watch.Close()
-		t.Fatal("Subscribe returned a watch, want nil")
+	if !errors.Is(err, ErrNoStatus) {
+		t.Fatalf("want ErrNoStatus, got %v", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), `unknown op "watch-tasks"`) {
-		t.Fatalf("err = %v, want the server's refusal", err)
+	if b.firstEmit.IsZero() {
+		t.Fatal("no request went out at all")
+	}
+	if delay := b.firstEmit.Sub(started); delay < 100*time.Millisecond {
+		t.Fatalf("the first request went out after %s, want it to wait the interval", delay)
 	}
 }
 
-// TestSubscribeMalformedAckIsReported: anything that is not the ack shape
-// is an error, never a silently successful subscription.
-func TestSubscribeMalformedAckIsReported(t *testing.T) {
-	link := newFakeLink(t, func(conn net.Conn, _ string) {
-		conn.Write([]byte("this is not JSON\n"))
+// The handshake's status is the snapshot — a task already running counts
+// from the first moment — and every status after it is delivered.
+func TestSubscribeSnapshotsTheFirstStatusAndStreamsTheRest(t *testing.T) {
+	b := answeringBus(true)
+	w := handshake(t, b, Options{})
+	if !w.Busy {
+		t.Fatal("the first status is the snapshot: busy=true")
+	}
+	if n := b.count(RequestChannel); n != 1 {
+		t.Fatalf("the handshake asked %d times, want 1 (the first reply settles it)", n)
+	}
+
+	ch := reader(w)
+	b.deliver(StatusChannel, payload(false, "flip"))
+	if got := nextStatus(t, ch, time.Second); !got.ok || got.busy {
+		t.Fatalf("flip → busy=false, got ok=%v busy=%v", got.ok, got.busy)
+	}
+	b.deliver(StatusChannel, payload(true, "flip"))
+	if got := nextStatus(t, ch, time.Second); !got.ok || !got.busy {
+		t.Fatalf("flip → busy=true, got ok=%v busy=%v", got.ok, got.busy)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := nextStatus(t, ch, time.Second); got.ok {
+		t.Fatal("a closed watch reports the end of the subscription")
+	}
+	if !b.unsubscribed() {
+		t.Fatal("Close unsubscribes: the host must stop dispatching")
+	}
+	// Closing again is harmless — Stop and the reader both try.
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// The plugin arms its bus inside its own session_start, whose order
+// relative to this extension's the host chooses, so the handshake asks
+// again rather than giving up on the first silence.
+func TestSubscribeAsksAgainUntilAStatusArrives(t *testing.T) {
+	b := &fakeBus{}
+	b.answer = func(channel string, data any) {
+		if channel == RequestChannel && b.count(RequestChannel) >= 3 {
+			b.deliver(StatusChannel, payload(false, "request"))
+		}
+	}
+	w := handshake(t, b, Options{})
+	if w.Busy {
+		t.Fatal("the late reply is the snapshot: busy=false")
+	}
+	if n := b.count(RequestChannel); n < 3 {
+		t.Fatalf("asked %d times, want at least 3", n)
+	}
+}
+
+// A session without pig-bg-tasks: nobody is on the request channel and
+// nothing is ever emitted on the status channel. The subscription is the
+// capability probe, so this failure is the feature-gate.
+func TestSubscribeReportsAnAbsentPlugin(t *testing.T) {
+	b := &fakeBus{}
+	w, err := Subscribe(b, Options{
+		WaitWindow:      60 * time.Millisecond,
+		RequestInterval: 10 * time.Millisecond,
 	})
-
-	if _, err := Subscribe(link.path, fast(nil)); err == nil || !strings.Contains(err.Error(), "malformed ack") {
-		t.Fatalf("err = %v, want a malformed-ack error", err)
+	if w != nil {
+		t.Fatal("no watch for a session with no plugin")
+	}
+	if !errors.Is(err, ErrNoStatus) {
+		t.Fatalf("want ErrNoStatus, got %v", err)
+	}
+	if n := b.count(RequestChannel); n < 2 {
+		t.Fatalf("asked %d times within the wait window, want the requests retried", n)
+	}
+	if !b.unsubscribed() {
+		t.Fatal("nothing stays subscribed after a failed handshake")
 	}
 }
 
-// TestSubscribeWithoutPluginGivesUp: no socket (pig-bg-tasks not
-// installed) means no subscription, after roughly the dial window — the
-// detection failure this feature relies on.
-func TestSubscribeWithoutPluginGivesUp(t *testing.T) {
-	endpoint := filepath.Join(t.TempDir(), "pig-sandbox-absent.sock")
-	start := time.Now()
-	_, err := Subscribe(endpoint, Options{
-		DialWindow:   200 * time.Millisecond,
-		DialInterval: 20 * time.Millisecond,
+// A plugin too old for the status bus answers the same way: no status,
+// ever. The registration failure is the third way the attempt fails.
+func TestSubscribeReportsARefusedListener(t *testing.T) {
+	b := &fakeBus{onErr: errors.New("host refused the listener")}
+	w, err := Subscribe(b, Options{WaitWindow: 2 * time.Second})
+	if w != nil {
+		t.Fatal("no watch when the listener was refused")
+	}
+	if err == nil || !strings.Contains(err.Error(), "host refused") {
+		t.Fatalf("the refusal is reported, got %v", err)
+	}
+	if n := b.count(RequestChannel); n != 0 {
+		t.Fatalf("asked %d times with nothing subscribed to hear the answer", n)
+	}
+}
+
+// Stop during the handshake abandons it with ErrStopped — the caller
+// asked for this, so it is not a failure — and leaves nothing behind.
+func TestSubscribeStopsWhenAsked(t *testing.T) {
+	for _, when := range []string{"before", "during"} {
+		t.Run(when, func(t *testing.T) {
+			b := &fakeBus{}
+			stop := make(chan struct{})
+			if when == "before" {
+				close(stop)
+			} else {
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					close(stop)
+				}()
+			}
+			w, err := Subscribe(b, Options{
+				Stop:           stop,
+				WaitWindow:     2 * time.Second,
+				RequestInterval: 5 * time.Millisecond,
+			})
+			if w != nil {
+				t.Fatal("no watch for an abandoned attempt")
+			}
+			if !errors.Is(err, ErrStopped) {
+				t.Fatalf("want ErrStopped, got %v", err)
+			}
+			if !b.unsubscribed() {
+				t.Fatal("nothing stays subscribed after Stop")
+			}
+		})
+	}
+}
+
+// The host runs listeners in order and one that does not return blocks its
+// emitter — pig-bg-tasks' emitter thread is what every other extension's
+// statuses arrive on. A backlog of statuses must therefore never make the
+// listener wait, and the reader must end up with the newest state.
+func TestTheListenerNeverWaitsForTheReader(t *testing.T) {
+	b := answeringBus(true)
+	w := handshake(t, b, Options{})
+
+	fed := make(chan struct{})
+	go func() {
+		defer close(fed)
+		for i := 0; i < 200; i++ {
+			b.deliver(StatusChannel, payload(i%2 == 0, "flip"))
+		}
+	}()
+	select {
+	case <-fed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the listener blocked: the emitter is held with it")
+	}
+
+	ch := reader(w)
+	// The 200 flips were coalesced to states, not queued: whatever the
+	// reader saw first, the newest one is the one it must settle on.
+	waitForBusy(t, ch, 199%2 == 0, time.Second)
+}
+
+// A payload this subscription cannot read is not a state it may act on.
+func TestStatusesThatAreNotOursAreSkipped(t *testing.T) {
+	b := answeringBus(true)
+	w := handshake(t, b, Options{})
+	ch := reader(w)
+
+	b.deliver(StatusChannel, map[string]any{"event": "other", "busy": true})
+	b.deliver(StatusChannel, "not an object")
+	b.deliver(StatusChannel, map[string]any{"event": "status"}) // no busy state
+	b.deliver(StatusChannel, nil)
+	expectSilence(t, ch, 50*time.Millisecond)
+
+	b.deliver(StatusChannel, payload(true, "flip"))
+	if got := nextStatus(t, ch, time.Second); !got.ok || !got.busy {
+		t.Fatalf("a well-formed status gets through, got %+v", got)
+	}
+}
+
+// The keepalive: while the hold is up, silence costs a request, and a
+// request nobody answers releases the hold — a busy state nobody can
+// retract must not keep the machine up. A status that comes later takes
+// the hold again, so the plugin coming back is not missed.
+func TestTheHoldIsProbedAndReleasedWhenThePluginGoesSilent(t *testing.T) {
+	b := answeringBus(true) // answers the handshake, then disappears
+	w := handshake(t, b, Options{
+		IdleRequest:  20 * time.Millisecond,
+		ProbeTimeout: 40 * time.Millisecond,
 	})
-	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "no pig-bg-tasks link") {
-		t.Fatalf("err = %v, want a missing-link error", err)
+	ch := reader(w)
+
+	// IdleRequest of silence costs a request…
+	waitForEmits(t, b, RequestChannel, 2, 2*time.Second)
+	// …and ProbeTimeout without an answer releases the hold.
+	if got := nextStatus(t, ch, 2*time.Second); !got.ok || got.busy {
+		t.Fatalf("want the hold released (busy=false), got ok=%v busy=%v", got.ok, got.busy)
 	}
-	if elapsed < 150*time.Millisecond {
-		t.Fatalf("gave up after %v, want it to wait out the dial window", elapsed)
+
+	// Nothing is probed while the hold is down: an idle session asks no
+	// questions it cannot act on.
+	asked := b.count(RequestChannel)
+	expectSilence(t, ch, 100*time.Millisecond)
+	if b.count(RequestChannel) != asked {
+		t.Fatal("the subscription kept probing with the hold released")
 	}
+
+	// A status that arrives later takes the hold back, and the probing
+	// starts over from it.
+	b.deliver(StatusChannel, payload(true, "flip"))
+	if got := nextStatus(t, ch, time.Second); !got.ok || !got.busy {
+		t.Fatalf("want busy=true again, got ok=%v busy=%v", got.ok, got.busy)
+	}
+	waitForEmits(t, b, RequestChannel, asked+1, 2*time.Second)
 }
 
-// TestSubscribeStoppedIsNotAFailure: session_shutdown during the dial
-// window abandons the attempt with ErrStopped, promptly.
-func TestSubscribeStoppedIsNotAFailure(t *testing.T) {
-	stop := make(chan struct{})
-	close(stop)
-	start := time.Now()
-	_, err := Subscribe(filepath.Join(t.TempDir(), "pig-sandbox-absent.sock"), Options{
-		DialWindow:   30 * time.Second,
-		DialInterval: 10 * time.Millisecond,
-		Stop:         stop,
+// A plugin that answers the probe keeps the hold: any status proves it is
+// still there, and the release never fires.
+func TestAStatusDuringTheProbeKeepsTheHold(t *testing.T) {
+	b := &fakeBus{}
+	b.answer = func(channel string, data any) {
+		if channel == RequestChannel {
+			b.deliver(StatusChannel, payload(true, "request"))
+		}
+	}
+	w := handshake(t, b, Options{
+		IdleRequest:  10 * time.Millisecond,
+		ProbeTimeout: 60 * time.Millisecond,
 	})
-	if !errors.Is(err, ErrStopped) {
-		t.Fatalf("err = %v, want ErrStopped", err)
+	ch := reader(w)
+
+	// Five times the release window: a hold that was going to drop on a
+	// missed answer would have dropped long before this. An answer is a
+	// status like any other and is forwarded, so only busy=false — the
+	// release — fails here.
+	deadline := time.Now().Add(5 * 60 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case got := <-ch:
+			if !got.ok {
+				t.Fatal("the subscription ended although the plugin answered")
+			}
+			if !got.busy {
+				t.Fatal("the hold dropped although the plugin answered")
+			}
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("stopped attempt took %v, want it prompt", elapsed)
+	if n := b.count(RequestChannel); n < 3 {
+		t.Fatalf("the hold was probed %d times, want the keepalive running", n)
 	}
 }
 
-// TestEndpointMatchesTheRustLink: both ends derive the socket path from
-// the session id with the same character rules, or they never meet.
-func TestEndpointMatchesTheRustLink(t *testing.T) {
-	want := filepath.Join(os.TempDir(), "pig-sandbox-abc-123_.sock")
-	if got := Endpoint("abc-123_"); got != want {
-		t.Fatalf("Endpoint = %q, want %q", got, want)
+// With the hold down nothing is asked: an idle session must not pay for a
+// plugin it is not waiting on.
+func TestAnIdleSubscriptionDoesNotProbe(t *testing.T) {
+	b := &fakeBus{}
+	b.answer = func(channel string, data any) {
+		if channel == RequestChannel && b.count(RequestChannel) == 1 {
+			b.deliver(StatusChannel, payload(false, "request"))
+		}
 	}
-	// Path characters are replaced one-for-one, exactly as safe_id does.
-	if got := Endpoint("a b/../c"); got != filepath.Join(os.TempDir(), "pig-sandbox-a-b----c.sock") {
-		t.Fatalf("Endpoint(hostile id) = %q", got)
+	w := handshake(t, b, Options{
+		IdleRequest:  10 * time.Millisecond,
+		ProbeTimeout: 10 * time.Millisecond,
+	})
+	ch := reader(w)
+
+	time.Sleep(100 * time.Millisecond) // ten times IdleRequest
+	if n := b.count(RequestChannel); n != 1 {
+		t.Fatalf("asked %d times, want only the handshake", n)
 	}
-	// An empty session id becomes "-", never an empty file name.
-	if got := Endpoint(""); got != filepath.Join(os.TempDir(), "pig-sandbox--.sock") {
-		t.Fatalf("Endpoint(empty) = %q", got)
-	}
+	expectSilence(t, ch, 20*time.Millisecond)
 }
 
-// The salt must match the Rust ENDPOINT_SALT exactly: both ends hash
-// salt‖session id, so a divergence here means no socket on the other side.
-const wantEndpointSalt = "pig-bg-tasks.link.endpoint.v1:"
-
-// saltedHex is sha256(wantEndpointSalt‖sessionID) in lowercase hex —
-// recomputed in the test rather than calling the production helper, so a
-// bug in endpointIn cannot hide behind itself.
-func saltedHex(sessionID string) string {
-	h := sha256.Sum256([]byte(wantEndpointSalt + sessionID))
-	return hex.EncodeToString(h[:])
-}
-
-// TestEndpointHashedFallbackForOverLongIDs: when the readable name would
-// overrun the socket-address cap (a long id, or a deep temp dir), the
-// plugin falls back to a salted hash of the id — pig-pwr must derive the
-// very same name or the busy-watch dials a socket nobody bound.
-func TestEndpointHashedFallbackForOverLongIDs(t *testing.T) {
-	id := strings.Repeat("x", 200)
-	dir := strings.Repeat("d", 30)
-	got := endpointIn(dir, id)
-
-	// The fallback is the salted hash, not the raw id: `p` + 16 hex +
-	// `.sock`, under the cap, deterministic.
-	hexID := saltedHex(id)
-	want := filepath.Join(dir, "p"+hexID[:16]+".sock")
-	if got != want {
-		t.Fatalf("endpointIn(long id) = %q, want %q", got, want)
-	}
-	if !fits(got) {
-		t.Fatalf("fallback endpoint %q is %d bytes, want it under the cap", got, len(got))
-	}
-	if strings.Contains(filepath.Base(got), "x") {
-		t.Fatalf("fallback %q leaks the raw id", got)
-	}
-	// Salt-scoped: the unsalted hash another extension would derive from
-	// the same id must NOT be our name.
-	unsalted := sha256.Sum256([]byte(id))
-	if name := filepath.Base(got); strings.Contains(name, hex.EncodeToString(unsalted[:])[:16]) {
-		t.Fatalf("fallback %q contains the unsalted hash", name)
-	}
-	if again := endpointIn(dir, id); again != got {
-		t.Fatalf("derivation is not deterministic: %q vs %q", got, again)
-	}
-}
-
-// TestEndpointHashedFallbackFitsADeepTempDir: a macOS-shaped deep
-// $TMPDIR (49 bytes) plus a uuid overflows the readable name; the hashed
-// fallback must still fit under the same cap both ends enforce.
-func TestEndpointHashedFallbackFitsADeepTempDir(t *testing.T) {
-	// Build the deep dir exactly as the Rust test does rather than
-	// hand-counting a literal.
-	base := string(filepath.Separator) + "var" + string(filepath.Separator) + "folders" + string(filepath.Separator) + "xx" + string(filepath.Separator)
-	dir := base + strings.Repeat("y", 49-len(base)-1) + "T"
-	if len(dir) != 49 {
-		t.Fatalf("deep dir is %d bytes, want 49 (macOS $TMPDIR shape)", len(dir))
-	}
-	id := "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d" // uuidv7, 36 chars
-	readable := filepath.Join(dir, "pig-sandbox-"+id+".sock")
-	if fits(readable) {
-		t.Fatalf("test setup: readable %q fits, want it to overflow", readable)
-	}
-	got := endpointIn(dir, id)
-	if !fits(got) {
-		t.Fatalf("endpoint %q is %d bytes, want it under the cap", got, len(got))
-	}
-	name := filepath.Base(got)
-	if !strings.HasPrefix(name, "p") || !strings.HasSuffix(name, ".sock") {
-		t.Fatalf("fallback name = %q, want p<hash>.sock", name)
-	}
-	if want := "p" + saltedHex(id)[:16] + ".sock"; name != want {
-		t.Fatalf("fallback name = %q, want %q", name, want)
-	}
-}
-
-// TestEndpointShrinksToFitTheTempDir: when the full fallback name
-// (`p`+16 hex+`.sock`) does not fit, the hash shrinks char by char —
-// without the suffix, never below the 8-char minimum — instead of losing
-// the link.
-func TestEndpointShrinksToFitTheTempDir(t *testing.T) {
-	id := "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d"
-	hexID := saltedHex(id)
-	// 85 bytes of dir: the readable name (139) and the full fallback
-	// (108) both overflow, `p`+15 hex (102) overflows, and `p`+12 hex
-	// (99) is the first form under the cap.
-	dir := strings.Repeat("d", 85)
-	got := endpointIn(dir, id)
-	want := filepath.Join(dir, "p"+hexID[:12])
-	if got != want {
-		t.Fatalf("endpointIn(tight dir) = %q, want %q", got, want)
-	}
-	if !fits(got) {
-		t.Fatalf("shrunk endpoint %q is %d bytes, want it under the cap", got, len(got))
-	}
-	if name := filepath.Base(got); !strings.HasPrefix(name, "p") || strings.Contains(name, ".sock") {
-		t.Fatalf("shrunk name = %q, want a bare p<hash> with no suffix", name)
-	}
-}
-
-// TestEndpointRefusedWhenEvenTheHashOverflows: below the minimum hashed
-// name the endpoint stays over the cap — both ends derive the same
-// over-long name and refuse it identically (no link, never two ends
-// meeting at different paths).
-func TestEndpointRefusedWhenEvenTheHashOverflows(t *testing.T) {
-	id := "sess-1"
-	dir := strings.Repeat("d", maxEndpointBytes)
-	got := endpointIn(dir, id)
-	if fits(got) {
-		t.Fatalf("endpoint %q fits, want it over the cap so both ends refuse it", got)
-	}
-	want := filepath.Join(dir, "p"+saltedHex(id)[:minHashedHex])
-	if got != want {
-		t.Fatalf("endpointIn(absurd dir) = %q, want %q", got, want)
-	}
-	if again := endpointIn(dir, id); again != got {
-		t.Fatalf("refusal is not deterministic: %q vs %q", got, again)
+// waitForEmits waits until the bus has seen at least want emits on
+// channel.
+func waitForEmits(t *testing.T, b *fakeBus, channel string, want int, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for b.count(channel) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s emitted %d times, want at least %d", channel, b.count(channel), want)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }

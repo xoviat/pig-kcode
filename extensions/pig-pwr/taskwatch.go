@@ -18,28 +18,53 @@ import (
 // outlive the session.
 type taskWatch struct {
 	mu     sync.Mutex
-	state  string // "connecting" → "watching" → "inactive" / "ended" / "stopped"
+	state  string // "connecting" → "watching" → "inactive" / "stopped"
 	live   *bgtasks.Watch
 	done   chan struct{}
 	stopCh chan struct{}
 	once   sync.Once
 }
 
-// startTaskWatch subscribes to this session's pig-bg-tasks link and holds
-// the machine awake while the plugin reports busy tasks.
+// bus adapts this session's event bus to the interface internal/bgtasks
+// subscribes through, so that package and its tests never import the SDK.
 //
-// The subscription IS the detection: a session without the plugin has no
-// link socket, and a plugin too old for `op:"watch-tasks"` refuses the
+// Every call it makes comes from the subscription's own goroutine, never
+// from inside a handler, so they ride the extension's connection
+// ([sdk.Extension.Events]) rather than the session_start request's
+// ([sdk.Context.Events]): a request-bound call is ordered and cancelled
+// with that request, and session_start has long returned by the time the
+// reader asks for a status.
+type bus struct{ ext *sdk.Extension }
+
+func (b bus) On(channel string, handler func(any)) (func(), error) {
+	return b.ext.Events().On(channel, func(_ sdk.Context, data any) error {
+		// The listener must not fail the emitter: a payload this
+		// subscription cannot read is skipped inside, and the error of a
+		// bus handler is reported as this extension's error.
+		handler(data)
+		return nil
+	})
+}
+
+func (b bus) Emit(channel string, data any) error {
+	return b.ext.Events().Emit(channel, data)
+}
+
+// startTaskWatch subscribes to this session's pig-bg-tasks status and
+// holds the machine awake while the plugin reports busy tasks.
+//
+// The subscription IS the detection: a session without the plugin hears no
+// status, and a plugin too old for the status bus never answers the
 // request. Either way Subscribe fails, this watch goes inactive, and only
 // the agent-run reason ever holds — pig-pwr never inspects installs or
 // versions to decide that.
-func startTaskWatch(ctx sdk.Context, sessionID string, reasons *awake.Reasons) *taskWatch {
+func startTaskWatch(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons) *taskWatch {
 	w := &taskWatch{
 		state:  "connecting",
 		done:   make(chan struct{}),
 		stopCh: make(chan struct{}),
 	}
-	go w.run(ctx, sessionID, reasons)
+	go w.run(ext, ctx, reasons)
 	return w
 }
 
@@ -72,7 +97,7 @@ func (w *taskWatch) Stop() {
 		live := w.live
 		w.mu.Unlock()
 		if live != nil {
-			_ = live.Close() // unblocks the reader's Next
+			_ = live.Close() // unsubscribes and lets the reader leave
 		}
 		select {
 		case <-w.done:
@@ -82,10 +107,13 @@ func (w *taskWatch) Stop() {
 	})
 }
 
-func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reasons) {
+func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons) {
 	defer close(w.done)
 
-	watch, err := bgtasks.Subscribe(bgtasks.Endpoint(sessionID), bgtasks.Options{Stop: w.stopCh})
+	watch, err := bgtasks.Subscribe(bus{ext}, bgtasks.Options{
+		Stop: w.stopCh,
+		Logf: diag.Logf,
+	})
 	if err != nil {
 		if errors.Is(err, bgtasks.ErrStopped) {
 			w.setState("stopped")
@@ -107,9 +135,10 @@ func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reason
 	default:
 	}
 	w.setState("watching")
-	diag.Logf("busy-watch on pig-bg-tasks (busy=%v)", watch.Busy)
+	diag.Logf("pig-bg-tasks busy-watch watching (busy=%v)", watch.Busy)
 
-	// The ack is a snapshot: a task already running counts from now.
+	// The handshake's status is a snapshot: a task already running counts
+	// from now.
 	setTasks(ctx, reasons, watch.Busy)
 	for {
 		busy, ok := watch.Next()
@@ -118,13 +147,11 @@ func (w *taskWatch) run(ctx sdk.Context, sessionID string, reasons *awake.Reason
 		}
 		setTasks(ctx, reasons, busy)
 	}
-	// The link is gone (session end, plugin reload): nobody can retract a
+	// The subscription is over (session end, reload): nobody can retract a
 	// busy state anymore, so stop holding on it.
 	setTasks(ctx, reasons, false)
-	if w.State() != "stopped" {
-		w.setState("ended")
-	}
-	diag.Logf("pig-bg-tasks busy-watch ended")
+	w.setState("stopped")
+	diag.Logf("pig-bg-tasks busy-watch stopped")
 }
 
 // setTasks records one pig-bg-tasks busy state as a hold reason, reading
