@@ -118,7 +118,7 @@ type tierConfig struct {
 // back to the hardcoded default tier.
 var builtinTierConfig = tierConfig{
 	Rules: []tierRule{
-		{Model: "*mimo-pro*", Tier: tierReasoning},
+		{Model: "*mimo*pro*", Tier: tierReasoning},
 		{Model: "*k3.1*", Tier: tierReasoning},
 	},
 }
