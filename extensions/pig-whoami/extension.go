@@ -10,37 +10,84 @@ import (
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-// Extension returns the pig-whoami factory: one tool, model_info, reporting
-// the running model and its configured tier.
+// Extension returns the pig-whoami factory: one before_agent_start handler
+// that writes the running model's policy and identity into the appended
+// system prompt.
 func Extension() *sdk.Extension {
 	e := sdk.New("pig-whoami")
 
-	e.Tool("model_info",
-		"Return the identity and tier of the model running this session.",
-		sdk.Schema{"type": "object", "properties": map[string]any{}},
-		func(ctx sdk.Context, _ map[string]any) (any, error) {
-			model := ctx.Model()
-			cfg, err := loadTierConfig(ctx)
-			if err != nil {
-				return nil, err
-			}
-			result := map[string]any{
-				"model": model,
-				"tier":  cfg.tierFor(model),
-			}
-			// The host decodes a tool reply into its AgentToolResult, whose
-			// text lives under "content"; a bare map marshals with no
-			// "content" field and reaches the model as an empty result. So
-			// send the JSON as Content text and keep the object itself as
-			// StructuredContent for programmatic callers.
-			data, err := json.Marshal(result)
-			if err != nil {
-				return nil, fmt.Errorf("pig-whoami: marshal model_info result: %w", err)
-			}
-			return sdk.ToolResult{Content: string(data), StructuredContent: result}, nil
-		})
+	e.OnEvent(sdk.EventBeforeAgentStart, updateAppendSystem)
 
 	return e
+}
+
+// updateAppendSystem rewrites data["systemPromptOptions"]["appendSystemPrompt"]
+// in place: the host hands that map back to the prompt builder, so the edit
+// reaches the system prompt without a return payload.
+func updateAppendSystem(ctx sdk.Context, data map[string]any) (any, error) {
+	options, ok := data["systemPromptOptions"].(map[string]any)
+	if !ok {
+		return nil, nil
+	}
+	current, _ := options["appendSystemPrompt"].(string)
+	if current == "" {
+		return nil, nil
+	}
+	cfg, err := loadTierConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	model := ctx.Model()
+	options["appendSystemPrompt"] = rewriteModelPolicy(current, cfg.tierFor(model), model)
+	return nil, nil
+}
+
+// policyHeader is the level-one header of the per-tier sections this
+// extension rewrites ("# Model policy: reasoning", "# Model policy: default").
+const policyHeader = "# Model policy"
+
+// identityHeader is the level-one header of the section this extension appends.
+const identityHeader = "# Model identity"
+
+// rewriteModelPolicy keeps only the section titled "# Model policy: <tier>",
+// retitles it "# Model policy", drops the other tier's section, keeps any text
+// outside those sections, and appends the model identity section.
+func rewriteModelPolicy(appendSystem, tier, model string) string {
+	keep := policyHeader + ": " + tier
+	lines := strings.Split(appendSystem, "\n")
+	out := make([]string, 0, len(lines)+4)
+	for i := 0; i < len(lines); i++ {
+		header := strings.TrimSpace(lines[i])
+		if header != policyHeader && !strings.HasPrefix(header, policyHeader+": ") {
+			out = append(out, lines[i])
+			continue
+		}
+		// A policy section runs to the next level-one header, or the end.
+		end := i + 1
+		for end < len(lines) && !strings.HasPrefix(lines[end], "# ") {
+			end++
+		}
+		if header == keep {
+			out = append(out, policyHeader)
+			out = append(out, lines[i+1:end]...)
+		}
+		i = end - 1
+	}
+	text := strings.TrimRight(strings.Join(out, "\n"), " \t\n")
+	identity := identityHeader + "\n\n" + modelShortName(model)
+	if text == "" {
+		return identity + "\n"
+	}
+	return text + "\n\n" + identity + "\n"
+}
+
+// modelShortName strips the provider prefix: "xiaomi/mimo-v2.6-flash" is
+// reported as "mimo-v2.6-flash".
+func modelShortName(model string) string {
+	if _, name, ok := strings.Cut(model, "/"); ok && name != "" {
+		return name
+	}
+	return model
 }
 
 // Tier names are hardcoded: a config file may only choose which models
