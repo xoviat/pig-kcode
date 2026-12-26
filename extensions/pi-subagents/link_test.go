@@ -44,6 +44,19 @@ func padTemp(t *testing.T, want int) string {
 	return dir
 }
 
+// shortTempDir is a temp directory whose path stays short enough to name a socket in: t.TempDir() embeds the test's
+// own (long) name, and on macOS $TMPDIR is already ~47 bytes, so under the 103-byte darwin budget the directory itself
+// leaves no room and parentLinkPath refuses before the check under test ever runs.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "lk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // TestParentLinkPathFitsTheSocketLimit: long session ids under temp directories shaped like the environments that broke
 // it (macOS $TMPDIR at 49 bytes, the Windows sandbox's redirected temp at 95) — every path fits the platform limit and
 // actually binds; a directory too deep to name a socket in says so instead of failing blind.
@@ -139,7 +152,7 @@ func TestParentLinkDirVerification(t *testing.T) {
 		t.Skip("Unix permission and symlink directory checks")
 	}
 	t.Run("prefers XDG_RUNTIME_DIR when set", func(t *testing.T) {
-		rt := t.TempDir()
+		rt := shortTempDir(t)
 		if err := os.Chmod(rt, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -158,7 +171,7 @@ func TestParentLinkDirVerification(t *testing.T) {
 		l.close()
 	})
 	t.Run("refuses group or world accessible dir", func(t *testing.T) {
-		rt := t.TempDir()
+		rt := shortTempDir(t)
 		if err := os.Chmod(rt, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -179,7 +192,7 @@ func TestParentLinkDirVerification(t *testing.T) {
 		}
 	})
 	t.Run("refuses symlink dir", func(t *testing.T) {
-		base := t.TempDir()
+		base := shortTempDir(t)
 		target := filepath.Join(base, "real")
 		if err := os.Mkdir(target, 0o700); err != nil {
 			t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,11 @@ func listenRaw(t *testing.T, session string) (net.Listener, string) {
 	t.Helper()
 	path, err := parentLinkPath(session)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// The production listener creates and verifies this directory (ensureParentLinkDir); the raw listener binds
+	// directly, so create it here instead of depending on an earlier test having left it behind.
+	if err := ensureParentLinkDir(filepath.Dir(path), true); err != nil {
 		t.Fatal(err)
 	}
 	os.Remove(path)
