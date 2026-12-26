@@ -2,7 +2,7 @@ module github.com/MichaelKinsy/pigpen/pi-subagents
 
 go 1.27.0
 
-replace github.com/MichaelKinsy/pigpen/components/pitui => ../../../pitui
+replace github.com/MichaelKinsy/pigpen/components/pitui => ../../pitui
 
 require (
 	// PiG resolves this requirement to the version-matched staged SDK at build time.
