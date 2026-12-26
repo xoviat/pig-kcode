@@ -13,7 +13,7 @@ import (
 // Everything the port does not run is refused with one message that names the original (refuse.go), and nothing runs.
 // These are the port's own tests: the original has no such refusals.
 
-const refusalHead = "@pi-in-go/pigpen-subagents (Go port) does not support "
+const refusalHead = "pig-kcode (Go port) does not support "
 const refusalTail = " yet. Install the original extension, npm:pi-subagents@0.73.1, which runs unchanged in PiG."
 
 func refusedHost(t *testing.T) (*Host, *[]sub.ChildRequest) {

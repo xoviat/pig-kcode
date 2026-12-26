@@ -13,7 +13,7 @@ import (
 // The scopes and handlers the port does not read yet refuse instead of allowing (unported.go): project scope, agent scope, the
 // `/skill:` input gate and the config options that nothing reads.
 
-const refusalHead = "@pi-in-go/pigpen-permissions (Go port) does not support "
+const refusalHead = "pig-kcode (Go port) does not support "
 const refusalTail = " yet. Install the original extension, npm:@gotgenes/pi-permission-system@39.0.3, which runs unchanged in PiG."
 const wideOpen = `"path":"allow","external_directory":"allow"`
 

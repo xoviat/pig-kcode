@@ -5,7 +5,7 @@ package pi_permission_system
 
 const (
 	// packageName is "name" in ../../package.json.
-	packageName = "@pi-in-go/pigpen-permissions"
+	packageName = "pig-kcode"
 	// originalSpec is the original extension at the pinned release (provenance.json; port/oracle/packages/pi-permission-system/package.json).
 	originalSpec = "npm:@gotgenes/pi-permission-system@39.0.3"
 )

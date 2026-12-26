@@ -11,7 +11,7 @@ import (
 // text, never allowed.
 
 func TestRefusalText(t *testing.T) {
-	eq(t, refusal("the approval dialog"), "@pi-in-go/pigpen-permissions (Go port) does not support the approval dialog yet. "+
+	eq(t, refusal("the approval dialog"), "pig-kcode (Go port) does not support the approval dialog yet. "+
 		"Install the original extension, npm:@gotgenes/pi-permission-system@39.0.3, which runs unchanged in PiG.", "text")
 }
 

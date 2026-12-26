@@ -11,7 +11,7 @@ import (
 // The port does not run everything the original runs. Whatever it does not run is refused with this one message, which
 // names the original (pinned in provenance.json) as the working alternative: never a silent fallback, never a partial run.
 const (
-	portPackageName  = "@pi-in-go/pigpen-subagents"
+	portPackageName  = "pig-kcode"
 	originalSpec     = "npm:pi-subagents@0.73.1"
 	refusalFormatFmt = "%s (Go port) does not support %s yet. Install the original extension, %s, which runs unchanged in PiG."
 )
