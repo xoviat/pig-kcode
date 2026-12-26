@@ -1,18 +1,15 @@
 package pi_subagents
 
 // The parent link: the agreed OS socket between a session and the children it delegates. It is a generic channel for
-// parent↔child communication — the event bridge rides it (event_bridge.go), and a child's question rides a second
-// connection of its own (contact.go) — and other coordination rides the same socket. A running child is steered over
-// its own RPC channel instead (rpc.go), so steer is not an operation of this link. Both ends are
-// this extension: the parent session listens at the agreed path, a delegated child dials it (PIG_PARENT_SESSION is all
-// the child carries; the location is agreed on, never passed) and names itself with its own session id, so the parent
-// routes each operation to the right child.
+// parent↔child communication — the event bridge rides it (event_bridge.go) — and other coordination rides the same
+// socket. A running child is steered over its own RPC channel instead (rpc.go), so steer is not an operation of this
+// link. Both ends are this extension: the parent session listens at the agreed path, a delegated child dials it
+// (PIG_PARENT_SESSION is all the child carries; the location is agreed on, never passed) and names itself with its own
+// session id, so the parent routes each operation to the right child.
 //
 // Wire: one JSON object per line. The child opens with {"hello":{"session":"<its session id>"}}; every request is
 // {"id":N,"op":"<name>","..."} and its reply is {"id":N,"ok":true} or {"id":N,"ok":false,"error":"..."}. A child
-// with a question (contact.go) opens a SECOND connection to the same socket — never a new filename — with
-// {"question":{"session":"<its session id>","text":"..."}} and reads {"reply":{"text":"..."}} off it. A child with
-// an event to bridge up (event_bridge.go) opens that second connection the same way, with
+// with an event to bridge up (event_bridge.go) opens a second connection the same way, with
 // {"event":{"channel":"<name>","data":...}}, and reads {"ok":true} or {"ok":false,"error":"..."} off it.
 
 import (
@@ -83,11 +80,10 @@ type linkConn struct {
 
 // parentLink is a session's end of the link.
 type parentLink struct {
-	mu        sync.Mutex
-	ln        net.Listener
-	path      string
-	conns     map[string]*linkConn // by the child's own session id
-	questions map[string]net.Conn  // a child's parked question connection, by its session id (contact.go)
+	mu    sync.Mutex
+	ln    net.Listener
+	path  string
+	conns map[string]*linkConn // by the child's own session id
 }
 
 // listenParentLink starts the session's link at the agreed path.
@@ -105,7 +101,7 @@ func listenParentLink(sessionID string) (*parentLink, error) {
 		return nil, fmt.Errorf("the parent link cannot listen at %s: %w", path, err)
 	}
 	_ = os.Chmod(path, 0o600) // the link is this user's
-	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}, questions: map[string]net.Conn{}}
+	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}}
 	go l.accept(ln)
 	return l, nil
 }
@@ -114,8 +110,7 @@ func (l *parentLink) close() {
 	l.mu.Lock()
 	ln := l.ln
 	conns := l.conns
-	questions := l.questions
-	l.ln, l.conns, l.questions = nil, map[string]*linkConn{}, map[string]net.Conn{}
+	l.ln, l.conns = nil, map[string]*linkConn{}
 	l.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
@@ -123,9 +118,6 @@ func (l *parentLink) close() {
 	os.Remove(l.path)
 	for _, c := range conns {
 		_ = c.conn.Close()
-	}
-	for _, c := range questions {
-		_ = c.Close()
 	}
 }
 
@@ -141,9 +133,8 @@ func (l *parentLink) accept(ln net.Listener) {
 	}
 }
 
-// first reads the child's opening line and serves what it names: a hello registers the connection for requests, a
-// question starts the child's mid-run ask (contact.go), an event is re-emitted on this session's bus
-// (event_bridge.go). Anything else is not this protocol.
+// first reads the child's opening line and serves what it names: a hello registers the connection for requests, an
+// event is re-emitted on this session's bus (event_bridge.go). Anything else is not this protocol.
 func (l *parentLink) first(conn net.Conn) {
 	rd := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -156,10 +147,6 @@ func (l *parentLink) first(conn net.Conn) {
 		Hello *struct {
 			Session string `json:"session"`
 		} `json:"hello"`
-		Question *struct {
-			Session string `json:"session"`
-			Text    string `json:"text"`
-		} `json:"question"`
 		Event *struct {
 			Channel string `json:"channel"`
 			Data    any    `json:"data"`
@@ -171,8 +158,6 @@ func (l *parentLink) first(conn net.Conn) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	switch {
-	case open.Question != nil:
-		l.question(conn, open.Question.Session, open.Question.Text)
 	case open.Hello != nil && open.Hello.Session != "":
 		l.hello(conn, rd, open.Hello.Session)
 	case open.Event != nil:

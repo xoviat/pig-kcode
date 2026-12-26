@@ -63,33 +63,6 @@ func TestCheckpointParamIsBoundedLikeTheOriginal(t *testing.T) {
 	}
 }
 
-func TestOutputParamNormalizesLikeTheOriginal(t *testing.T) {
-	for _, c := range []struct {
-		what   string
-		params map[string]any
-		agent  string // the agent's own `output` frontmatter
-		want   string
-		err    string
-	}{
-		// the agent's own output is the default (its rawOutput)
-		{"the agent's own default", map[string]any{}, "context.md", "context.md", ""},
-		{"no agent default", map[string]any{}, "", "", ""},
-		{"a JSON null is unset", map[string]any{"output": nil}, "context.md", "context.md", ""},
-		{"true takes the agent's default", map[string]any{"output": true}, "context.md", "context.md", ""},
-		{"true with no default", map[string]any{"output": true}, "", "", ""},
-		{"false turns it off", map[string]any{"output": false}, "context.md", "", ""},
-		{"the call's path wins", map[string]any{"output": "findings.md"}, "context.md", "findings.md", ""},
-		{"the string false", map[string]any{"output": "false"}, "context.md", "", ""},
-		{"the string true", map[string]any{"output": "true"}, "context.md", "context.md", ""},
-		{"an empty string clears the default", map[string]any{"output": ""}, "context.md", "", ""},
-		{"a number", map[string]any{"output": 5}, "", "", "output must be a string or a boolean when provided."},
-		{"an array", map[string]any{"output": []any{"x.md"}}, "", "", "output must be a string or a boolean when provided."},
-	} {
-		got, msg := outputParam(c.params, c.agent)
-		eq(t, []any{got, msg}, []any{c.want, c.err}, c.what)
-	}
-}
-
 func TestSingleOutputPathLandsUnderTheRunsArtifacts(t *testing.T) {
 	setParentSessionID("") // exact paths: a host test's session id must not leak into this one
 	t.Cleanup(func() { setParentSessionID("") })
@@ -150,8 +123,7 @@ func TestOutputInstructionIsTheOriginals(t *testing.T) {
 	readOnly := &AgentConfig{Name: "a", Tools: []string{"read", "grep", "find", "ls"}}
 	eq(t, hasOutputWriteCapability(readOnly), false, "read-only tools")
 	if !strings.Contains(injectSingleOutputInstruction("do it", inside, cwd, readOnly),
-		"Return the complete artifact in your final response.\nThe runtime will persist it to exactly this path: "+inside+"\n"+
-			"Do not call contact_supervisor merely because no write-capable tool is available.") {
+		"Return the complete artifact in your final response.\nThe runtime will persist it to exactly this path: "+inside+"\n") {
 		t.Errorf("the read-only wording: %q", injectSingleOutputInstruction("do it", inside, cwd, readOnly))
 	}
 	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a"}), true, "no tools declared")
@@ -171,17 +143,6 @@ func TestContextParamIsTheOriginals(t *testing.T) {
 	eq(t, msg, "Unsupported context 'x'; expected 'fresh' or 'fork'.", "the original's refusal")
 	_, msg = contextParam(map[string]any{"context": 5})
 	eq(t, msg, "Unsupported context '5'; expected 'fresh' or 'fork'.", "a non-string, String()ed as the original does")
-}
-
-func TestOutputModeParamIsTheOriginals(t *testing.T) {
-	mode, msg := outputModeParam(map[string]any{})
-	eq(t, []string{mode, msg}, []string{"inline", ""}, "unset is inline")
-	mode, msg = outputModeParam(map[string]any{"outputMode": "file-only"})
-	eq(t, []string{mode, msg}, []string{"file-only", ""}, "file-only")
-	_, msg = outputModeParam(map[string]any{"outputMode": "File-Only"})
-	eq(t, msg, "outputMode must be 'inline' or 'file-only'.", "the original's refusal")
-	_, msg = outputModeParam(map[string]any{"outputMode": true})
-	eq(t, msg, "outputMode must be 'inline' or 'file-only'.", "a non-string")
 }
 
 func TestPersistOutputFileOnlyReturnsTheReferenceOnly(t *testing.T) {

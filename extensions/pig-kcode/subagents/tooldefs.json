@@ -1,65 +1,6 @@
 {
- "bg_wait": {
-  "description": "Wait for background, provider, or detached work that has no native completion notification, then return.\n\nOrdinary async subagent runs already notify this session natively when they complete or need attention. In an interactive chat, return control instead of calling this merely to wait. Use this tool for provider jobs, remembered detached foreground runs, or other background work without a native notification path. Headless runs auto-drain current-session subagent work at agent_end; use this tool only when the current turn must receive non-notifying background work results.\n\n• { } — return when the first initially active async run or registered provider item finishes, or when a subagent needs attention.\n• { all: true } — wait for every async run, provider item, and remembered detached foreground descendant that was active when the call began.\n• { id: \"...\" } — wait for one async or remembered detached foreground subagent run (id or prefix). Named async runs that already finished return their terminal result references.\n• { id: \"...\", nonBlocking: true } — resolve the prefix once, persist an exact-run wake subscription, and return immediately. Use this for detached work without native completion delivery; the originating interactive session wakes on completion, failure, attention, reconciliation failure, or timeout.\n• { stopOnAttention: false } — for blocking waits only, keep waiting through idle or long-thinking attention; supervisor/contact requests still stop the wait.\n• { timeoutMs: 600000 } — stop waiting after N ms; active work keeps running. Omitted values use waitTool.defaultTimeoutMs, then 30 minutes. Window expiry returns a non-error window_elapsed result with active work identities.\n\nNon-blocking subscriptions are visible in subagent status and differ from disabling waitTool: waitTool.enabled=false returns immediately without registering any future wake. Provider jobs are session-scoped and identified exactly, so replacing one job with another cannot hide a completion. Provider extensions must be explicitly loaded in this process. In a child agent, keep `bg_wait` in the child tool allowlist and load each provider through the agent's extensions or subagentOnlyExtensions; this tool never loads providers or grants tools itself.",
-  "parameters": {
-   "properties": {
-    "all": {
-     "description": "Wait for ALL active runs to finish. Ordinary async subagent runs already notify this session natively; use all only when a same-turn result from tracked background work is truly needed. Default false: return when the first tracked run or provider item finishes or needs attention. Ignored when id targets a single run.",
-     "type": "boolean"
-    },
-    "id": {
-     "description": "Async run or remembered detached foreground run id/prefix to wait for one specific run. Ordinary async subagent runs already notify this session natively; use bg_wait for provider, detached, or other background work without native notification, or when same-turn blocking results are truly needed. Omit to wait across every active async run started in this session only when a same-turn wait is truly needed.",
-     "type": "string"
-    },
-    "nonBlocking": {
-     "description": "When true, resolve id to one exact run, persist a wake subscription, and return immediately. Use this only for provider, detached, or other background work without a native completion notification; ordinary async subagent runs already notify this session natively and do not need a subscription. The originating session is woken on completion, failure, attention, reconciliation failure, or timeout. Requires id and cannot be combined with all.",
-     "type": "boolean"
-    },
-    "stopOnAttention": {
-     "description": "For a blocking wait that is truly needed, stop when a run needs attention by default. Set false to keep waiting through idle or long-thinking attention; supervisor/contact requests still stop the wait.",
-     "type": "boolean"
-    },
-    "timeoutMs": {
-     "description": "Give up waiting after this many milliseconds (the runs keep going regardless). Ordinary async subagent runs already notify this session natively; use a wait timeout only when same-turn results are truly needed for provider, detached, or other background work without native notification. Defaults to config waitTool.defaultTimeoutMs, then 1800000 (30 minutes). Window expiry is a non-error active-work result.",
-     "minimum": 1,
-     "type": "integer"
-    }
-   },
-   "type": "object"
-  }
- },
- "subagent_supervisor": {
-  "description": "Native pi-subagents supervisor channel. Use reply/pending/status to answer child subagent requests without overriding pi-intercom.",
-  "parameters": {
-   "additionalProperties": false,
-   "properties": {
-    "action": {
-     "enum": [
-      "list",
-      "pending",
-      "status",
-      "reply"
-     ],
-     "type": "string"
-    },
-    "message": {
-     "type": "string"
-    },
-    "replyTo": {
-     "type": "string"
-    },
-    "to": {
-     "type": "string"
-    }
-   },
-   "required": [
-    "action"
-   ],
-   "type": "object"
-  }
- },
  "subagent": {
-  "description": "Delegate one child with {agent, task?}; omit action for execution, or name a management/control action (list, get, status, stop, interrupt, resume, steer). Every run is a background run: the call returns `Async: <agent> [<id>]` at once and the completion arrives as a notification that wakes this session — return control; no sleep, no poll, no bg_wait merely for a wake.\n\nModel: a run spawns one of two tiers. model:\"reasoning\" spawns the reasoning model configured in the pig-whoami config (reasoningModel); model:\"default\" — the default — spawns pig's own default model. No other model can be named. thinking (off/minimal/low/medium/high/xhigh/max) overrides the agent's thinking for this run.\n\nSAFETY-CRITICAL SUBAGENT GUIDANCE:\n• Direct parent execution is the default. Invoke subagents only when delegation is authorized by the operator's current request or applicable user/project instructions; task size, complexity, risk, tool-call count, or recipe fit do not independently authorize delegation.\n• First call {action:\"list\",capabilities:true}: executable, non-disabled agents only.\n• Child launch, prompt runtime, extension load or child tooling failure is an infrastructure blocker. Stop; report the exact failure and the run's status and cwd; never silently switch to an interactive shell or a foreground/external mode.\n• Consume results at dependency barriers; an async completion wakes this session natively.\n• Ordinary child subagents are not orchestrators; keep one writer per cwd and isolate concurrent writers. Use fresh-context read-only reviewers when independent review was requested, then parent synthesis/fixes. Oracle/advisor unknowns use supervisor dialogue; one-shot only when requested.\n• Bind durable output with `output`, not task filename prose; return the actual output path, evidence and residual risks.\n• Resume only resumable runs: inspect with {action:\"status\",id}; a follow-up resumes with {action:\"resume\",id,message} and reuses the persisted child model — resume does not accept a model override.\n• Inspect the detached run's asyncId/asyncDir with {action:\"status\"}; control it with interrupt/stop/resume/steer.",
+  "description": "Delegate one child with {agent, task?}; omit action for execution, or name a management/control action (list, get, status, stop, interrupt, resume, steer). Every run is a background run: the call returns `Async: <agent> [<id>]` at once and the completion arrives as a notification that wakes this session — return control; no sleep, no poll, no waiting merely for a wake.\n\nModel: a run spawns one of two tiers. model:\"reasoning\" spawns the reasoning model configured in the pig-whoami config (reasoningModel); model:\"default\" — the default — spawns pig's own default model. No other model can be named. thinking (off/minimal/low/medium/high/xhigh/max) overrides the agent's thinking for this run.\n\nSAFETY-CRITICAL SUBAGENT GUIDANCE:\n• Direct parent execution is the default. Invoke subagents only when delegation is authorized by the operator's current request or applicable user/project instructions; task size, complexity, risk, tool-call count, or recipe fit do not independently authorize delegation.\n• First call {action:\"list\",capabilities:true}: executable, non-disabled agents only.\n• Child launch, prompt runtime, extension load or child tooling failure is an infrastructure blocker. Stop; report the exact failure and the run's status and cwd; never silently switch to an interactive shell or a foreground/external mode.\n• Consume results at dependency barriers; an async completion wakes this session natively.\n• Ordinary child subagents are not orchestrators; keep one writer per cwd and isolate concurrent writers. Use fresh-context read-only reviewers when independent review was requested, then parent synthesis/fixes. Oracle/advisor unknowns use supervisor dialogue; one-shot only when requested.\n• Bind durable output in the agent's `output` frontmatter, not task filename prose; return the actual output path, evidence and residual risks.\n• Resume only resumable runs: inspect with {action:\"status\",id}; a follow-up resumes with {action:\"resume\",id,message} and reuses the persisted child model — resume does not accept a model override.\n• Inspect the detached run's asyncId/asyncDir with {action:\"status\"}; control it with interrupt/stop/resume/steer.",
   "parameters": {
    "properties": {
     "acceptance": {
@@ -136,10 +77,6 @@
      "description": "Debug artifacts; default true.",
      "type": "boolean"
     },
-    "async": {
-     "description": "Every run is a background run: absent or true detaches the child; false is refused (no foreground runs).",
-     "type": "boolean"
-    },
     "at": {
      "description": "schedule.create: delay (+10m) or zoned ISO timestamp.",
      "type": "string"
@@ -169,7 +106,7 @@
      "type": "string"
     },
     "checkpointBeforeDeadlineMs": {
-     "description": "Async single-agent runs only: the runner requests that the child checkpoint and stop this many ms before the run deadline (best-effort; the deadline kill still applies).",
+     "description": "Single-agent runs only: the runner requests that the child checkpoint and stop this many ms before the run deadline (best-effort; the deadline kill still applies).",
      "maximum": 2147483647,
      "minimum": 1,
      "type": "integer"
@@ -486,25 +423,6 @@
       }
      ],
      "description": "Reserved calendar selector."
-    },
-    "output": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "boolean"
-      }
-     ],
-     "description": "Child output path or false; relative workflow paths use managed artifact routing. Bind durable output here, not task prose; return outputReference/outputPathMapping/artifactPaths."
-    },
-    "outputMode": {
-     "description": "Default inline; file-only requires output path.",
-     "enum": [
-      "inline",
-      "file-only"
-     ],
-     "type": "string"
     },
     "outputSchema": {
      "anyOf": [

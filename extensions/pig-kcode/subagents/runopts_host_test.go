@@ -65,7 +65,6 @@ func TestTimeoutMsIsValidatedLikeTheOriginal(t *testing.T) {
 		{map[string]any{"maxRuntimeMs": 2_147_483_648}, "maxRuntimeMs must be a positive integer no larger than 2147483647."},
 		{map[string]any{"timeoutMs": 1_000, "maxRuntimeMs": 2_000}, "timeoutMs and maxRuntimeMs are aliases; provide only one value or use the same value for both."},
 		{map[string]any{"checkpointBeforeDeadlineMs": 0}, "checkpointBeforeDeadlineMs must be a positive integer no larger than 2147483647."},
-		{map[string]any{"output": 7}, "output must be a string or a boolean when provided."},
 	} {
 		params := map[string]any{"agent": "helper", "task": "t"}
 		for k, v := range c.params {
@@ -129,15 +128,16 @@ func TestTimeoutMsEndsTheRunAtItsDeadline(t *testing.T) {
 	}
 }
 
-// `output` binds the answer to a file: the child is told where to write it (the original's instruction, in the task),
-// the answer lands there, and the result carries the original's reference line.
+// An agent's `output` frontmatter binds the answer to a file: the child is told where to write it (the original's
+// instruction, in the task) and the answer lands there. The call has no `output` option any more.
 func TestOutputBindsTheAnswerToAFile(t *testing.T) {
 	calls := fakeChildren(t, map[string]string{"report": "the findings"})
 	cwd := tmp(t)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
+	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"),
+		"---\nname: helper\ndescription: Helps\noutput: notes/report.md\n---\n\nYou help.\n")
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
-	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "write the report", "output": "notes/report.md"})
+	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "write the report"})
 	eq(t, failure, "", "the run")
 	id := asyncRunID(t, raw)
 	sub.WaitForRunsToSettle()
@@ -188,21 +188,10 @@ func TestAgentOutputModeFrontmatterIsTheDefault(t *testing.T) {
 	}
 	path := sub.SingleOutputPath("draft.md", id, sub.ChildSessionDirFor())
 	eq(t, readBody(t, path), "draft body", "the file holds the answer")
-
-	// the call's outputMode overrides the agent's frontmatter, as step overrides agent
-	raw, failure = h.Tool("subagent", map[string]any{"agent": "pointer", "task": "draft it again", "outputMode": "inline"})
-	eq(t, failure, "", "the override")
-	id = asyncRunID(t, raw)
-	sub.WaitForRunsToSettle()
-	status, failure = h.Tool("subagent", map[string]any{"action": "status", "id": id})
-	eq(t, failure, "", "status")
-	if !strings.Contains(toolContent(t, status), "draft body") {
-		t.Errorf("inline carries the answer: %q", toolContent(t, status))
-	}
 }
 
-// An agent's own `output` frontmatter is the default file (and `output: false` turns it off); a read-only child gets
-// the original's "the runtime persists it" wording instead of being told to write.
+// An agent's own `output` frontmatter is the file a read-only child gets the original's "the runtime persists it"
+// wording for instead of being told to write.
 func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 	calls := fakeChildren(t, map[string]string{"draft": "draft body"})
 	cwd := tmp(t)
@@ -226,24 +215,9 @@ func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 	if !strings.Contains(string(detail), "Output: draft.md") {
 		t.Errorf("get: %s", detail)
 	}
-
-	// output: false turns the file off: no instruction, no reference
-	raw, failure = h.Tool("subagent", map[string]any{"agent": "writer", "task": "draft it", "output": false})
-	eq(t, failure, "", "output: false")
-	id = asyncRunID(t, raw)
-	sub.WaitForRunsToSettle()
-	status, failure := h.Tool("subagent", map[string]any{"action": "status", "id": id})
-	eq(t, failure, "", "status")
-	if strings.Contains(toolContent(t, status), "Output saved to:") {
-		t.Errorf("no file was asked for: %s", status)
-	}
-	if strings.Contains((*calls)[1].Stdin, "**Output:**") {
-		t.Errorf("no instruction without an output file: %q", (*calls)[1].Stdin)
-	}
 }
 
-// `checkpointBeforeDeadlineMs` is accepted on an async single run (where the original steers it) and on a foreground
-// run (where the original ignores it); neither is refused.
+// `checkpointBeforeDeadlineMs` is accepted with a deadline and without one: the launch carries the lead either way.
 func TestCheckpointBeforeDeadlineMsIsAccepted(t *testing.T) {
 	started := make(chan struct{}, 4)
 	sub.SetRunChild(t, func(done <-chan struct{}, req sub.ChildRequest) (sub.ChildResult, error) {
@@ -258,9 +232,9 @@ func TestCheckpointBeforeDeadlineMsIsAccepted(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
-	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": true,
+	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t",
 		"timeoutMs": 60_000, "checkpointBeforeDeadlineMs": 30_000})
-	eq(t, failure, "", "an async run with a checkpoint lead")
+	eq(t, failure, "", "a run with a checkpoint lead")
 	if !strings.Contains(toolContent(t, raw), "Async: helper [run-") {
 		t.Errorf("the async receipt: %s", raw)
 	}
@@ -271,5 +245,5 @@ func TestCheckpointBeforeDeadlineMsIsAccepted(t *testing.T) {
 	}
 
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "checkpointBeforeDeadlineMs": 30_000})
-	eq(t, failure, "", "a foreground run accepts it too (the original steers the checkpoint on async runs only)")
+	eq(t, failure, "", "the checkpoint lead is accepted without a deadline too")
 }

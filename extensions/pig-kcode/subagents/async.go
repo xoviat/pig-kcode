@@ -1,9 +1,9 @@
 package pi_subagents
 
-// Async (background) runs and the control actions. `subagent({ agent, task, async: true })` detaches the child from the
-// tool call: the call returns at once and the run lives on in the registry (the original's async runs, its
+// Async (background) runs and the control actions. Every `subagent({ agent, task })` launch detaches the child from
+// the tool call: the call returns at once and the run lives on in the registry (the original's async runs, its
 // async-execution.ts). `stop`, `interrupt`, `resume` and `steer` manage it (the original's control channel; here the
-// run's own done channel and a session continuation child). `bg_wait` is not ported.
+// run's own done channel and a session continuation child).
 
 import (
 	"fmt"
@@ -354,13 +354,6 @@ func init() {
 		if msg != "" {
 			return nil, sdk.NewToolError(msg)
 		}
-		outputMode := ""
-		if has(params, "outputMode") { // validated with the other inputs, applied to the revived run below
-			outputMode, msg = outputModeParam(params)
-			if msg != "" {
-				return nil, sdk.NewToolError(msg)
-			}
-		}
 		if has(params, "model") { // the original refuses the override with this text, not with a port refusal
 			return nil, sdk.NewToolError("action='resume' reuses the persisted child model and does not accept a model override.")
 		}
@@ -397,9 +390,6 @@ func init() {
 			effective = cwd
 		}
 		next := resumeRun(run, jsTrim(message), timeoutMs, checkpointMs, effective)
-		if outputMode != "" {
-			next.setOutputMode(outputMode)
-		}
 		return controlOK(followUpStartedMessage(next.id)), nil
 	})
 }
@@ -407,21 +397,4 @@ func init() {
 // controlOK is a control action's result (the original's management detail shape).
 func controlOK(text string) any {
 	return explicitOK{Content: text, Details: map[string]any{"mode": "management", "results": []any{}}}
-}
-
-// asyncParam reads `async`. Every run is a background run: absent or true
-// detaches the child and the call returns the async receipt; false is refused,
-// because a foreground run is not supported.
-func asyncParam(params map[string]any) (bool, string) {
-	v, ok := params["async"]
-	if !ok || v == nil {
-		return true, ""
-	}
-	if b, isBool := v.(bool); isBool {
-		if !b {
-			return false, "sync subagent runs are not supported; every run is async."
-		}
-		return true, ""
-	}
-	return false, "async must be a boolean when provided."
 }

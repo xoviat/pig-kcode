@@ -32,7 +32,7 @@ const (
 
 // registerRunParams marks execution parameters as ported (refuse.go), from the file that honors them.
 func init() {
-	registerRunParams("timeoutMs", "maxRuntimeMs", "checkpointBeforeDeadlineMs", "output")
+	registerRunParams("timeoutMs", "maxRuntimeMs", "checkpointBeforeDeadlineMs")
 }
 
 // jsInteger is a whole number from a JSON tool call (float64) or from a test (an int of some width). A value above the
@@ -106,36 +106,6 @@ func checkpointParam(params map[string]any) (int, string) {
 	return int(n), ""
 }
 
-// outputParam resolves a single run's output file the way the original does: the call's `output` when it is set, else
-// the agent's own (its `rawOutput`), through its normalizeSingleOutputOverride — false (or "false") turns the output
-// file off, true (or "true") takes the agent's default, a non-empty string is the path, and an empty string clears the
-// agent's default. A type the schema does not allow is refused rather than dropped: the port never accepts and
-// ignores an input. The path itself is resolved by singleOutputPath.
-func outputParam(params map[string]any, agentDefault string) (string, string) {
-	raw, ok := params["output"]
-	if !ok || raw == nil {
-		raw = agentDefault
-	}
-	switch v := raw.(type) {
-	case nil:
-		return "", ""
-	case bool:
-		if !v {
-			return "", ""
-		}
-		return agentOutputPath(agentDefault), ""
-	case string:
-		switch v {
-		case "false":
-			return "", ""
-		case "true":
-			return agentOutputPath(agentDefault), ""
-		}
-		return v, ""
-	}
-	return "", "output must be a string or a boolean when provided."
-}
-
 // contextParam is the original's `context`: "fresh" or "fork", with its preflight's exact refusal for anything else.
 // The default is fresh — the port's native mode, a child that starts with the task alone.
 func contextParam(params map[string]any) (string, string) {
@@ -148,28 +118,6 @@ func contextParam(params map[string]any) (string, string) {
 		return "", fmt.Sprintf("Unsupported context '%v'; expected 'fresh' or 'fork'.", v)
 	}
 	return s, ""
-}
-
-// outputModeParam is the original's `outputMode`: "inline" (the default) or "file-only", with its error text.
-func outputModeParam(params map[string]any) (string, string) {
-	v, ok := params["outputMode"]
-	if !ok || v == nil {
-		return "inline", ""
-	}
-	s, isString := v.(string)
-	if !isString || (s != "inline" && s != "file-only") {
-		return "", "outputMode must be 'inline' or 'file-only'."
-	}
-	return s, ""
-}
-
-// agentOutputPath is an agent's own `output` frontmatter as a path: "" when it sets none (its `false`, its `true`, or
-// nothing at all).
-func agentOutputPath(defaultOutput string) string {
-	if defaultOutput == "" || defaultOutput == "false" || defaultOutput == "true" {
-		return ""
-	}
-	return defaultOutput
 }
 
 // singleOutputPath is the original's resolveSingleOutputPath over resolveSingleRunOutputBaseDir: an absolute output
@@ -241,11 +189,12 @@ func sanitizeRunPathSegment(value string) string {
 	return "unknown"
 }
 
-// readOnlyOutputTools are the original's READ_ONLY_OUTPUT_TOOLS: a child that has only these (with no MCP tool of its
-// own) cannot write the output file itself, so it is told the runtime persists its answer instead.
+// readOnlyOutputTools are the original's READ_ONLY_OUTPUT_TOOLS (minus `contact_supervisor`, which this port does not
+// register): a child that has only these (with no MCP tool of its own) cannot write the output file itself, so it is
+// told the runtime persists its answer instead.
 var readOnlyOutputTools = map[string]bool{
 	"read": true, "grep": true, "find": true, "ls": true, "web_search": true, "fetch_content": true,
-	"get_search_content": true, "source_check": true, "intercom": true, "contact_supervisor": true,
+	"get_search_content": true, "source_check": true, "intercom": true,
 	"structured_output": true, "watchdog_diff": true,
 }
 
@@ -271,7 +220,6 @@ func formatOutputPathInstruction(outputPath string, writeCapable bool) string {
 		delivery = strings.Join([]string{
 			"Return the complete artifact in your final response.",
 			"The runtime will persist it to exactly this path: " + outputPath,
-			"Do not call contact_supervisor merely because no write-capable tool is available.",
 		}, "\n")
 	}
 	return strings.Join([]string{

@@ -33,14 +33,14 @@ func TestRefusalMessage(t *testing.T) {
 	eq(t, sub.Refusal("x"), refusalHead+"x"+refusalTail, "the exact text")
 }
 
-// every parameter of the original's schema that a run does not honor is refused, one test case each. The six the
-// port honors (timeoutMs, maxRuntimeMs, checkpointBeforeDeadlineMs, output, context, outputMode) are checked by
-// runopts_test.go instead: their values are validated, not refused.
+// every parameter of the original's schema that a run does not honor is refused, one test case each. The ones the
+// port honors (agent, task, agentScope, cwd, model, thinking, includeProgress, action, timeoutMs, maxRuntimeMs,
+// checkpointBeforeDeadlineMs and context) are checked by their own tests instead: their values are validated, not
+// refused.
 func TestEveryUnportedParameterIsRefused(t *testing.T) {
 	honored := map[string]bool{
-		"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "async": true, "includeProgress": true,
-		"action": true, "timeoutMs": true, "maxRuntimeMs": true, "checkpointBeforeDeadlineMs": true, "output": true,
-		"context": true, "outputMode": true,
+		"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "includeProgress": true,
+		"action": true, "timeoutMs": true, "maxRuntimeMs": true, "checkpointBeforeDeadlineMs": true, "context": true,
 	}
 	special := map[string]bool{"workflow": true, "workflowScript": true, "workflowScriptPath": true}
 	names := sub.ToolParamNames()
@@ -65,8 +65,8 @@ func TestEveryUnportedParameterIsRefused(t *testing.T) {
 
 func TestSeveralUnportedParametersAreNamedTogether(t *testing.T) {
 	h, calls := refusedHost(t)
-	// `outputMode` is ported: it is validated elsewhere and never joins a refusal
-	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "outputMode": "file-only", "acceptance": "checked", "maxOutput": map[string]any{"lines": 10}})
+	// the unported options are named together, in the order the port refuses them
+	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "acceptance": "checked", "maxOutput": map[string]any{"lines": 10}})
 	wantRefusal(t, failure, "the `acceptance`, `maxOutput` options")
 	eq(t, len(*calls), 0, "no child started")
 }
@@ -75,16 +75,15 @@ func TestPortedOptionsNeverTriggerTheInstallRefusal(t *testing.T) {
 	h, calls := refusedHost(t)
 	// an action that reads an execution option ignores it, as the original's actions ignore an extra key: the port
 	// runs every one of them somewhere, so none may ever fall through to the install message — workflowScript and
-	// the other unported inputs still do (their tests above). resume + async is the pfc session's case: the
-	// original's resumeAsyncRun never reads `async` (a resume launches detached whatever the call says).
-	_, failure := h.Tool("subagent", map[string]any{"action": "resume", "id": "missing-run", "message": "go", "async": true, "context": "fresh", "outputMode": "file-only"})
+	// the other unported inputs still do (their tests above).
+	_, failure := h.Tool("subagent", map[string]any{"action": "resume", "id": "missing-run", "message": "go", "context": "fresh"})
 	if strings.Contains(failure, "Install the original extension") {
 		t.Errorf("a ported option refused with the install message: %s", failure)
 	}
 	if !strings.Contains(failure, "was not found") {
 		t.Errorf("resume still validates its target: %s", failure)
 	}
-	_, failure = h.Tool("subagent", map[string]any{"action": "status", "context": "fresh", "outputMode": "file-only"})
+	_, failure = h.Tool("subagent", map[string]any{"action": "status", "context": "fresh"})
 	if strings.Contains(failure, "Install the original extension") {
 		t.Errorf("a ported option refused with the install message: %s", failure)
 	}
@@ -117,22 +116,6 @@ func TestPortedOptionsNeverTriggerTheInstallRefusal(t *testing.T) {
 	eq(t, len(*calls), 0, "no child started")
 }
 
-func TestEveryRunDetaches(t *testing.T) {
-	h, calls := refusedHost(t)
-	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": true})
-	eq(t, failure, "", "async runs")
-	if !strings.Contains(string(raw), "Async: helper [run-") {
-		t.Errorf("receipt: %s", raw)
-	}
-	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": "yes"})
-	eq(t, failure, "async must be a boolean when provided.", "async type")
-	// A foreground run is not supported: async:false is refused before anything launches, never run in the foreground.
-	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": false})
-	eq(t, failure, "sync subagent runs are not supported; every run is async.", "async false is refused")
-	sub.WaitForRunsToSettle()
-	eq(t, len(*calls), 1, "only the detached child ran")
-}
-
 func TestWorkflowRunsAreRefused(t *testing.T) {
 	h, calls := refusedHost(t)
 	cases := []struct {
@@ -141,7 +124,7 @@ func TestWorkflowRunsAreRefused(t *testing.T) {
 	}{
 		// workflowScript is not an option at all any more (the schema dropped it), so it falls to the generic
 		// unported-option refusal; workflow and workflowScriptPath keep their workflow refusal.
-		{map[string]any{"workflowScript": "return 1", "async": true}, "the `workflowScript` option"},
+		{map[string]any{"workflowScript": "return 1"}, "the `workflowScript` option"},
 		{map[string]any{"workflowScriptPath": "w.js"}, "workflow runs (`workflowScriptPath`)"},
 		{map[string]any{"workflow": "review", "args": map[string]any{"task": "x"}}, "workflow runs (`workflow`)"},
 		{map[string]any{"workflowScript": "return 1", "workflowScriptPath": "w.js"}, "workflow runs (`workflowScriptPath`)"},
@@ -225,14 +208,6 @@ func TestTaskAndActionErrorsAreTheOriginals(t *testing.T) {
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper"})
 	wantRefusal(t, failure, "a run without `task`")
 	eq(t, len(*calls), 0, "no child started")
-}
-
-func TestUnportedToolsRefuse(t *testing.T) {
-	h, _ := refusedHost(t)
-	_, failure := h.Tool("bg_wait", map[string]any{})
-	wantRefusal(t, failure, "waiting for background work (`bg_wait`)")
-	_, failure = h.Tool("subagent_supervisor", map[string]any{"action": "pending"})
-	wantRefusal(t, failure, "the supervisor channel (`subagent_supervisor`)")
 }
 
 // The original's other slash commands are not registered: a command the port lacks is not offered, and the README says so.

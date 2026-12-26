@@ -30,15 +30,15 @@ type action struct {
 
 var (
 	// runParams are the parameters an execution ({agent, task}) honors.
-	runParams = map[string]bool{"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "async": true, "includeProgress": true}
+	runParams = map[string]bool{"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "includeProgress": true}
 	actions   = map[string]*action{}
 )
 
 // portedEverywhere are the options the port runs on every path where one can appear, so an action that does not read
 // one ignores it as the original's actions ignore an extra key — none may ever fall through to the install refusal.
-// `context` and `outputMode` are launch options; `async` marks detached runs at launch and the original's resume
-// never reads it (resumeAsyncRun launches detached whatever the call says — the pfc session's resume + async case).
-var portedEverywhere = map[string]bool{"context": true, "outputMode": true, "async": true}
+// `context` is a launch option; every run is a background run, and `output`/`outputMode` come from the agent's
+// frontmatter, so none of those three is a call option any more.
+var portedEverywhere = map[string]bool{"context": true}
 
 // registerRunParams marks execution parameters as ported.
 func registerRunParams(names ...string) {
@@ -130,11 +130,4 @@ func refuseUnsupported(params map[string]any, name string) string {
 		return refusal(optionsFeature(set))
 	}
 	return ""
-}
-
-// refuseTool is a tool the port declares so the model sees the original's tool list, and refuses to run.
-func refuseTool(feature string) sdk.ToolFunc {
-	return func(_ sdk.Context, _ map[string]any) (any, error) {
-		return nil, sdk.NewToolError(refusal(feature))
-	}
 }

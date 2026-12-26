@@ -91,7 +91,7 @@ func bridgeToChildren(_ sdk.Context, data any) error {
 }
 
 // pushEventToParent opens the child's event connection to the parent's link, sends one contained event, and waits for
-// the parent's ack — the shape of askParent (contact.go) with no answer to wait for: the ack is the answer. It dials
+// the parent's ack — a one-line request with no answer to wait for: the ack is the answer. It dials
 // only a directory it has verified (link.go's rule for both ends: a squatted or symlinked path is not this link), and
 // the dial retries because the parent's link may still be starting, exactly as serveParentLink's does. The caller runs
 // it on its own goroutine, so its worst case — the retries, then the ack timeout — is its own.

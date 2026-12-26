@@ -37,10 +37,6 @@ func toolDefs() map[string]toolDef {
 	return defs
 }
 
-func textResult(text string, isError bool) sdk.ToolResult {
-	return sdk.ToolResult{Content: text, IsError: isError}
-}
-
 func init() {
 	registerAction("list", []string{"agentScope", "capabilities"}, func(ctx sdk.Context, params map[string]any) (any, error) {
 		return manageOutcome(listAgents(ctx.Cwd(), params))
@@ -76,28 +72,6 @@ func New() *sdk.Extension {
 func Register(e *sdk.Extension) {
 	defs := toolDefs()
 
-	// The tools the original registers besides subagent: a wait tool and the supervisor channel are declared so the
-	// model sees the same tools, and refuse (refuse.go).
-	e.RegisterTool(sdk.ToolDefinition{Name: "bg_wait", Label: "Wait for Background Work", Description: defs["bg_wait"].Description, Parameters: defs["bg_wait"].Parameters,
-		Execute: refuseTool("waiting for background work (`bg_wait`)")})
-	e.RegisterTool(sdk.ToolDefinition{Name: "subagent_supervisor", Label: "Subagent Supervisor", Description: defs["subagent_supervisor"].Description, Parameters: defs["subagent_supervisor"].Parameters,
-		Execute: refuseTool("the supervisor channel (`subagent_supervisor`)")})
-	// contact_supervisor is the child's question channel (contact.go): declared only in a delegated child, where it
-	// works — a top-level session has no supervisor of its own to contact.
-	if os.Getenv("PIG_SUBAGENT") == "1" {
-		e.RegisterTool(sdk.ToolDefinition{
-			Name: "contact_supervisor", Label: "Contact Supervisor",
-			Description: "Ask the supervising session for direction when you are blocked on a decision only it can make: sends the question and blocks for its answer (at most five minutes), then returns it. If it does not answer, continue with your best judgment. Do not use it for work you can do yourself.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"message": map[string]any{"type": "string", "description": "The question or direction you need from the supervisor."},
-				},
-				"required": []string{"message"},
-			},
-			Execute: executeContactSupervisor,
-		})
-	}
 	e.RegisterTool(sdk.ToolDefinition{
 		Name: subagentName, Label: "Subagent", Description: defs[subagentName].Description, Parameters: defs[subagentName].Parameters,
 		PromptSnippet:    promptSnippet,
@@ -155,10 +129,6 @@ func Register(e *sdk.Extension) {
 			// the original's pi.sendMessage for its completion notifications: triggerTurn wakes the model
 			return ctx.SendMessage(subagentNotifyType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
 		})
-		setQuestionSender(func(content string, display bool) error {
-			// a child's parked question wakes the session the same way (contact.go)
-			return ctx.SendMessage(subagentQuestionType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
-		})
 		fleet.reset()
 		// The fleet this session had re-attaches from its sidecar (sidecar.go): the runs it showed before the process
 		// exited, a run that had not finished paused — and from here every transition is written back to it.
@@ -176,7 +146,6 @@ func Register(e *sdk.Extension) {
 		setParentSessionID("")
 		closeSessionLink()
 		setCompletionSender(nil)
-		setQuestionSender(nil)
 		setBridgeEmitter(nil)    // a child's push arriving now is refused, never emitted into a dead session's bus
 		releaseBridgeListeners() // the pair this session bound at start
 		closeInspectTempFiles()  // the inspect snapshots' blocking handles close, then the copies are removed
@@ -325,24 +294,14 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if msg != "" {
 		return nil, sdk.NewToolError(msg)
 	}
-	if _, msg := asyncParam(params); msg != "" {
-		return nil, sdk.NewToolError(msg)
-	}
-	outputFile, msg := outputParam(params, a.Output)
-	if msg != "" {
-		return nil, sdk.NewToolError(msg)
-	}
 	contextMode, msg := contextParam(params)
 	if msg != "" {
 		return nil, sdk.NewToolError(msg)
 	}
-	outputMode, msg := outputModeParam(params)
-	if msg != "" {
-		return nil, sdk.NewToolError(msg)
-	}
-	if params["outputMode"] == nil && a.OutputMode != "" {
-		outputMode = a.OutputMode // the agent's frontmatter default, between the call and "inline"
-	}
+	// The output file and its mode come from the agent's own frontmatter: the call has no `output`/`outputMode`
+	// options any more (runopts.go binds what the definition declares).
+	outputFile := a.Output
+	outputMode := a.OutputMode
 	var forkID string
 	if contextMode == "fork" || (params["context"] == nil && a.DefaultContext == "fork") {
 		// explicit fork is strict with the original's errors; the agent's implicit `defaultContext: fork` prefers a

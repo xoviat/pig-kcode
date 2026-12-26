@@ -12,10 +12,17 @@ matrix without macOS:
   the session-start deselection and the before-agent-start injection. The
   `subagent` tool is registered and available from the first prompt.
 - **Background runs only**: every `subagent` launch detaches and returns the
-  `Async: <agent> [<id>]` receipt; `async: false` is refused with "sync
-  subagent runs are not supported; every run is async." The foreground result
-  path is deleted: deadline failures, output references and progress records
-  surface through the run's `status` action and the completion notification.
+  `Async: <agent> [<id>]` receipt — the foreground result path is deleted,
+  and deadline failures, output references and progress records surface
+  through the run's `status` action and the completion notification.
+- **Tools and options removed**: `bg_wait`, `subagent_supervisor` and
+  `contact_supervisor` are no longer registered, and with them the whole
+  question channel goes — the `reply` action, the parked-question plumbing
+  and the link's question opening (the parent link now carries the event
+  bridge and the hello/op channel only). The `async`, `output` and
+  `outputMode` call options are gone from the schema and refused as unported
+  when a call sets them; an agent's own `output`/`outputMode` frontmatter
+  still binds the answer to a file, and `context` stays a call option.
 - **Two model tiers, configured through pig-whoami**: `model` (the call's
   parameter or the agent's frontmatter) may only be `reasoning` or `default`
   (the empty string and the legacy `inherit` mean default). `reasoning`

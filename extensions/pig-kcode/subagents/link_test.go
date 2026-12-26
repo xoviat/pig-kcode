@@ -182,13 +182,10 @@ func TestParentLinkDirVerification(t *testing.T) {
 		if err := ensureParentLinkDir(rt, false); err == nil || !strings.Contains(err.Error(), "unsafe mode") {
 			t.Fatalf("expected dialer check to refuse unsafe mode, got %v", err)
 		}
-		// the two second connections verify the directory before they dial, the way serveParentLink does: an event
-		// push or a question never reaches a socket this session has not checked
+		// the second connection verifies the directory before it dials, the way serveParentLink does: an event push
+		// never reaches a socket this session has not checked
 		if err := pushEventToParent("sess-unsafe", "demo:x", nil); err == nil || !strings.Contains(err.Error(), "unsafe mode") {
 			t.Errorf("the event push did not refuse an unsafe directory: %v", err)
-		}
-		if _, err := askParent("sess-unsafe", "child-1", "hi", time.Second); err == nil || !strings.Contains(err.Error(), "unsafe mode") {
-			t.Errorf("the question did not refuse an unsafe directory: %v", err)
 		}
 	})
 	t.Run("refuses symlink dir", func(t *testing.T) {

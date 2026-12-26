@@ -175,8 +175,8 @@ and every run is a background run:
   `pig --mode rpc` process: the call returns `Async: <agent> [<id>]` at once,
   the run lives in the fleet views, and its completion arrives as a
   `subagent-notify` notification that wakes the session. There is no
-  foreground run: `async: false` is refused. Manage a run with `stop`,
-  `interrupt`, `resume` and `steer`;
+  foreground run and no `async` option: every launch detaches. Manage a run
+  with `stop`, `interrupt`, `resume` and `steer`;
 - **model** — a run spawns one of two tiers, named by the call's `model` or
   the agent's frontmatter `model` (the call wins): `reasoning` spawns the
   `reasoningModel` the pig-whoami config names, `default` (the default) spawns
@@ -184,11 +184,10 @@ and every run is a background run:
 - **thinking** — the parent's launch-time `thinking` parameter
   (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`) overrides the agent's
   own for that run;
-- run options: `timeoutMs`, `output` (bind the answer to a file), `context`
-  (`fresh` | `fork` — a branched copy of this session's transcript),
-  `outputMode: "file-only"`, `checkpointBeforeDeadlineMs`; a child that needs
-  direction mid-run asks with `contact_supervisor {message}` and waits for
-  `reply {id, message}`;
+- run options: `timeoutMs`, `context` (`fresh` | `fork` — a branched copy of
+  this session's transcript), `checkpointBeforeDeadlineMs` and
+  `includeProgress`. The output file is the agent's own `output` /
+  `outputMode` frontmatter — the call has no `output` option;
 - `/run-chain <chain> <task>` runs a `.chain.md` chain (`.pi/chains/` or
   `~/.pi/agent/chains/`): each step's answer flows into the next as
   `{previous}`.
