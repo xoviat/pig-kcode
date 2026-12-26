@@ -20,6 +20,7 @@ jobs:
           # The newest `go` directive in the tree: extensions/pi-subagents.
           go-version-file: extensions/pi-subagents/go.mod
       - name: Test
+        shell: bash
         run: |
           set -euo pipefail
           go -C extensions/pig-pwr test ./internal/...
@@ -27,6 +28,7 @@ jobs:
           go -C extensions/pi-permission-system test ./...
           go -C extensions/pi-subagents test ./...
       - name: Vet
+        shell: bash
         run: |
           set -euo pipefail
           go -C extensions/pig-pwr vet ./internal/...
