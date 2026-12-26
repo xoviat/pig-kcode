@@ -32,6 +32,9 @@ matrix without macOS:
 - **`workflowScript` removed entirely**: the option is gone from the tool's
   schema, so a call that sets it gets the generic unported-option refusal;
   `workflow` and `workflowScriptPath` keep their workflow refusal.
+- **Rex pane support removed**: `rexpanes.go`, its tests and the `rexPanes`
+  setting are gone — `paneHostFor` runs Herdr Desktop panes only (the unused
+  runner goes with them).
 - **CI drops macOS**: the hosted macOS runners are not acquired reliably (gh
   issue — jobs die with "not acquired by Runner"), so the matrix is ubuntu +
   windows; the macOS-specific test fixes from 0.2.0 remain.

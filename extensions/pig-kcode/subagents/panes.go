@@ -169,7 +169,7 @@ func paneAnswer(dir, id, agent string, finished bool, exit int, screen func() st
 	return res
 }
 
-// paneRunner runs one child in a pane (Herdr Desktop's paneHost, Rex's rexHost).
+// paneRunner runs one child in a pane (Herdr Desktop's paneHost).
 type paneRunner interface {
 	run(done <-chan struct{}, req childRequest, agent string) (childResult, error)
 }
