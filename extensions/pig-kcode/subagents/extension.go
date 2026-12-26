@@ -90,7 +90,7 @@ func init() {
 }
 
 // extensionHooks add what a slice registers (tools, commands, events, flags) to the extension. A slice appends its hook from
-// an init() in its own file, so no slice edits Extension() for another.
+// an init() in its own file, so no slice edits New() for another.
 var extensionHooks []func(e *sdk.Extension)
 
 // manageOutcome is the tool result of a management action.
@@ -102,9 +102,17 @@ func manageOutcome(r manageResult) (any, error) {
 	return explicitOK{Content: r.text, Details: map[string]any{"mode": "management", "results": []any{}}}, nil
 }
 
-// Extension returns the subagents extension.
-func Extension() *sdk.Extension {
+// New returns the subagents extension.
+func New() *sdk.Extension {
 	e := sdk.New(extensionID)
+	Register(e)
+	return e
+}
+
+// Register wires the subagents extension onto e: pig-kcode's factory registers
+// all four extensions' handlers on one *sdk.Extension, and a standalone
+// pi-subagents still registers itself under its own name.
+func Register(e *sdk.Extension) {
 	defs := toolDefs()
 
 	// The tools the original registers besides subagent: a wait tool and the supervisor channel are declared so the
@@ -254,7 +262,6 @@ func Extension() *sdk.Extension {
 	for _, hook := range extensionHooks {
 		hook(e)
 	}
-	return e
 }
 
 // executeSubagent runs a management action (list, get) or one agent; every other input is refused (refuse.go).

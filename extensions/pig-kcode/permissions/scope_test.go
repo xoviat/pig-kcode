@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	pps "github.com/MichaelKinsy/pigpen/pi-permission-system"
+	pps "github.com/xoviat/pig-kcode/permissions"
 )
 
 // The scopes and handlers the port does not read yet refuse instead of allowing (unported.go): project scope, agent scope, the
@@ -38,7 +38,7 @@ func newScopeRig(t *testing.T, config string) *scopeRig {
 		os.WriteFile(configPath(), []byte(config), 0o644)
 	}
 	r := &scopeRig{cwd: t.TempDir(), agent: dir, trusted: true}
-	r.h = StartHost(t, pps.Extension(), HostOptions{Cwd: r.cwd, OnCall: func(method string, args map[string]any) (map[string]any, string) {
+	r.h = StartHost(t, pps.New(), HostOptions{Cwd: r.cwd, OnCall: func(method string, args map[string]any) (map[string]any, string) {
 		switch method {
 		case "isProjectTrusted":
 			if r.trustErr {

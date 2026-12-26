@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // resumeSidecar is a sidecar as a recovered session writes it: one paused run with its child session pinned and its
@@ -104,7 +104,7 @@ func TestResumeCwdWhenTheRunRecordedNone(t *testing.T) {
 	sessions := tmp(t)
 	writeFile(t, filepath.Join(sessions, "s1.subagents.json"), noCwd)
 	session := "s1"
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd, Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
+	h := StartHost(t, New(), HostOptions{Cwd: cwd, Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
 		switch method {
 		case "getSessionFile":
 			return map[string]any{"sessionFile": filepath.Join(sessions, session+".jsonl")}, ""
@@ -150,7 +150,7 @@ func TestResumeReattachesTheFleet(t *testing.T) {
 	sessions := tmp(t)
 	writeFile(t, filepath.Join(sessions, "s1.subagents.json"), resumeSidecar)
 	session := "s1"
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd, Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
+	h := StartHost(t, New(), HostOptions{Cwd: cwd, Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
 		switch method {
 		case "getSessionFile":
 			return map[string]any{"sessionFile": filepath.Join(sessions, session+".jsonl")}, ""

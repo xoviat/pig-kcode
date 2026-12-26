@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // bridgeHost starts the extension against a fake host whose session id is id: session_start then opens this
 // session's link (link.go) and binds the bridge the way a real session does.
 func bridgeHost(t *testing.T, id string) *Host {
 	t.Helper()
-	return StartHost(t, sub.Extension(), HostOptions{Cwd: t.TempDir(), Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
+	return StartHost(t, sub.New(), HostOptions{Cwd: t.TempDir(), Mode: "rpc", OnCallValue: func(method string, args map[string]any) (any, string) {
 		if method == "sessionRead" && args["method"] == "getSessionId" {
 			return id, ""
 		}

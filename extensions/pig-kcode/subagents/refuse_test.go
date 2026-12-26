@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // Everything the port does not run is refused with one message that names the original (refuse.go), and nothing runs.
@@ -22,7 +22,7 @@ func refusedHost(t *testing.T) (*Host, *[]sub.ChildRequest) {
 	cwd := tmp(t)
 	withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	return StartHost(t, Extension(), HostOptions{Cwd: cwd}), calls
+	return StartHost(t, New(), HostOptions{Cwd: cwd}), calls
 }
 
 func wantRefusal(t *testing.T, failure, feature string) {

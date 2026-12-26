@@ -34,8 +34,8 @@ import (
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
-	"example.com/pig-pwr/internal/awake"
-	"example.com/pig-pwr/internal/diag"
+	"github.com/xoviat/pig-kcode/pigpwr/internal/awake"
+	"github.com/xoviat/pig-kcode/pigpwr/internal/diag"
 )
 
 // statusKey is the footer status line shown while the system is held awake.
@@ -45,10 +45,17 @@ const statusKey = "pig-pwr"
 // glyph keeps the footer short.
 const statusIcon = "⚡"
 
-// Extension builds the pig-pwr factory.
-func Extension() *sdk.Extension {
+// New builds the pig-pwr factory.
+func New() *sdk.Extension {
 	ext := sdk.New("pig-pwr")
+	Register(ext)
+	return ext
+}
 
+// Register wires pig-pwr's lifecycle handlers onto ext: the pig-kcode
+// package registers all four extensions' factories on one *sdk.Extension,
+// and a standalone pig-pwr still registers itself under its own name.
+func Register(ext *sdk.Extension) {
 	engine := awake.New(func(message string) {
 		diag.Logf("%s", message)
 	})
@@ -123,8 +130,6 @@ func Extension() *sdk.Extension {
 		ctx.ClearStatus(statusKey)
 		return nil, nil
 	})
-
-	return ext
 }
 
 // readSettings reads the pig-pwr keys from the host's effective settings. A

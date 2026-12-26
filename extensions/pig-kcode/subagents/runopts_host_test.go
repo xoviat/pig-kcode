@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // toolContent is the tool result's text, its JSON escapes decoded (a Windows path is escaped in the raw bytes).
@@ -85,7 +85,7 @@ func TestTimeoutMsEndsTheRunAtItsDeadline(t *testing.T) {
 	})
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	start := time.Now()
 	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "timeoutMs": 250})
@@ -108,7 +108,7 @@ func TestOutputBindsTheAnswerToAFile(t *testing.T) {
 	calls := fakeChildren(t, map[string]string{"report": "the findings"})
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "write the report", "output": "notes/report.md"})
 	eq(t, failure, "", "the run")
@@ -148,7 +148,7 @@ func TestAgentOutputModeFrontmatterIsTheDefault(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "pointer.md"),
 		"---\nname: pointer\ndescription: Writes\noutput: draft.md\noutputMode: file-only\n---\n\nYou write.\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "pointer", "task": "draft it"})
 	eq(t, failure, "", "the run")
@@ -174,7 +174,7 @@ func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "writer.md"),
 		"---\nname: writer\ndescription: Writes\ntools: read, grep\noutput: draft.md\n---\n\nYou write.\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "writer", "task": "draft it"})
 	eq(t, failure, "", "the agent's own output is used")
@@ -217,7 +217,7 @@ func TestCheckpointBeforeDeadlineMsIsAccepted(t *testing.T) {
 	cwd := tmp(t)
 	withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": true,
 		"timeoutMs": 60_000, "checkpointBeforeDeadlineMs": 30_000})

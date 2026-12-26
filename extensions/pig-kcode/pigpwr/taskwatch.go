@@ -7,9 +7,9 @@ import (
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
-	"example.com/pig-pwr/internal/awake"
-	"example.com/pig-pwr/internal/bgtasks"
-	"example.com/pig-pwr/internal/diag"
+	"github.com/xoviat/pig-kcode/pigpwr/internal/awake"
+	"github.com/xoviat/pig-kcode/pigpwr/internal/bgtasks"
+	"github.com/xoviat/pig-kcode/pigpwr/internal/diag"
 )
 
 // taskWatch is one pig-bg-tasks busy subscription. It owns the reader

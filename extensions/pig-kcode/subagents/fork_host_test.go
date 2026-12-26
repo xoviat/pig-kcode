@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // sessionHost is a fake whose session answers name one parent file, one child directory and one branch.
@@ -71,7 +71,7 @@ func startForkHost(t *testing.T, cwd string, s sessionHost) (*Host, *[]sub.Child
 	prev := sub.ChildSessionDirFor() // TestMain pins one for the whole binary; restore what this test replaces
 	sub.SetChildSessionDir(s.childDir)
 	t.Cleanup(func() { sub.SetChildSessionDir(prev) })
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd, OnCallValue: s.handler()})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd, OnCallValue: s.handler()})
 	return h, calls
 }
 

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	pps "github.com/MichaelKinsy/pigpen/pi-permission-system"
+	pps "github.com/xoviat/pig-kcode/permissions"
 )
 
 // harnessConfig mirrors the config the pigpen harness runs with: everything the session allows by name, an ask for
@@ -212,7 +212,7 @@ func TestAskWithoutUI(t *testing.T) {
 	os.MkdirAll(filepath.Dir(configPath()), 0o755)
 	os.WriteFile(configPath(), []byte(`{"permission":{"*":"ask"}}`), 0o644)
 	mode := "json"
-	h := StartHost(t, pps.Extension(), HostOptions{Mode: mode})
+	h := StartHost(t, pps.New(), HostOptions{Mode: mode})
 	r := &adapterRig{h: h}
 	h.Fire("session_start", map[string]any{})
 	blocked, reason := r.toolCall("foo", nil)

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	sub "github.com/MichaelKinsy/pigpen/pi-subagents"
+	sub "github.com/xoviat/pig-kcode/subagents"
 )
 
 // skipPanesOnWindows skips a test that asserts a child ran in a Herdr pane: panesEnabled never enables panes on Windows
@@ -39,7 +39,7 @@ var (
 	tmp          = sub.Tmp
 	agentMD      = sub.AgentMD
 	withTempHome = sub.WithTempHome
-	Extension    = sub.Extension
+	New          = sub.New
 )
 
 func fakeChildren(t *testing.T, outputs map[string]string) *[]sub.ChildRequest {
@@ -67,7 +67,7 @@ func TestNestedCallsAreBlockedBeforeAnyChild(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
 	writeFile(t, filepath.Join(cwd, ".pi", "chains", "c.chain.md"), "---\nname: c\ndescription: C\n---\n\n## helper\n\nGo\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t"})
 	if !strings.HasPrefix(failure, "Nested subagent call blocked (depth=2, max=2).") {
 		t.Errorf("tool: %q", failure)
@@ -87,7 +87,7 @@ func TestSingleRunThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, "sub", "x"), "")
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(home, ".pi", "agent", "agents", "mine.md"), agentMD("mine", "Mine", "Mine."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "build", "cwd": "sub", "model": "p/m:low"})
 	eq(t, failure, "", "failure")
@@ -119,7 +119,7 @@ func TestChainThroughTheCommand(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "a.md"), agentMD("a", "A", "A."))
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "b.md"), agentMD("b", "B", "B."))
 	writeFile(t, filepath.Join(cwd, ".pi", "chains", "ab.chain.md"), "---\nname: ab\ndescription: AB\n---\n\n## a\n\n{task}\n\n## b\n\n{previous}\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 	eq(t, h.Command("run-chain", "  ab   the request  "), "", "command")
 	eq(t, len(*calls), 2, "children")
 	eq(t, (*calls)[0].Stdin, "Task: the request", "first step")
@@ -149,7 +149,7 @@ func TestExtensionsThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"defaultExtensions": ["/provider.ts"]}}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), agentMD("def", "Def", "Def."))
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "none.md"), "---\nname: none\ndescription: None\nextensions:\nsubagentOnlyExtensions: /child.ts\n---\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -186,7 +186,7 @@ func TestModelSettingsThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"defaultModel": "p/default", "agentOverrides": {"def": {"model": "p/role", "thinking": "off"}}}}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), agentMD("def", "Def", "Def."))
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "other.md"), agentMD("other", "Other", "Other."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -221,7 +221,7 @@ func TestSubagentToolPanes(t *testing.T) {
 	cwd := tmp(t)
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -243,7 +243,7 @@ func TestSubagentToolRexPanes(t *testing.T) {
 	cwd := tmp(t)
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -267,7 +267,7 @@ func TestChainPanes(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "a.md"), agentMD("a", "A", "A."))
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "b.md"), agentMD("b", "B", "B."))
 	writeFile(t, filepath.Join(cwd, ".pi", "chains", "ab.chain.md"), "---\nname: ab\ndescription: AB\n---\n\n## a\n\n{task}\n\n## b\n\n{previous}\n")
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 	eq(t, h.Command("run-chain", "ab the request"), "", "command")
 	eq(t, []any{fakeCalls("terminal.run"), len(*hidden)}, []any{2, 0}, "two panes, no hidden child")
 }
@@ -282,7 +282,7 @@ func TestPaneChildGetsTheParentSessionDir(t *testing.T) {
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"herdrPanes": true}}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd, OnCallValue: func(method string, args map[string]any) (any, string) {
+	h := StartHost(t, New(), HostOptions{Cwd: cwd, OnCallValue: func(method string, args map[string]any) (any, string) {
 		switch method {
 		case "getSessionFile":
 			return map[string]any{"sessionFile": filepath.Join(sessions, "1_parent.jsonl")}, ""
@@ -311,7 +311,7 @@ func TestIncludeProgressIsHonored(t *testing.T) {
 	fakeChildren(t, map[string]string{"build": "built it\nsecond line"})
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "build"})
 	eq(t, failure, "", "run")

@@ -89,9 +89,17 @@ func blockResult(reason string) map[string]any {
 	return map[string]any{"block": true, "reason": reason}
 }
 
-// Extension returns the permission gate.
-func Extension() *sdk.Extension {
+// New returns the permission gate.
+func New() *sdk.Extension {
 	e := sdk.New(extensionID)
+	Register(e)
+	return e
+}
+
+// Register wires the permission gate onto e: pig-kcode's factory registers
+// all four extensions' handlers on one *sdk.Extension, and a standalone
+// pi-permission-system still registers itself under its own name.
+func Register(e *sdk.Extension) {
 	st := &state{}
 
 	e.OnEvent(sdk.EventSessionStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
@@ -190,5 +198,4 @@ func Extension() *sdk.Extension {
 		return nil, nil
 	})
 	e.OnEvent(sdk.EventInput, st.skillInput)
-	return e
 }

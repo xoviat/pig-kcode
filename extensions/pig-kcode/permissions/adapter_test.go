@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	pps "github.com/MichaelKinsy/pigpen/pi-permission-system"
+	pps "github.com/xoviat/pig-kcode/permissions"
 )
 
 func eq(t *testing.T, got, want any, what string) {
@@ -53,7 +53,7 @@ func rigWith(t *testing.T, config string, active ...string) *adapterRig {
 	for _, n := range []string{"read", "bash", "edit", "write", "task"} {
 		all = append(all, map[string]any{"name": n})
 	}
-	r.h = StartHost(t, pps.Extension(), HostOptions{OnCall: func(method string, args map[string]any) (map[string]any, string) {
+	r.h = StartHost(t, pps.New(), HostOptions{OnCall: func(method string, args map[string]any) (map[string]any, string) {
 		switch method {
 		case "getActiveTools":
 			return map[string]any{"tools": r.active}, ""
@@ -188,7 +188,7 @@ func TestAdapterSkillRead(t *testing.T) {
 	os.MkdirAll(filepath.Dir(configPath()), 0o755)
 	os.WriteFile(configPath(), []byte(`{"permission":{"*":"ask","path":"allow","external_directory":"allow","read":"allow"}}`), 0o644)
 	cwd := t.TempDir()
-	h := StartHost(t, pps.Extension(), HostOptions{Cwd: cwd})
+	h := StartHost(t, pps.New(), HostOptions{Cwd: cwd})
 	r := &adapterRig{h: h}
 	h.Fire("session_start", map[string]any{})
 	prompt := "x\n<available_skills>\n<skill>\n<name>demo</name>\n<description>d</description>\n<location>" + cwd +

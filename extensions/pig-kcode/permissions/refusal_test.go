@@ -49,16 +49,16 @@ func TestRefusalNamesThePackageAndTheOriginal(t *testing.T) {
 	eq(t, originalSpec, "npm:"+id.OriginalName+"@"+id.OriginalVersion, "the pinned original")
 
 	var pkg struct{ Name string }
-	if readJSONFile(t, "../../package.json", &pkg) {
+	if readJSONFile(t, "../../../package.json", &pkg) {
 		eq(t, pkg.Name, id.Package, "package.json name")
 	}
 	var orig struct{ Name, Version string }
-	if readJSONFile(t, "../../port/oracle/packages/pi-permission-system/package.json", &orig) {
+	if readJSONFile(t, "../../../port/oracle/packages/pi-permission-system/package.json", &orig) {
 		eq(t, orig.Name, id.OriginalName, "the vendored original's name")
 		eq(t, orig.Version, id.OriginalVersion, "the vendored original's version")
 	}
 	var prov struct{ Upstreams []struct{ Name string } }
-	if readJSONFile(t, "../../provenance.json", &prov) {
+	if readJSONFile(t, "../../../provenance.json", &prov) {
 		eq(t, len(prov.Upstreams), 1, "one upstream")
 		eq(t, prov.Upstreams[0].Name, id.OriginalName, "provenance.json names the original")
 	}
