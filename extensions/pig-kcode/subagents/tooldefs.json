@@ -28,13 +28,6 @@
    "type": "object"
   }
  },
- "subagents_enable": {
-  "description": "Enable pi-subagents delegation and management tools without launching work. Call when delegation is authorized by the current request or applicable user/project instructions, or when managing existing runs. Direct execution is the default; complexity alone never authorizes delegation. Full tools are available on the next model request.",
-  "parameters": {
-   "properties": {},
-   "type": "object"
-  }
- },
  "subagent_supervisor": {
   "description": "Native pi-subagents supervisor channel. Use reply/pending/status to answer child subagent requests without overriding pi-intercom.",
   "parameters": {
@@ -66,7 +59,7 @@
   }
  },
  "subagent": {
-  "description": "Delegate one child with {agent,task?}; otherwise choose exactly one of {workflowScript,args?}, {workflowScriptPath,args?} or {workflow,args}. agent/task exclude workflow inputs; task excludes action. agent may target management actions. action is management/control; validate accepts either script without launching. workflowScriptPath loads from request cwd before sandbox execution.\nScripts: JavaScript statement bodies with explicit return, top-level await, plain helpers/Promise chains; nested async function/arrow/method helpers are rejected. Await runs.run('key',{agent,task}) before .output; await runs.all([{key,agent,task},...]) for an ordered array, not a key map. Observe every stored run promise with direct await, Promise.race or Promise.all. Await/return runs.steer(key,message,options?) for a prior key, never raw run ids; queued/delivered/missed/failed receipts are not compliance proof.\nBefore advanced orchestration (runs.lanes, rolling fanout, mission state, handoffs), read {action:\"guide\",topic:\"workflows\"} or the pi-subagents skill. Raw-script sandboxes add deeply frozen args; all sandboxes provide runs, emit, console, JavaScript and enabled mission state, with no filesystem/shell/Pi tools/host globals. External CLI agents support native options only when their runner declares them; read guide tool-reference before passing model, structured output, acceptance/agentContract, tool budget, fast, fork context or skills/tools.\nModel override: first call {action:\"models\"}; copy exact provider/id, not agent names. Thinking uses model suffix, not watchdog-only thinking.\nNamed resources: {workflow:'review',args:{task:'...'}} or {workflow:'run-ci',args:{command:'npm test'}}. Raw scripts also accept bounded plain-data args; raw-script args persist as evidence, so never include secrets. worktree:true requires clean source; baseRef defaults to HEAD at allocation or a supported named ref, never full 40/64-character commit IDs or revision expressions.\n\nSAFETY-CRITICAL SUBAGENT GUIDANCE:\n• Direct parent execution is the default. Invoke subagents only when delegation is authorized by the operator's current request or applicable user/project instructions; task size, complexity, risk, tool-call count, or recipe fit do not independently authorize delegation.\n• First call {action:\"list\",capabilities:true}: executable, non-disabled agents only; external-cli requires runner.available === true. Passive PATH/PATHEXT/X_OK is not authentication/version/launch proof; preflight is authoritative.\n• Workflow, child launch, prompt runtime, extension load or child tooling failure is a lane infrastructure blocker. Stop; report exact failure, run/status and repo/cwd/worktree/branch/ref; verify clean worktree or capture partial diff before same-protocol retry or asking the owner. Never silently switch to interactive_shell, pi -ne, Codex/Claude/Cursor CLI or foreground/external mode: governed-workflow fallback requires explicit owner approval, not Pi core's generic pi -ne hint. Explicit foreground/CLI requests and work outside that protocol remain valid.\n• Omit action for execution. For an authorized delegated multi-step/parallel workflow: exactly one top-level subagent workflow call with async:true; children launch only inside it.\n• Async follows asyncByDefault (normally true); async:false only to block the parent, not for final reviews/gates. Consume results at dependency barriers. Native async completion wakes this session: return control, no sleep/poll or bg_wait merely for a wake. bg_wait is for provider/detached work without native notification needing a same-turn result.\n• Ordinary child subagents are not orchestrators; only configured fanout within depth/session limits. For an authorized delegated workflow, keep one writer per cwd/worktree and isolate concurrent writers. Use fresh-context read-only reviewers when independent review was requested, then parent synthesis/fixes. Oracle/advisor unknowns use supervisor dialogue; one-shot only when requested.\n• Bind durable output on runs.run/runs.all, not task filename prose; return actual outputReference/outputPathMapping/artifactPaths, evidence and residual risks.\n• children.list is workflow-only, not an exhaustive list of direct native children: resume only resumable rows. When an intended child's exact run id is known, inspect it with {action:\"status\",id}; if status identifies the candidate, attempt {action:\"resume\",id,message}. Resume authoritatively checks eligibility, may reject it, and otherwise detaches a follow-up/challenge with the stored agent/model/tool contract. Use a labeled same-role fallback only when no known candidate exists or resume rejects eligibility. Scripts await runs.run(newKey,{resume:runId,task}); continue from latest returned runId. Each distinct resume pass needs a new stable key; same-key reuse requires identical launch parameters.\n• Named resources own authority; raw workflowScript/workflowScriptPath cannot use runs.host. Granted commands/relative outputs use workflow cwd, never per-step cwd.\n• Inspect asyncId/asyncDir (status.json, events.jsonl, logs) with status/debug.run; control with interrupt/stop/resume/steer. Read {action:\"guide\",topic:\"tool-reference\"} for controls/evidence gates.",
+  "description": "Delegate one child with {agent, task?}; omit action for execution, or name a management/control action (list, get, status, stop, interrupt, resume, steer). Every run is a background run: the call returns `Async: <agent> [<id>]` at once and the completion arrives as a notification that wakes this session — return control; no sleep, no poll, no bg_wait merely for a wake.\n\nModel: a run spawns one of two tiers. model:\"reasoning\" spawns the reasoning model configured in the pig-whoami config (reasoningModel); model:\"default\" — the default — spawns pig's own default model. No other model can be named. thinking (off/minimal/low/medium/high/xhigh/max) overrides the agent's thinking for this run.\n\nSAFETY-CRITICAL SUBAGENT GUIDANCE:\n• Direct parent execution is the default. Invoke subagents only when delegation is authorized by the operator's current request or applicable user/project instructions; task size, complexity, risk, tool-call count, or recipe fit do not independently authorize delegation.\n• First call {action:\"list\",capabilities:true}: executable, non-disabled agents only.\n• Child launch, prompt runtime, extension load or child tooling failure is an infrastructure blocker. Stop; report the exact failure and the run's status and cwd; never silently switch to an interactive shell or a foreground/external mode.\n• Consume results at dependency barriers; an async completion wakes this session natively.\n• Ordinary child subagents are not orchestrators; keep one writer per cwd and isolate concurrent writers. Use fresh-context read-only reviewers when independent review was requested, then parent synthesis/fixes. Oracle/advisor unknowns use supervisor dialogue; one-shot only when requested.\n• Bind durable output with `output`, not task filename prose; return the actual output path, evidence and residual risks.\n• Resume only resumable runs: inspect with {action:\"status\",id}; a follow-up resumes with {action:\"resume\",id,message} and reuses the persisted child model — resume does not accept a model override.\n• Inspect the detached run's asyncId/asyncDir with {action:\"status\"}; control it with interrupt/stop/resume/steer.",
   "parameters": {
    "properties": {
     "acceptance": {
@@ -144,7 +137,7 @@
      "type": "boolean"
     },
     "async": {
-     "description": "Background; default asyncByDefault. false only to block parent.",
+     "description": "Every run is a background run: absent or true detaches the child; false is refused (no foreground runs).",
      "type": "boolean"
     },
     "at": {
@@ -476,7 +469,7 @@
      "type": "string"
     },
     "model": {
-     "description": "Child model provider/id; bare id only if unique. Suffix :off/minimal/low/medium/high/xhigh/max overrides agent thinking default.",
+     "description": "Model tier for this child: \"reasoning\" spawns the reasoning model configured in the pig-whoami config (<config-root>/agent/extensions/pig-whoami/config.json, reasoningModel), \"default\" — the default — spawns pig's own default model. No other model can be named.",
      "type": "string"
     },
     "name": {
@@ -537,7 +530,7 @@
     },
     "preflight": {
      "additionalProperties": false,
-     "description": "workflowScript/workflowScriptPath only; display-only hints; coverage warns.",
+     "description": "workflowScriptPath only; display-only hints; coverage warns.",
      "properties": {
       "coverage": {
        "enum": [
@@ -688,15 +681,17 @@
      "type": "string"
     },
     "thinking": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "boolean"
-      }
+     "description": "Child thinking level for this run: off/minimal/low/medium/high/xhigh/max; overrides the agent's own thinking.",
+     "enum": [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
      ],
-     "description": "watchdog.configure only: off/minimal/low/medium/high/xhigh/max, inherit, false=off; true invalid. Dispatch ignores this; use model suffix."
+     "type": "string"
     },
     "timeoutMs": {
      "description": "Foreground and single async runs use config timeoutMs, else 30m; async composites have no default parent deadline. Alias maxRuntimeMs; must agree.",
@@ -805,13 +800,8 @@
      "minLength": 1,
      "type": "string"
     },
-    "workflowScript": {
-     "description": "Inline JavaScript statement body; raw/unknown provenance, no runs.host. Use explicit return and top-level await; see tool guidance/guide workflows.",
-     "minLength": 1,
-     "type": "string"
-    },
     "workflowScriptPath": {
-     "description": "Raw script file; host reads from request cwd before sandbox. Mutually exclusive with workflowScript and workflow.",
+     "description": "Raw script file; host reads from request cwd before sandbox. Mutually exclusive with workflow.",
      "minLength": 1,
      "type": "string"
     },

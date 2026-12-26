@@ -77,7 +77,20 @@ func TestTimeoutMsIsValidatedLikeTheOriginal(t *testing.T) {
 	eq(t, len(*calls), 0, "no child started")
 }
 
-// A run ends at its deadline: the child is stopped and the call fails with the original's terminal timeout text.
+// asyncRunID pulls the run id out of the `Async: <agent> [<id>]` receipt every launch returns.
+func asyncRunID(t *testing.T, raw []byte) string {
+	t.Helper()
+	s := string(raw)
+	start := strings.Index(s, "[")
+	end := strings.Index(s, "]")
+	if start < 0 || end < start {
+		t.Fatalf("no run id in %q", s)
+	}
+	return s[start+1 : end]
+}
+
+// A run ends at its deadline: the child is stopped and the run fails with the original's terminal timeout text —
+// reported by the `status` action, since the tool call itself only launches the background run.
 func TestTimeoutMsEndsTheRunAtItsDeadline(t *testing.T) {
 	sub.SetRunChild(t, func(done <-chan struct{}, req sub.ChildRequest) (sub.ChildResult, error) {
 		<-done
@@ -87,19 +100,33 @@ func TestTimeoutMsEndsTheRunAtItsDeadline(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
-	start := time.Now()
-	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "timeoutMs": 250})
-	elapsed := time.Since(start)
-	eq(t, failure, "Subagent timed out after 250ms.", "the deadline's terminal failure")
-	if elapsed < 200*time.Millisecond {
-		t.Errorf("the run ended after %v, before its deadline", elapsed)
+	for _, c := range []struct {
+		params map[string]any
+		want   string
+		after  time.Duration
+	}{
+		{map[string]any{"timeoutMs": 250}, "Subagent timed out after 250ms.", 200 * time.Millisecond},
+		{map[string]any{"maxRuntimeMs": 150}, "Subagent timed out after 150ms.", 0},
+		{map[string]any{"timeoutMs": 150, "maxRuntimeMs": 150}, "Subagent timed out after 150ms.", 0},
+	} {
+		params := map[string]any{"agent": "helper", "task": "t"}
+		for k, v := range c.params {
+			params[k] = v
+		}
+		start := time.Now()
+		raw, failure := h.Tool("subagent", params)
+		eq(t, failure, "", "the launch")
+		id := asyncRunID(t, raw)
+		sub.WaitForRunsToSettle()
+		if elapsed := time.Since(start); c.after > 0 && elapsed < c.after {
+			t.Errorf("the run ended after %v, before its deadline", elapsed)
+		}
+		status, failure := h.Tool("subagent", map[string]any{"action": "status", "id": id})
+		eq(t, failure, "", "status")
+		if !strings.Contains(toolContent(t, status), "error: "+c.want) {
+			t.Errorf("the deadline's terminal failure: %s", status)
+		}
 	}
-
-	// the alias behaves the same, and the two agree
-	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "maxRuntimeMs": 150})
-	eq(t, failure, "Subagent timed out after 150ms.", "maxRuntimeMs")
-	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "timeoutMs": 150, "maxRuntimeMs": 150})
-	eq(t, failure, "Subagent timed out after 150ms.", "both aliases together")
 }
 
 // `output` binds the answer to a file: the child is told where to write it (the original's instruction, in the task),
@@ -112,8 +139,9 @@ func TestOutputBindsTheAnswerToAFile(t *testing.T) {
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "write the report", "output": "notes/report.md"})
 	eq(t, failure, "", "the run")
-	content := toolContent(t, raw)
-	path := savedOutputPath(t, content)
+	id := asyncRunID(t, raw)
+	sub.WaitForRunsToSettle()
+	path := sub.SingleOutputPath("notes/report.md", id, sub.ChildSessionDirFor())
 	if !filepath.IsAbs(path) {
 		t.Errorf("the saved path is absolute: %q", path)
 	}
@@ -129,9 +157,7 @@ func TestOutputBindsTheAnswerToAFile(t *testing.T) {
 	}
 	body := readBody(t, path)
 	eq(t, body, "the findings", "the answer is the file")
-	if !strings.Contains(content, "Output saved to: "+path+" (") || !strings.Contains(content, ". Read this file if needed.") {
-		t.Errorf("the reference line: %s", content)
-	}
+	// (the run appends the original's reference line to its own output — persistOutput's tests pin that text)
 	// outside the workspace the child may write in, so it gets the original's read-only wording: the artifact comes
 	// back inline and the runtime persists it
 	stdin := (*calls)[0].Stdin
@@ -152,18 +178,26 @@ func TestAgentOutputModeFrontmatterIsTheDefault(t *testing.T) {
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "pointer", "task": "draft it"})
 	eq(t, failure, "", "the run")
-	content := toolContent(t, raw)
-	if !strings.HasPrefix(content, "Output saved to: ") || strings.Contains(content, "draft body") {
-		t.Errorf("file-only returns the compact reference alone: %q", content)
+	id := asyncRunID(t, raw)
+	sub.WaitForRunsToSettle()
+	status, failure := h.Tool("subagent", map[string]any{"action": "status", "id": id})
+	eq(t, failure, "", "status")
+	content := toolContent(t, status)
+	if !strings.Contains(content, "Output saved to: ") || strings.Contains(content, "draft body") {
+		t.Errorf("file-only reports the compact reference alone: %q", content)
 	}
-	path := savedOutputPath(t, content)
+	path := sub.SingleOutputPath("draft.md", id, sub.ChildSessionDirFor())
 	eq(t, readBody(t, path), "draft body", "the file holds the answer")
 
 	// the call's outputMode overrides the agent's frontmatter, as step overrides agent
 	raw, failure = h.Tool("subagent", map[string]any{"agent": "pointer", "task": "draft it again", "outputMode": "inline"})
 	eq(t, failure, "", "the override")
-	if !strings.Contains(toolContent(t, raw), "draft body") {
-		t.Errorf("inline carries the answer: %q", toolContent(t, raw))
+	id = asyncRunID(t, raw)
+	sub.WaitForRunsToSettle()
+	status, failure = h.Tool("subagent", map[string]any{"action": "status", "id": id})
+	eq(t, failure, "", "status")
+	if !strings.Contains(toolContent(t, status), "draft body") {
+		t.Errorf("inline carries the answer: %q", toolContent(t, status))
 	}
 }
 
@@ -178,8 +212,9 @@ func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "writer", "task": "draft it"})
 	eq(t, failure, "", "the agent's own output is used")
-	content := toolContent(t, raw)
-	path := savedOutputPath(t, content)
+	id := asyncRunID(t, raw)
+	sub.WaitForRunsToSettle()
+	path := sub.SingleOutputPath("draft.md", id, sub.ChildSessionDirFor())
 	eq(t, readBody(t, path), "draft body", "the answer is the file")
 	if !strings.Contains((*calls)[0].Stdin, "The runtime will persist it to exactly this path: "+path) {
 		t.Errorf("the read-only instruction: %q", (*calls)[0].Stdin)
@@ -195,8 +230,12 @@ func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 	// output: false turns the file off: no instruction, no reference
 	raw, failure = h.Tool("subagent", map[string]any{"agent": "writer", "task": "draft it", "output": false})
 	eq(t, failure, "", "output: false")
-	if strings.Contains(toolContent(t, raw), "Output saved to:") {
-		t.Errorf("no file was asked for: %s", raw)
+	id = asyncRunID(t, raw)
+	sub.WaitForRunsToSettle()
+	status, failure := h.Tool("subagent", map[string]any{"action": "status", "id": id})
+	eq(t, failure, "", "status")
+	if strings.Contains(toolContent(t, status), "Output saved to:") {
+		t.Errorf("no file was asked for: %s", status)
 	}
 	if strings.Contains((*calls)[1].Stdin, "**Output:**") {
 		t.Errorf("no instruction without an output file: %q", (*calls)[1].Stdin)

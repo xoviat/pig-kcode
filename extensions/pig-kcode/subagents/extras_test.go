@@ -239,13 +239,6 @@ func TestManagementEdges(t *testing.T) {
 	}
 }
 
-func TestToolSelection(t *testing.T) {
-	eq(t, nextSelection([]string{"read", "bash"}, true), []string{"read", "bash", "subagent", "subagents_enable"}, "enable adds the tool and the loader")
-	eq(t, nextSelection([]string{"read", "subagent", "subagents_enable"}, true), []string{"read", "subagent", "subagents_enable"}, "enabling twice does not duplicate")
-	eq(t, nextSelection([]string{"read", "subagent"}, false), []string{"read", "subagents_enable"}, "start removes the tool and keeps the loader")
-	eq(t, nextSelection([]string{"read", "subagents_enable", "read"}, false), []string{"read", "subagents_enable"}, "duplicates collapse")
-}
-
 func TestChainLookup(t *testing.T) {
 	chains := []ChainConfig{{Name: "x", Source: SourceUser}, {Name: "x", Source: SourceProject}, {Name: "pkg.y", LocalName: "y"}}
 	eq(t, findChain(chains, "x").Source, SourceProject, "project over user")

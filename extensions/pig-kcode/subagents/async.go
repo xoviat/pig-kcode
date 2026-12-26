@@ -409,15 +409,19 @@ func controlOK(text string) any {
 	return explicitOK{Content: text, Details: map[string]any{"mode": "management", "results": []any{}}}
 }
 
-// asyncParam reads `async`: absent or false runs in the foreground, true detaches the child. The original defaults to
-// async; the port keeps the foreground default (its README says so).
+// asyncParam reads `async`. Every run is a background run: absent or true
+// detaches the child and the call returns the async receipt; false is refused,
+// because a foreground run is not supported.
 func asyncParam(params map[string]any) (bool, string) {
 	v, ok := params["async"]
 	if !ok || v == nil {
-		return false, ""
+		return true, ""
 	}
 	if b, isBool := v.(bool); isBool {
-		return b, ""
+		if !b {
+			return false, "sync subagent runs are not supported; every run is async."
+		}
+		return true, ""
 	}
 	return false, "async must be a boolean when provided."
 }

@@ -16,6 +16,9 @@ var (
 	Tmp          = tmp
 	AgentMD      = agentMD
 	WithTempHome = withTempHome
+	// SingleOutputPath is the output file a run with `output` binds (runopts.go): an external test derives the
+	// path from the async receipt's run id the way the run itself does.
+	SingleOutputPath = singleOutputPath
 	// SetChildSessionDir pins the directory a launch gives its child's session (the start hook derives it from the
 	// host's session, which the fake reports without one); fork_host_test.go needs it set before a forked launch.
 	// ChildSessionDirFor reads it back so a test can restore what it replaced.
@@ -47,6 +50,11 @@ func waitForRunsToSettle() {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+// WaitForRunsToSettle is waitForRunsToSettle for the external tests: every run is
+// a background run now, so a test that asserts what the child got waits for the
+// detached run to finish before reading the requests it recorded.
+var WaitForRunsToSettle = waitForRunsToSettle
 
 // ToolParamNames are the parameters of the subagent tool's schema (the original's), and OriginalCommands its commands.
 func ToolParamNames() []string {

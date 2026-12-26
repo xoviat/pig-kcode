@@ -10,13 +10,13 @@ import (
 // its executor and scripted workflows): these tests are the port's own, written before the code.
 
 func TestBuildChildArgs(t *testing.T) {
-	a := &AgentConfig{Name: "helper", Model: "claude-x", Thinking: "high", Tools: []string{"read", "grep"}, SystemPromptMode: "append", SystemPrompt: "You help."}
-	// The task is not an argument (it travels on stdin: run_safety_test.go).
-	eq(t, buildChildArgs(a, ""), []string{"--model", "claude-x", "--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help."}, "append mode")
+	a := &AgentConfig{Name: "helper", Thinking: "high", Tools: []string{"read", "grep"}, SystemPromptMode: "append", SystemPrompt: "You help."}
+	// The task is not an argument (it travels on stdin: run_safety_test.go), and the model is what the two tiers
+	// resolved to (model.go): "" is the default tier — pig's own default model, no --model flag.
+	eq(t, buildChildArgs(a, ""), []string{"--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help."}, "append mode, default tier")
 	a.SystemPromptMode = "replace"
-	eq(t, buildChildArgs(a, "other/model"), []string{"--model", "other/model", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, model override wins")
+	eq(t, buildChildArgs(a, "p/reasoning"), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, the configured reasoning model")
 	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, ""), []string{"--thinking", "off"}, "bare agent, thinking off")
-	eq(t, buildChildArgs(&AgentConfig{Name: "inherit", Model: "inherit", SystemPromptMode: "replace"}, ""), []string{}, "inherit means no model flag")
 }
 
 func TestChainTask(t *testing.T) {

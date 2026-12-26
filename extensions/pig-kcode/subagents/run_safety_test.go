@@ -156,12 +156,13 @@ func TestTaskTravelsOnStdin(t *testing.T) {
 	eq(t, childPrompt("do it"), "Task: do it", "prompt")
 }
 
-func TestThinkingSuffixOfModelOverrideWins(t *testing.T) {
-	// The schema: "Suffix :off/minimal/low/medium/high/xhigh/max overrides agent thinking default."
+func TestThinkingIsTheAgentWhenTheParentSetsNone(t *testing.T) {
+	// The parent's `thinking` parameter overrides the agent's for one run (extension.go); without it the agent's
+	// own thinking is what the child gets (run_test.go's TestBuildChildArgs).
 	a := &AgentConfig{Name: "a", Thinking: "high", SystemPromptMode: "replace"}
-	eq(t, buildChildArgs(a, "prov/m:low"), []string{"--model", "prov/m:low"}, "suffix overrides")
-	eq(t, buildChildArgs(a, "prov/m"), []string{"--model", "prov/m", "--thinking", "high"}, "no suffix")
-	eq(t, buildChildArgs(a, "prov/m:latest"), []string{"--model", "prov/m:latest", "--thinking", "high"}, "not a level")
+	eq(t, thinkingLevelFor(a), "high", "the agent's level for the views")
+	a.Thinking = false
+	eq(t, thinkingLevelFor(a), "", "thinking off shows as no level")
 }
 
 func TestChildEnvironmentDropsTheParentsInternals(t *testing.T) {

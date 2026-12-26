@@ -98,6 +98,7 @@ func TestForkContextContinuesABranchOfTheParentSession(t *testing.T) {
 	if failure != "" {
 		t.Fatalf("the forked launch: %v", failure)
 	}
+	sub.WaitForRunsToSettle() // the launch is a background run: wait for the child it detached
 	if len(*calls) != 1 {
 		t.Fatalf("%d children started, want 1", len(*calls))
 	}
@@ -178,6 +179,7 @@ func TestAgentDefaultContextForksAndFallsBackToFresh(t *testing.T) {
 	h, calls := startForkHost(t, cwd, s)
 	_, failure := h.Tool("subagent", map[string]any{"agent": "fronker", "task": "t"})
 	eq(t, failure, "", "the implicit fork")
+	sub.WaitForRunsToSettle()
 	if !strings.Contains(strings.Join((*calls)[0].Args, " "), "--session-id branch-42") {
 		t.Errorf("the agent's defaultContext forked: %v", (*calls)[0].Args)
 	}
@@ -187,6 +189,7 @@ func TestAgentDefaultContextForksAndFallsBackToFresh(t *testing.T) {
 	h, calls = startForkHost(t, cwd, s)
 	_, failure = h.Tool("subagent", map[string]any{"agent": "fronker", "task": "t"})
 	eq(t, failure, "", "the fallback")
+	sub.WaitForRunsToSettle()
 	if len(*calls) != 1 {
 		t.Fatalf("%d children started, want 1", len(*calls))
 	}
@@ -205,6 +208,7 @@ func TestFreshContextKeepsAFreshSession(t *testing.T) {
 	if failure != "" {
 		t.Fatalf("a fresh launch: %v", failure)
 	}
+	sub.WaitForRunsToSettle()
 	joined := strings.Join((*calls)[0].Args, " ")
 	if strings.Contains(joined, "branch-42") {
 		t.Errorf("a fresh run continued the branch: %v", (*calls)[0].Args)

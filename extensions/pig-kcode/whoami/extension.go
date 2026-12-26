@@ -112,9 +112,13 @@ type tierRule struct {
 }
 
 // tierConfig is the JSON content of the config file: rules mapping a model
-// glob to one of the hardcoded tier names.
+// glob to one of the hardcoded tier names, and the concrete model the
+// reasoning tier names (`reasoningModel`, "" when unset) — the model a
+// `model: reasoning` subagent spawns, while a default-model child runs with
+// pig's own default and needs no configuration.
 type tierConfig struct {
-	Rules []tierRule `json:"rules"`
+	Rules          []tierRule `json:"rules"`
+	ReasoningModel string     `json:"reasoningModel"`
 }
 
 // builtinTierConfig is used when no config file exists yet. It mirrors the
@@ -165,6 +169,18 @@ func loadTierConfig(ctx sdk.Context) (tierConfig, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// ReasoningModel returns the concrete model the reasoning tier names in the
+// config file (trimmed; "" when it names none). pig-kcode's subagents part
+// reads it for a `model: reasoning` run; a `model: default` run needs
+// nothing: it spawns with pig's own default model.
+func ReasoningModel(ctx sdk.Context) (string, error) {
+	cfg, err := loadTierConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(cfg.ReasoningModel), nil
 }
 
 // tierFor returns the first matching rule's tier, else the hardcoded

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -15,10 +16,9 @@ import (
 
 const (
 	extensionID   = "pi-subagents"
-	loaderName    = "subagents_enable"
 	subagentName  = "subagent"
 	asyncWidget   = "subagent-async"
-	promptSnippet = "For operator-requested delegation, use subagents; compose multi-child work in one workflow call."
+	promptSnippet = "For operator-requested delegation, use subagents; every run is a background run."
 )
 
 //go:embed tooldefs.json
@@ -35,45 +35,6 @@ func toolDefs() map[string]toolDef {
 		panic("pi-subagents: tooldefs.json: " + err.Error())
 	}
 	return defs
-}
-
-// nextSelection is the active tool list after subagents_enable (include) or at session start: the subagent tool added or
-// removed, the loader kept, no duplicates (the original's setSelection).
-func nextSelection(active []string, include bool) []string {
-	var next []string
-	for _, n := range active {
-		if include || n != subagentName {
-			next = append(next, n)
-		}
-	}
-	if include {
-		next = append(next, subagentName)
-	}
-	has := false
-	for _, n := range next {
-		has = has || n == loaderName
-	}
-	if !has {
-		next = append(next, loaderName)
-	}
-	seen := map[string]bool{}
-	uniq := []string{}
-	for _, n := range next {
-		if !seen[n] {
-			seen[n] = true
-			uniq = append(uniq, n)
-		}
-	}
-	return uniq
-}
-
-func setSelection(ctx sdk.Context, include bool) error {
-	active, err := ctx.GetActiveTools()
-	if err != nil {
-		return err
-	}
-	ctx.SetActiveTools(nextSelection(active, include))
-	return nil
 }
 
 func textResult(text string, isError bool) sdk.ToolResult {
@@ -119,27 +80,6 @@ func Register(e *sdk.Extension) {
 	// model sees the same tools, and refuse (refuse.go).
 	e.RegisterTool(sdk.ToolDefinition{Name: "bg_wait", Label: "Wait for Background Work", Description: defs["bg_wait"].Description, Parameters: defs["bg_wait"].Parameters,
 		Execute: refuseTool("waiting for background work (`bg_wait`)")})
-	e.RegisterTool(sdk.ToolDefinition{
-		Name: loaderName, Label: "Enable Subagents", Description: defs[loaderName].Description, Parameters: defs[loaderName].Parameters,
-		PromptSnippet: "pi-subagents is installed. For authorized specialist, independent-review, or parallel work, call subagents_enable, then subagent. Authorization must come from the current request or applicable instructions; complexity alone is not authorization.",
-		Execute: func(ctx sdk.Context, _ map[string]any) (any, error) {
-			if err := setSelection(ctx, true); err != nil {
-				return sdk.ToolResult{Content: "Activation failed: " + err.Error(), IsError: true, Details: map[string]any{"missing": []string{subagentName}}}, nil
-			}
-			active, _ := ctx.GetActiveTools()
-			ok := false
-			for _, n := range active {
-				ok = ok || n == subagentName
-			}
-			if !ok {
-				return sdk.ToolResult{Content: "Activation failed: subagent.", IsError: true, Details: map[string]any{"missing": []string{subagentName}}}, nil
-			}
-			return sdk.ToolResult{
-				Content: "Enabled: subagent. On the next model request, call subagent({action:\"list\",capabilities:true}) for current capabilities. Some providers, such as bridges to another agent SDK, fix the tool list for a whole prompt. With those, subagent appears only after the next user prompt, so do not retry it in this one. The operator can start Pi with --exclude-tools subagents_enable to keep subagent always available.",
-				Details: map[string]any{"enabled": []string{subagentName}},
-			}, nil
-		},
-	})
 	e.RegisterTool(sdk.ToolDefinition{Name: "subagent_supervisor", Label: "Subagent Supervisor", Description: defs["subagent_supervisor"].Description, Parameters: defs["subagent_supervisor"].Parameters,
 		Execute: refuseTool("the supervisor channel (`subagent_supervisor`)")})
 	// contact_supervisor is the child's question channel (contact.go): declared only in a delegated child, where it
@@ -172,8 +112,6 @@ func Register(e *sdk.Extension) {
 	e.MessageRenderer(subagentNotifyType, notifyRenderer)
 
 	e.OnEvent(sdk.EventSessionStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// the subagent tool stays out of the model's tools until subagents_enable is called
-		_ = setSelection(ctx, false)
 		// The original asks git for the repository root while it starts (recovery of its worktrees); the port probes the
 		// same way and has no worktrees to recover.
 		_, _ = ctx.Exec("git", []string{"-C", ctx.Cwd(), "rev-parse", "--show-toplevel"})
@@ -229,19 +167,6 @@ func Register(e *sdk.Extension) {
 		fleet.setSink(func(rows []string) { _ = ctx.SetWidget(asyncWidget, rows) })
 		return nil, nil
 	})
-	e.OnEvent(sdk.EventBeforeAgentStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		active, err := ctx.GetActiveTools()
-		if err != nil {
-			return nil, nil
-		}
-		for _, n := range active {
-			if n == loaderName {
-				return nil, nil
-			}
-		}
-		ctx.SetActiveTools(append(active, loaderName))
-		return nil, nil
-	})
 	e.OnEvent(sdk.EventSessionShutdown, func(ctx sdk.Context, _ map[string]any) (any, error) {
 		// the last snapshot of the session's fleet — a run still going is recorded paused — before stopAll cancels
 		// its child; it also silences every later write, so those cancellations cannot rewrite it as `stopped`
@@ -270,7 +195,7 @@ func executeSubagent(ctx sdk.Context, params map[string]any) (any, error) {
 	if v := params["action"]; v != nil {
 		s, isString := v.(string)
 		if !isString || jsTrim(s) == "" {
-			return nil, sdk.NewToolError("action must be a non-empty management/control action, or omit action and use workflowScript.")
+			return nil, sdk.NewToolError("action must be a non-empty management/control action, or omit action to run an agent.")
 		}
 		action = jsTrim(s)
 	}
@@ -321,7 +246,7 @@ func findChain(chains []ChainConfig, name string) *ChainConfig {
 // runOne is the single-agent run: {agent, task}, the original's one-child form.
 func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if params["agent"] == nil && params["task"] == nil {
-		return nil, sdk.NewToolError("Execution requires either { agent, task? } for one child, a named workflow resource, or a non-empty workflowScript or workflowScriptPath for orchestration.")
+		return nil, sdk.NewToolError("Execution requires { agent, task? } for one child.")
 	}
 	name, _ := params["agent"].(string)
 	name = jsTrim(name)
@@ -374,18 +299,34 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if w := noExtensionsWarning(a); w != "" {
 		ctx.Notify(w, "warning")
 	}
-	model, _ := params["model"].(string)
+	// The child's model is one of two tiers (model.go): the call's `model`
+	// wins, else the agent's frontmatter, else the default tier. A default
+	// child spawns with pig's own default model; a reasoning child with the
+	// reasoning model the pig-whoami config names.
+	tier, err := resolveModelTier(params["model"], a.Model)
+	if err != nil {
+		return nil, sdk.NewToolError(err.Error())
+	}
+	model, err := concreteModel(ctx, tier)
+	if err != nil {
+		return nil, sdk.NewToolError(err.Error())
+	}
+	// The parent's `thinking` overrides the agent's own for this run.
+	if v := params["thinking"]; v != nil {
+		t, ok := v.(string)
+		if !ok || !thinkingLevels[strings.TrimSpace(t)] {
+			return nil, sdk.NewToolError("thinking must be one of off, minimal, low, medium, high, xhigh, max.")
+		}
+		overridden := *a
+		overridden.Thinking = strings.TrimSpace(t)
+		a = &overridden
+	}
 	includeProgress, msg := includeProgressParam(params)
 	if msg != "" {
 		return nil, sdk.NewToolError(msg)
 	}
-	async, msg := asyncParam(params)
-	if msg != "" {
+	if _, msg := asyncParam(params); msg != "" {
 		return nil, sdk.NewToolError(msg)
-	}
-	if !async {
-		// the original steers the pre-deadline checkpoint on async single runs only
-		checkpointMs = 0
 	}
 	outputFile, msg := outputParam(params, a.Output)
 	if msg != "" {
@@ -421,25 +362,15 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	}
 	outputPath := singleOutputPath(outputFile, run.id, childSessionDirFor())
 	run.setLaunchOptions(timeoutMs, checkpointMs, outputPath) // the child's prompt gets the output instruction (run.go)
-	if async {
-		startAsyncRunOn(run, cwd, a, task, model)
-		details := map[string]any{"mode": "single", "results": []any{}, "asyncId": run.id}
-		if includeProgress {
-			details["progress"] = []any{detachedProgressRecord(a, task, model)}
-		}
-		return explicitOK{Content: asyncStartedMessage(a.Name, run.id), Details: details}, nil
-	}
-	done, stop := cancellation(ctx)
-	defer stop()
-	out, st, err := runAgent(done, cwd, a, task, model, paneHostFor(ctx, defaults), run)
-	if err != nil {
-		return nil, sdk.NewToolError(err.Error())
-	}
-	details := map[string]any{"mode": "single", "agent": a.Name}
+	// Every run is a background run: the child detaches, the call returns the
+	// async receipt, and the completion arrives as a notification that wakes
+	// this session (async.go). A foreground run is not supported.
+	startAsyncRunOn(run, cwd, a, task, model)
+	details := map[string]any{"mode": "single", "results": []any{}, "asyncId": run.id}
 	if includeProgress {
-		details["progress"] = []any{progressRecordOf(st, 0, fleetNow(), effectiveModel(a, model))}
+		details["progress"] = []any{detachedProgressRecord(a, task, model)}
 	}
-	return explicitOK{Content: out, Details: details}, nil
+	return explicitOK{Content: asyncStartedMessage(a.Name, run.id), Details: details}, nil
 }
 
 // includeProgressParam reads `includeProgress`: set, the result carries the run's full progress record (the original's
@@ -482,7 +413,26 @@ func runChainCommand(ctx sdk.Context, args string) error {
 	for i := range agents {
 		agents[i] = defaults.apply(agents[i])
 	}
-	for _, s := range chain.Steps {
+	// Each step's model is a tier too (model.go): resolve every step before
+	// the chain starts, so a bad tier or an unconfigured reasoning model
+	// stops the chain instead of failing a step halfway.
+	steps := slices.Clone(chain.Steps)
+	for i := range steps {
+		tier, err := normalizeModelTier(steps[i].Model)
+		if err != nil {
+			ctx.Notify(fmt.Sprintf("chain '%s' step %d: %s", chain.Name, i+1, err), "error")
+			return nil
+		}
+		m, err := concreteModel(ctx, tier)
+		if err != nil {
+			ctx.Notify(fmt.Sprintf("chain '%s' step %d: %s", chain.Name, i+1, err), "error")
+			return nil
+		}
+		steps[i].Model = m
+	}
+	resolved := *chain
+	resolved.Steps = steps
+	for _, s := range steps {
 		if a, _ := ResolveAgentName(s.Agent, agents); a != nil {
 			if w := noExtensionsWarning(a); w != "" {
 				ctx.Notify(w, "warning")
@@ -491,7 +441,7 @@ func runChainCommand(ctx sdk.Context, args string) error {
 	}
 	done, stop := cancellation(ctx)
 	defer stop()
-	out, err := runChain(done, ctx.Cwd(), chain, agents, jsTrim(fields[1]), func(s string) { ctx.Notify(s, "info") }, paneHostFor(ctx, defaults))
+	out, err := runChain(done, ctx.Cwd(), &resolved, agents, jsTrim(fields[1]), func(s string) { ctx.Notify(s, "info") }, paneHostFor(ctx, defaults))
 	if err != nil {
 		ctx.Notify(err.Error(), "error")
 		return nil

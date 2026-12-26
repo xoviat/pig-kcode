@@ -11,7 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # No macos leg: the hosted macOS runners are not acquired reliably
+        # (gh issue — jobs die with "not acquired by Runner"); ubuntu and
+        # windows cover the platform code.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -30,7 +30,7 @@ type action struct {
 
 var (
 	// runParams are the parameters an execution ({agent, task}) honors.
-	runParams = map[string]bool{"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "async": true, "includeProgress": true}
+	runParams = map[string]bool{"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "async": true, "includeProgress": true}
 	actions   = map[string]*action{}
 )
 
@@ -57,7 +57,9 @@ func registerAction(name string, params []string, run func(ctx sdk.Context, para
 }
 
 // Inputs that start a workflow (the original's only orchestration: parallel and chained runs are workflow scripts).
-var workflowParams = []string{"workflow", "workflowScript", "workflowScriptPath"}
+// `workflowScript` is not among them: the option is gone from the schema entirely, so a call that sets it is refused
+// with the generic unported-option refusal below.
+var workflowParams = []string{"workflow", "workflowScriptPath"}
 
 // Legacy top-level orchestration inputs (the original itself refuses them in favor of workflowScript; the port has no workflow runtime).
 var legacyOrchestrationParams = []string{"tasks", "chain", "parallel", "concurrency", "chainDir", "chainName"}

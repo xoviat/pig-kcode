@@ -5,7 +5,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	sub "github.com/xoviat/pig-kcode/subagents"
 )
@@ -39,7 +38,7 @@ func TestRefusalMessage(t *testing.T) {
 // runopts_test.go instead: their values are validated, not refused.
 func TestEveryUnportedParameterIsRefused(t *testing.T) {
 	honored := map[string]bool{
-		"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "async": true, "includeProgress": true,
+		"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "async": true, "includeProgress": true,
 		"action": true, "timeoutMs": true, "maxRuntimeMs": true, "checkpointBeforeDeadlineMs": true, "output": true,
 		"context": true, "outputMode": true,
 	}
@@ -118,7 +117,7 @@ func TestPortedOptionsNeverTriggerTheInstallRefusal(t *testing.T) {
 	eq(t, len(*calls), 0, "no child started")
 }
 
-func TestAsyncRunsDetach(t *testing.T) {
+func TestEveryRunDetaches(t *testing.T) {
 	h, calls := refusedHost(t)
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": true})
 	eq(t, failure, "", "async runs")
@@ -127,13 +126,11 @@ func TestAsyncRunsDetach(t *testing.T) {
 	}
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": "yes"})
 	eq(t, failure, "async must be a boolean when provided.", "async type")
+	// A foreground run is not supported: async:false is refused before anything launches, never run in the foreground.
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": false})
-	eq(t, failure, "", "async false is the port's foreground run")
-	deadline := time.Now().Add(2 * time.Second)
-	for len(*calls) < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	eq(t, len(*calls) >= 2, true, "the detached child ran as well as the foreground one")
+	eq(t, failure, "sync subagent runs are not supported; every run is async.", "async false is refused")
+	sub.WaitForRunsToSettle()
+	eq(t, len(*calls), 1, "only the detached child ran")
 }
 
 func TestWorkflowRunsAreRefused(t *testing.T) {
@@ -142,12 +139,14 @@ func TestWorkflowRunsAreRefused(t *testing.T) {
 		params  map[string]any
 		feature string
 	}{
-		{map[string]any{"workflowScript": "return 1", "async": true}, "workflow runs (`workflowScript`)"},
+		// workflowScript is not an option at all any more (the schema dropped it), so it falls to the generic
+		// unported-option refusal; workflow and workflowScriptPath keep their workflow refusal.
+		{map[string]any{"workflowScript": "return 1", "async": true}, "the `workflowScript` option"},
 		{map[string]any{"workflowScriptPath": "w.js"}, "workflow runs (`workflowScriptPath`)"},
 		{map[string]any{"workflow": "review", "args": map[string]any{"task": "x"}}, "workflow runs (`workflow`)"},
-		{map[string]any{"workflowScript": "return 1", "workflowScriptPath": "w.js"}, "workflow runs (`workflowScript`, `workflowScriptPath`)"},
-		{map[string]any{"action": "validate", "workflowScript": "return 1"}, "workflow runs (`workflowScript`)"},
-		{map[string]any{"agent": "helper", "task": "t", "workflowScript": "return 1"}, "workflow runs (`workflowScript`)"},
+		{map[string]any{"workflowScript": "return 1", "workflowScriptPath": "w.js"}, "workflow runs (`workflowScriptPath`)"},
+		{map[string]any{"action": "validate", "workflowScript": "return 1"}, "the `validate` action"},
+		{map[string]any{"agent": "helper", "task": "t", "workflowScript": "return 1"}, "the `workflowScript` option"},
 	}
 	for i, c := range cases {
 		_, failure := h.Tool("subagent", c.params)
@@ -216,13 +215,13 @@ func TestResumeOptionsReachTheActionUnrefused(t *testing.T) {
 func TestTaskAndActionErrorsAreTheOriginals(t *testing.T) {
 	h, calls := refusedHost(t)
 	_, failure := h.Tool("subagent", map[string]any{})
-	eq(t, failure, "Execution requires either { agent, task? } for one child, a named workflow resource, or a non-empty workflowScript or workflowScriptPath for orchestration.", "nothing to run")
+	eq(t, failure, "Execution requires { agent, task? } for one child.", "nothing to run")
 	_, failure = h.Tool("subagent", map[string]any{"agent": "  ", "task": "t"})
 	eq(t, failure, "Structured single-child execution requires agent to be a non-empty string.", "blank agent")
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": 5})
 	eq(t, failure, "Structured single-child task must be a string when provided.", "task type")
 	_, failure = h.Tool("subagent", map[string]any{"action": "  "})
-	eq(t, failure, "action must be a non-empty management/control action, or omit action and use workflowScript.", "blank action")
+	eq(t, failure, "action must be a non-empty management/control action, or omit action to run an agent.", "blank action")
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper"})
 	wantRefusal(t, failure, "a run without `task`")
 	eq(t, len(*calls), 0, "no child started")
@@ -256,7 +255,8 @@ func TestTheOriginalsOtherCommandsAreNotRegistered(t *testing.T) {
 // a JSON null is an unset parameter, not an option the port ignores
 func TestNullParametersAreUnset(t *testing.T) {
 	h, calls := refusedHost(t)
-	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "output": nil, "acceptance": nil, "workflowScript": nil, "async": false})
+	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "output": nil, "acceptance": nil, "workflowScript": nil, "async": nil})
 	eq(t, failure, "", "nulls are ignored")
+	sub.WaitForRunsToSettle()
 	eq(t, len(*calls), 1, "it ran")
 }

@@ -3,6 +3,39 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.3.0] - 2026-12-26
+
+A simpler subagents part, its models tied to pig-whoami's tiers, and a CI
+matrix without macOS:
+
+- **No enable step**: `subagents_enable` is gone — the tool, its schema entry,
+  the session-start deselection and the before-agent-start injection. The
+  `subagent` tool is registered and available from the first prompt.
+- **Background runs only**: every `subagent` launch detaches and returns the
+  `Async: <agent> [<id>]` receipt; `async: false` is refused with "sync
+  subagent runs are not supported; every run is async." The foreground result
+  path is deleted: deadline failures, output references and progress records
+  surface through the run's `status` action and the completion notification.
+- **Two model tiers, configured through pig-whoami**: `model` (the call's
+  parameter or the agent's frontmatter) may only be `reasoning` or `default`
+  (the empty string and the legacy `inherit` mean default). `reasoning`
+  spawns the `reasoningModel` the pig-whoami config names — pig-whoami gains
+  that field and an exported `ReasoningModel(ctx)` — and `default` spawns
+  pig's own default model with no `--model` flag. Arbitrary provider/id
+  models, the model-thinking suffix, and the `subagents.defaultModel` /
+  `agentOverrides.<name>.model` settings are gone (a settings file that names
+  a model is now an ignored unknown key).
+- **`thinking` is a launch parameter**: the parent passes `thinking`
+  (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`) on the call and it
+  overrides the agent's own for that run; the frontmatter and the
+  `defaultThinking`/`agentOverrides` settings remain as the fallback.
+- **`workflowScript` removed entirely**: the option is gone from the tool's
+  schema, so a call that sets it gets the generic unported-option refusal;
+  `workflow` and `workflowScriptPath` keep their workflow refusal.
+- **CI drops macOS**: the hosted macOS runners are not acquired reliably (gh
+  issue — jobs die with "not acquired by Runner"), so the matrix is ubuntu +
+  windows; the macOS-specific test fixes from 0.2.0 remain.
+
 ## [0.2.0] - 2026-12-26
 
 The four extensions become **one extension**, still one Package:

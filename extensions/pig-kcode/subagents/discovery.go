@@ -122,14 +122,15 @@ func projectRootResolution(root string) string {
 }
 
 // subagentSettings are the `subagents` settings that change an agent's definition at launch:
-// `defaultExtensions` and `defaultSubagentOnlyExtensions` (nil when unset), `defaultModel` and `defaultThinking` ("" when
-// unset), and the `model` and `thinking` of `agentOverrides.<name>`, keyed by agent name: a string, or false to clear
-// what the definition sets; and `herdrPanes` and `rexPanes` (nil when unset), which run subagents in Herdr Desktop or Rex panes.
+// `defaultExtensions` and `defaultSubagentOnlyExtensions` (nil when unset), `defaultThinking` ("" when
+// unset), and the `thinking` of `agentOverrides.<name>`, keyed by agent name: a string, or false to clear
+// what the definition sets; and `herdrPanes` and `rexPanes` (nil when unset), which run subagents in Herdr Desktop or Rex
+// panes. The model has no setting: a child runs one of the two model tiers (model.go), configured in pig-whoami.
 type subagentSettings struct {
-	extensions, subagentOnly      []string
-	defaultModel, defaultThinking string
-	model, thinking               map[string]any
-	herdrPanes, rexPanes          *bool
+	extensions, subagentOnly []string
+	defaultThinking          string
+	thinking                 map[string]any
+	herdrPanes, rexPanes     *bool
 }
 
 // readSubagentSettings is the original's readSubagentSettings for the fields above: a missing file sets nothing; an
@@ -178,7 +179,7 @@ func readSubagentSettings(path string) (subagentSettings, error) {
 	for _, f := range []struct {
 		key string
 		dst *string
-	}{{"defaultModel", &d.defaultModel}, {"defaultThinking", &d.defaultThinking}} {
+	}{{"defaultThinking", &d.defaultThinking}} {
 		raw, ok := s.get(f.key)
 		if !ok {
 			continue
@@ -203,8 +204,8 @@ func readSubagentSettings(path string) (subagentSettings, error) {
 		}
 		*f.dst = &b
 	}
-	// The original ignores an agentOverrides that is not an object, and reads every field of each entry; only model and
-	// thinking are ported.
+	// The original ignores an agentOverrides that is not an object, and reads every field of each entry; only
+	// thinking is ported — the child's model is one of two tiers (model.go), so no override can name one.
 	if overrides := s.obj("agentOverrides"); overrides != nil {
 		for _, name := range overrides.order() {
 			v, _ := overrides.get(name)
@@ -215,7 +216,7 @@ func readSubagentSettings(path string) (subagentSettings, error) {
 			for _, f := range []struct {
 				key string
 				dst *map[string]any
-			}{{"model", &d.model}, {"thinking", &d.thinking}} {
+			}{{"thinking", &d.thinking}} {
 				raw, ok := entry.get(f.key)
 				if !ok {
 					continue
@@ -265,9 +266,6 @@ func subagentSettingsFor(cwd string, scope AgentScope) (subagentSettings, error)
 		if d.subagentOnly == nil {
 			d.subagentOnly = set.subagentOnly
 		}
-		if d.defaultModel == "" {
-			d.defaultModel = set.defaultModel
-		}
 		if d.defaultThinking == "" {
 			d.defaultThinking = set.defaultThinking
 		}
@@ -277,7 +275,6 @@ func subagentSettingsFor(cwd string, scope AgentScope) (subagentSettings, error)
 		if d.rexPanes == nil {
 			d.rexPanes = set.rexPanes
 		}
-		d.model = underlay(d.model, set.model)
 		d.thinking = underlay(d.thinking, set.thinking)
 	}
 	return d, nil
@@ -311,17 +308,11 @@ func hostSettingsFiles(cwd string) (project, user string) {
 // apply gives an agent its override's model and thinking, then the defaults for the fields still unset (the original's
 // applyBuiltinOverride, then applySubagentDefaults).
 func (d subagentSettings) apply(a AgentConfig) AgentConfig {
-	if v, ok := d.model[a.Name]; ok {
-		a.Model, _ = v.(string) // false clears it
-	}
 	if v, ok := d.thinking[a.Name]; ok {
 		a.Thinking = nil // false clears it
 		if s, isStr := v.(string); isStr {
 			a.Thinking = s
 		}
-	}
-	if a.Model == "" {
-		a.Model = d.defaultModel
 	}
 	if a.Thinking == nil && d.defaultThinking != "" {
 		a.Thinking = d.defaultThinking

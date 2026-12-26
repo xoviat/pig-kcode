@@ -168,56 +168,38 @@ func pigBinary() string {
 
 func fileExists(p string) bool { st, err := os.Stat(p); return err == nil && !st.IsDir() }
 
-// thinkingLevels are the suffixes a model may carry (`provider/id:high`).
+// thinkingLevels are the levels a child's thinking may take.
 var thinkingLevels = map[string]bool{"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
 
-func hasThinkingSuffix(model string) bool {
-	i := strings.LastIndex(model, ":")
-	return i >= 0 && thinkingLevels[model[i+1:]]
-}
-
-// thinkingLevelFor is the child's thinking level for the views: a suffix on the call's model, else the agent's
-// `thinking`.
-func thinkingLevelFor(a *AgentConfig, model string) string {
-	if i := strings.LastIndex(model, ":"); i >= 0 && thinkingLevels[model[i+1:]] {
-		return model[i+1:]
-	}
+// thinkingLevelFor is the child's thinking level for the views: the agent's
+// `thinking`, which the parent's launch-time `thinking` parameter overrides
+// before the run starts (extension.go).
+func thinkingLevelFor(a *AgentConfig) string {
 	if t, ok := a.Thinking.(string); ok && thinkingLevels[t] {
 		return t
 	}
 	return ""
 }
 
-// effectiveModel is the model a child runs with (buildChildArgs' resolution).
-func effectiveModel(a *AgentConfig, modelOverride string) string {
-	if modelOverride != "" {
-		return modelOverride
-	}
-	if a.Model != "" && a.Model != "inherit" {
-		return a.Model
-	}
-	return ""
-}
-
-// buildChildArgs is the child's command line: what the agent definition pins (model, thinking, tools, system prompt,
-// extensions). Without `extensions` the child discovers extensions as the original's background child (its
-// own process) does: a model provider (and its login) comes from one. The task is not an argument: it travels on stdin
-// (childPrompt). The mode is not an argument either: rpcChild gives the argv to rpcclient, which runs the child with
-// `--mode rpc`, and paneArgs turns the same argv into an interactive one.
-func buildChildArgs(a *AgentConfig, modelOverride string) []string {
+// buildChildArgs is the child's command line: the model the two tiers resolved
+// to (model.go; "" means pig's own default), plus what the agent definition
+// pins (thinking, tools, system prompt, extensions). Without `extensions` the
+// child discovers extensions as the original's background child (its
+// own process) does: a model provider (and its login) comes from one. The task
+// is not an argument: it travels on stdin (childPrompt). The mode is not an
+// argument either: rpcChild gives the argv to rpcclient, which runs the child
+// with `--mode rpc`, and paneArgs turns the same argv into an interactive one.
+func buildChildArgs(a *AgentConfig, model string) []string {
 	args := []string{}
-	model := effectiveModel(a, modelOverride)
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	if !hasThinkingSuffix(modelOverride) { // the schema: a suffix of the model "overrides agent thinking default"
-		switch t := a.Thinking.(type) {
-		case string:
-			args = append(args, "--thinking", t)
-		case bool:
-			if !t {
-				args = append(args, "--thinking", "off")
-			}
+	switch t := a.Thinking.(type) {
+	case string:
+		args = append(args, "--thinking", t)
+	case bool:
+		if !t {
+			args = append(args, "--thinking", "off")
 		}
 	}
 	if len(a.Tools) > 0 {
@@ -381,7 +363,7 @@ func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model stri
 	}
 	run.armDeadline()        // the call's timeoutMs: the deadline kills this run's child when it passes
 	defer run.stopDeadline() // and a run that settles keeps no timer
-	st := run.addStep(a.Name, task, thinkingLevelFor(a, model))
+	st := run.addStep(a.Name, task, thinkingLevelFor(a))
 	depth, _ := subagentDepth(os.Getenv)
 	// The record keeps the task as the call wrote it; only the child's prompt carries the original's output-path
 	// instruction (runopts.go), as the original keeps its authoredTask apart from the effective prompt.

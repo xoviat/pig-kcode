@@ -1,6 +1,6 @@
 {
   "name": "pig-kcode",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "One PiG extension combining four: pig-pwr keeps the machine awake while a run is active, pig-whoami writes the model policy and identity into the system prompt, pi-permission-system gates tool calls with allow/ask/deny rules, and pi-subagents delegates to specialist agents and chains through child pig processes.",
   "keywords": [
     "pig-package",

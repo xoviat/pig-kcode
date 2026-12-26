@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -89,14 +90,18 @@ func TestSingleRunThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".pi", "agent", "agents", "mine.md"), agentMD("mine", "Mine", "Mine."))
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
-	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "build", "cwd": "sub", "model": "p/m:low"})
+	// the reasoning tier's model comes from the pig-whoami config (model.go)
+	t.Setenv("PIG_HOME", filepath.Join(home, "pighome"))
+	writeFile(t, filepath.Join(home, "pighome", "agent", "extensions", "pig-whoami", "config.json"), `{"reasoningModel": "p/mimo"}`)
+	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "build", "cwd": "sub", "model": "reasoning"})
 	eq(t, failure, "", "failure")
-	if !strings.Contains(string(raw), "built it") {
-		t.Errorf("result %s", raw)
+	if !strings.Contains(string(raw), "Async: helper [run-") {
+		t.Errorf("receipt %s", raw)
 	}
+	sub.WaitForRunsToSettle()
 	req := (*calls)[0]
 	eq(t, req.Cwd, filepath.Join(cwd, "sub"), "a relative cwd is the session's")
-	eq(t, req.Args[:2], []string{"--model", "p/m:low"}, "model override, its thinking")
+	eq(t, req.Args[:2], []string{"--model", "p/mimo"}, "the configured reasoning model")
 	eq(t, req.Stdin, "Task: build", "stdin")
 
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "cwd": "nope"})
@@ -109,6 +114,7 @@ func TestSingleRunThroughTheTool(t *testing.T) {
 	}
 	_, failure = h.Tool("subagent", map[string]any{"agent": "mine", "task": "t", "agentScope": "user"})
 	eq(t, failure, "", "a user agent in user scope")
+	sub.WaitForRunsToSettle()
 	eq(t, len(*calls), 2, "children")
 }
 
@@ -153,11 +159,13 @@ func TestExtensionsThroughTheTool(t *testing.T) {
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
+	sub.WaitForRunsToSettle()
 	args := (*calls)[0].Args
 	eq(t, argsAfter(args, "--no-extensions", 3), []string{"--no-extensions", "--extension", "/provider.ts"}, "the settings default")
 
 	_, failure = h.Tool("subagent", map[string]any{"agent": "none", "task": "t"})
 	eq(t, failure, "", "failure")
+	sub.WaitForRunsToSettle()
 	args = (*calls)[1].Args
 	eq(t, argsAfter(args, "--no-extensions", 3), []string{"--no-extensions", "--extension", "/child.ts"}, "the agent's own empty list, plus child-only")
 	notes := h.CallsTo("ui.notify")
@@ -179,37 +187,49 @@ func TestExtensionsThroughTheTool(t *testing.T) {
 	eq(t, len(*calls), 2, "no child for invalid settings")
 }
 
-func TestModelSettingsThroughTheTool(t *testing.T) {
+// The model through the tool: the two tiers only (model.go). The agent's frontmatter names a tier, a per-call `model`
+// wins over it, the default tier spawns with pig's own default model, and the reasoning tier with the model the
+// pig-whoami config names. A settings file can no longer name a model (models_test.go).
+func TestModelTiersThroughTheTool(t *testing.T) {
 	calls := fakeChildren(t, nil)
 	cwd := tmp(t)
 	home := withTempHome(t)
-	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"defaultModel": "p/default", "agentOverrides": {"def": {"model": "p/role", "thinking": "off"}}}}`)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), agentMD("def", "Def", "Def."))
+	t.Setenv("PIG_HOME", filepath.Join(home, "pighome"))
+	writeFile(t, filepath.Join(home, "pighome", "agent", "extensions", "pig-whoami", "config.json"), `{"reasoningModel": "p/mimo"}`)
+	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), "---\nname: def\ndescription: Def\nmodel: reasoning\n---\n\nYou help.\n")
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "other.md"), agentMD("other", "Other", "Other."))
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
-	eq(t, (*calls)[0].Args[:4], []string{"--model", "p/role", "--thinking", "off"}, "the role's override")
-	_, failure = h.Tool("subagent", map[string]any{"agent": "def", "task": "t", "model": "p/call"})
+	sub.WaitForRunsToSettle()
+	eq(t, (*calls)[0].Args[:2], []string{"--model", "p/mimo"}, "the agent's reasoning tier spawns the configured model")
+
+	_, failure = h.Tool("subagent", map[string]any{"agent": "def", "task": "t", "model": "default"})
 	eq(t, failure, "", "failure")
-	eq(t, (*calls)[1].Args[:4], []string{"--model", "p/call", "--thinking", "off"}, "a per-call model wins")
+	sub.WaitForRunsToSettle()
+	if slices.Contains((*calls)[1].Args, "--model") {
+		t.Errorf("the default tier spawns pig's default model: %v", (*calls)[1].Args)
+	}
+
 	_, failure = h.Tool("subagent", map[string]any{"agent": "other", "task": "t"})
 	eq(t, failure, "", "failure")
-	eq(t, (*calls)[2].Args[:2], []string{"--model", "p/default"}, "the default for an agent without its own")
+	sub.WaitForRunsToSettle()
+	if slices.Contains((*calls)[2].Args, "--model") {
+		t.Errorf("an agent without a model is the default tier: %v", (*calls)[2].Args)
+	}
+
+	// an arbitrary model is refused before anything launches
+	_, failure = h.Tool("subagent", map[string]any{"agent": "other", "task": "t", "model": "p/role"})
+	eq(t, failure, `model must be "reasoning" or "default" (got "p/role").`, "a model that is not a tier")
+	sub.WaitForRunsToSettle()
+	eq(t, len(*calls), 3, "no child for a refused model")
 
 	raw, failure := h.Tool("subagent", map[string]any{"action": "get", "agent": "def"})
 	eq(t, failure, "", "get")
-	if !strings.Contains(string(raw), `Model: p/role`) {
-		t.Errorf("get shows the override: %s", raw)
+	if !strings.Contains(string(raw), `Model: reasoning`) {
+		t.Errorf("get shows the tier: %s", raw)
 	}
-
-	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"defaultModel": 1}}`)
-	_, failure = h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
-	if !strings.Contains(failure, "have invalid 'defaultModel'") {
-		t.Errorf("invalid settings: %q", failure)
-	}
-	eq(t, len(*calls), 3, "no child for invalid settings")
 }
 
 func TestSubagentToolPanes(t *testing.T) {
@@ -305,8 +325,9 @@ func TestPaneChildGetsTheParentSessionDir(t *testing.T) {
 	eq(t, i >= 0 && argv[i+1] == sessions, true, "--session-dir is the parent's session directory")
 }
 
-// `includeProgress` is honored: the result carries the run's full progress record (the original's AgentProgress), and
-// without the flag the compact result carries none (its foreground-result-size.test.ts).
+// `includeProgress` is honored: the launch's result carries the run's progress record — always the detached one now,
+// because every run is a background run (the original's detach receipt) — and without the flag the compact result
+// carries none (its foreground-result-size.test.ts).
 func TestIncludeProgressIsHonored(t *testing.T) {
 	fakeChildren(t, map[string]string{"build": "built it\nsecond line"})
 	cwd := tmp(t)
@@ -334,18 +355,10 @@ func TestIncludeProgressIsHonored(t *testing.T) {
 	}
 	rec := result.Details.Progress[0]
 	eq(t, rec["agent"], "helper", "agent")
-	eq(t, rec["status"], "completed", "status")
+	eq(t, rec["status"], "detached", "the launch's record is detached (the original's detach receipt)")
 	eq(t, rec["task"], "build", "task")
-	eq(t, rec["recentOutput"], []any{"built it", "second line"}, "the answer is the progress")
-	eq(t, rec["toolCount"], float64(0), "no tools without a transcript")
+	eq(t, rec["recentOutput"], []any{}, "the detached child has produced nothing yet")
 
 	_, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "includeProgress": "yes"})
 	eq(t, failure, "includeProgress must be a boolean when provided.", "type")
-
-	// an async launch's record is detached (the original's detach receipt)
-	raw, failure = h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", "async": true, "includeProgress": true})
-	eq(t, failure, "", "async")
-	if !strings.Contains(string(raw), `"status":"detached"`) {
-		t.Errorf("detached record: %s", raw)
-	}
 }

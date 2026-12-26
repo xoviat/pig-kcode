@@ -9,7 +9,7 @@ repositories:
 | [`pigpwr/`](extensions/pig-kcode/pigpwr) | Keeps the computer awake while a Pig run is active (or pig-bg-tasks still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
 | [`whoami/`](extensions/pig-kcode/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
 | [`permissions/`](extensions/pig-kcode/permissions) | Allow, ask and deny rules for tool calls: last-match-wins wildcard patterns, the `tool_call` gate for `bash`, the approval dialog, session grants and `yoloMode` | [Pigpen `components/permissions`](https://github.com/MichaelKinsy/pigpen/tree/main/components/permissions) 0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3 |
-| [`subagents/`](extensions/pig-kcode/subagents) | Delegate to specialist agents defined in markdown: `subagents_enable` + `subagent` (list/get/status/stop/interrupt/resume/steer, async runs and the fleet views), single-agent and chain runs through a child `pig --mode rpc` process, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
+| [`subagents/`](extensions/pig-kcode/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views), chain runs, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
 
 Each part keeps its own Go package, tests and identity; `extension.go` is the
 single factory the Package loads — one `*sdk.Extension` carrying every handler,
@@ -97,7 +97,8 @@ Tiers (`default`, `reasoning`) come from
   "rules": [
     { "model": "*mimo*pro*", "tier": "reasoning" },
     { "model": "*k3.1*", "tier": "reasoning" }
-  ]
+  ],
+  "reasoningModel": "provider/mimo-pro"
 }
 ```
 
@@ -105,6 +106,11 @@ The pattern is a case-insensitive glob (`*` matches any run of characters); the
 first matching rule wins, and with no file the built-in rules above apply. A
 file that exists but does not parse is an error, so a typo is visible instead
 of being silently ignored.
+
+`reasoningModel` is the concrete model the **reasoning tier** names: the
+subagents part spawns it for a `model: reasoning` run (see below), while a
+`default` run spawns pig's own default model and needs no configuration. With
+no `reasoningModel`, a reasoning run fails with a message that says so.
 
 ### pi-permission-system
 
@@ -152,27 +158,34 @@ Delegate work to specialist agents defined in markdown files, in `.pi/agents/
 ---
 name: helper
 description: Helps with things
-model: provider/model
+model: reasoning
 tools: read, grep
 ---
 
 You help.
 ```
 
-The model sees two tools. `subagents_enable` makes the `subagent` tool
-available (it is not offered until then), then:
+The `subagent` tool is available from the start — there is no enable step —
+and every run is a background run:
 
 - `subagent {action: "list"}` lists the agents (`capabilities: true` adds each
   one's tools, model and thinking), `{action: "get", agent: "helper"}` shows
   one;
-- `subagent {agent: "helper", task: "..."}` runs one agent in a child
-  `pig --mode rpc` process and returns its answer;
-- `subagent {agent, task, async: true}` runs the child detached: the call
-  returns at once and the run lives in the fleet views, managed with `stop`,
-  `interrupt`, `resume` and `steer`; completions arrive as `subagent-notify`
-  notifications;
-- run options: `timeoutMs`, `output` (bind the answer to a file),
-  `context` (`fresh` | `fork` — a branched copy of this session's transcript),
+- `subagent {agent: "helper", task: "..."}` launches one agent in a child
+  `pig --mode rpc` process: the call returns `Async: <agent> [<id>]` at once,
+  the run lives in the fleet views, and its completion arrives as a
+  `subagent-notify` notification that wakes the session. There is no
+  foreground run: `async: false` is refused. Manage a run with `stop`,
+  `interrupt`, `resume` and `steer`;
+- **model** — a run spawns one of two tiers, named by the call's `model` or
+  the agent's frontmatter `model` (the call wins): `reasoning` spawns the
+  `reasoningModel` the pig-whoami config names, `default` (the default) spawns
+  pig's own default model. No other model can be named;
+- **thinking** — the parent's launch-time `thinking` parameter
+  (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`) overrides the agent's
+  own for that run;
+- run options: `timeoutMs`, `output` (bind the answer to a file), `context`
+  (`fresh` | `fork` — a branched copy of this session's transcript),
   `outputMode: "file-only"`, `checkpointBeforeDeadlineMs`; a child that needs
   direction mid-run asks with `contact_supervisor {message}` and waits for
   `reply {id, message}`;

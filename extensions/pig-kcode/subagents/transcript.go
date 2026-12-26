@@ -733,9 +733,9 @@ func detachedProgressRecord(a *AgentConfig, task, model string) progressRecord {
 		Agent:        a.Name,
 		Status:       "detached",
 		Task:         task,
-		Thinking:     thinkingLevelFor(a, model),
+		Thinking:     thinkingLevelFor(a),
 		RecentTools:  []progressTool{},
 		RecentOutput: []string{},
-		Model:        effectiveModel(a, model),
+		Model:        model,
 	}
 }
