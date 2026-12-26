@@ -53,22 +53,22 @@ func continuationRequest(base childRequest, message string) childRequest {
 	return req
 }
 
-// startAsyncRun launches a child detached from the tool call (the original's async run). The child runs hidden (a pane
-// is a foreground surface); its completion is delivered to the session as a completion notification that wakes the
-// model (the original's tool guidance: "ordinary async subagent runs do not need a wait call because their completion
-// is delivered natively").
+// startAsyncRun launches a child detached from the tool call (the original's async run). The child runs hidden; its
+// completion is delivered to the session as a completion notification that wakes the model (the original's tool
+// guidance: "ordinary async subagent runs do not need a wait call because their completion is delivered natively").
 func startAsyncRun(cwd string, a *AgentConfig, task, model string) *runRecord {
 	run := fleet.beginRun("single", a.Name, task, cwd)
-	startAsyncRunOn(run, cwd, a, task, model)
+	startAsyncRunOn(run, cwd, a, task, model, nil)
 	return run
 }
 
 // startAsyncRunOn launches the caller's own run (the tool call resolves the run's deadline, checkpoint lead and
-// output file before it exists, so the call registers the run itself).
-func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string) {
+// output file before it exists, so the call registers the run itself). panes is the Herdr pane runner when the
+// settings run subagents in panes — a pane shows the detached child's TUI live — or nil for a hidden child.
+func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string, panes paneRunner) {
 	run.setTurnNotice("Background task")
 	go func() {
-		_, _, _ = runAgent(nil, cwd, a, task, model, nil, run) // its drain runs queued steer turns and settles the run
+		_, _, _ = runAgent(nil, cwd, a, task, model, panes, run) // its drain runs queued steer turns and settles the run
 		fleet.changed()
 	}()
 }

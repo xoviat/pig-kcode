@@ -365,7 +365,7 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	// Every run is a background run: the child detaches, the call returns the
 	// async receipt, and the completion arrives as a notification that wakes
 	// this session (async.go). A foreground run is not supported.
-	startAsyncRunOn(run, cwd, a, task, model)
+	startAsyncRunOn(run, cwd, a, task, model, paneHostFor(ctx, defaults))
 	details := map[string]any{"mode": "single", "results": []any{}, "asyncId": run.id}
 	if includeProgress {
 		details["progress"] = []any{detachedProgressRecord(a, task, model)}

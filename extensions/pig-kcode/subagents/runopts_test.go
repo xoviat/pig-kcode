@@ -345,7 +345,7 @@ func TestDeadlineTimersStopWhenTheRunSettles(t *testing.T) {
 	answerRunner(t, "all good")
 	run := fleet.beginRun("single", "scout", "t", "/work")
 	run.setLaunchOptions(60_000, 30_000, "")
-	startAsyncRunOn(run, "/work", &AgentConfig{Name: "scout"}, "t", "")
+	startAsyncRunOn(run, "/work", &AgentConfig{Name: "scout"}, "t", "", nil)
 	waitState(t, run, stateComplete)
 	// the step settles before runAgent returns, and its defer stops the timers a moment later
 	deadline := time.Now().Add(2 * time.Second)
@@ -358,7 +358,7 @@ func TestDeadlineTimersStopWhenTheRunSettles(t *testing.T) {
 	blockingRunner(t)
 	late := fleet.beginRun("single", "scout", "t", "/work")
 	late.setLaunchOptions(120, 0, "")
-	startAsyncRunOn(late, "/work", &AgentConfig{Name: "scout"}, "t", "")
+	startAsyncRunOn(late, "/work", &AgentConfig{Name: "scout"}, "t", "", nil)
 	waitState(t, late, stateFailed)
 	got := waitNotices(t, notices, 2)
 	if !strings.Contains(got[1].content, "Background task failed: **scout**\n\nSubagent timed out after 120ms.") {

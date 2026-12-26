@@ -35,6 +35,9 @@ matrix without macOS:
 - **Rex pane support removed**: `rexpanes.go`, its tests and the `rexPanes`
   setting are gone — `paneHostFor` runs Herdr Desktop panes only (the unused
   runner goes with them).
+- **Herdr panes ride the background run**: `paneHostFor`'s runner is passed
+  into the detached launch (the foreground runner it used to attach to is
+  gone), so `herdrPanes: true` still shows the child's TUI live.
 - **CI drops macOS**: the hosted macOS runners are not acquired reliably (gh
   issue — jobs die with "not acquired by Runner"), so the matrix is ubuntu +
   windows; the macOS-specific test fixes from 0.2.0 remain.
