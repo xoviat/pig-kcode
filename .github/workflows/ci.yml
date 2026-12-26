@@ -7,6 +7,7 @@ on:
 jobs:
   test:
     name: test (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -16,11 +17,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: extensions/pig-pwr/go.mod
+          # The newest `go` directive in the tree: extensions/pi-subagents.
+          go-version-file: extensions/pi-subagents/go.mod
       - name: Test
-        run: go -C extensions/pig-pwr test ./internal/...
+        run: |
+          set -euo pipefail
+          go -C extensions/pig-pwr test ./internal/...
+          go -C extensions/pig-whoami test ./...
+          go -C extensions/pi-permission-system test ./...
+          go -C extensions/pi-subagents test ./...
       - name: Vet
-        run: go -C extensions/pig-pwr vet ./internal/...
+        run: |
+          set -euo pipefail
+          go -C extensions/pig-pwr vet ./internal/...
+          go -C extensions/pig-whoami vet ./...
+          go -C extensions/pi-permission-system vet ./...
+          go -C extensions/pi-subagents vet ./...
+          go -C pitui vet ./...
       - name: Cross-compile every backend
         shell: bash
         run: |
@@ -32,12 +45,13 @@ jobs:
 
   package:
     name: package (validate + pack)
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: extensions/pig-pwr/go.mod
+          go-version-file: extensions/pi-subagents/go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -45,7 +59,7 @@ jobs:
         run: npm install -g @pi-in-go/pig
       - name: Validate the Package manifest
         run: pig package validate . --json
-      - name: Build and register the extension
-        run: pig install ./extensions/pig-pwr --validate-only --json
+      - name: Build and register every extension
+        run: pig install --validate-only --json ./extensions/pig-pwr ./extensions/pig-whoami ./extensions/pi-permission-system ./extensions/pi-subagents
       - name: Show what npm would publish
         run: npm pack --dry-run

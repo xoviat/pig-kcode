@@ -1,25 +1,33 @@
 {
-  "name": "pig-pwr",
-  "version": "0.3.0",
-  "description": "Keep the computer awake while a Pig run is active: SetThreadExecutionState on Windows, caffeinate on macOS, systemd-inhibit on Linux.",
+  "name": "pig-kcode",
+  "version": "0.1.0",
+  "description": "Four PiG extensions in one Package: pig-pwr keeps the machine awake while a run is active, pig-whoami writes the model policy and identity into the system prompt, pi-permission-system gates tool calls with allow/ask/deny rules, and pi-subagents delegates to specialist agents and chains.",
   "keywords": [
     "pig-package",
     "pig-extension",
     "keep-awake",
     "nosleep",
-    "power"
+    "power",
+    "permissions",
+    "policy",
+    "security",
+    "subagents",
+    "delegation",
+    "agents",
+    "model-identity"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xoviat/pig-pwr.git"
+    "url": "git+https://github.com/xoviat/pig-kcode.git"
   },
-  "homepage": "https://github.com/xoviat/pig-pwr#readme",
+  "homepage": "https://github.com/xoviat/pig-kcode#readme",
   "bugs": {
-    "url": "https://github.com/xoviat/pig-pwr/issues"
+    "url": "https://github.com/xoviat/pig-kcode/issues"
   },
   "files": [
     "extensions",
+    "pitui",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"
@@ -30,8 +38,8 @@
     ]
   },
   "scripts": {
-    "test": "go -C extensions/pig-pwr test ./internal/...",
-    "vet": "go -C extensions/pig-pwr vet ./internal/...",
+    "test": "go -C extensions/pig-pwr test ./internal/... && go -C extensions/pig-whoami test ./... && go -C extensions/pi-permission-system test ./... && go -C extensions/pi-subagents test ./...",
+    "vet": "go -C extensions/pig-pwr vet ./internal/... && go -C extensions/pig-whoami vet ./... && go -C extensions/pi-permission-system vet ./... && go -C extensions/pi-subagents vet ./... && go -C pitui vet ./...",
     "prepublishOnly": "npm test && npm run vet && pig package validate ."
   }
 }

@@ -1,14 +1,44 @@
-# pig-pwr
+# pig-kcode
+
+One PiG Package, four Go extensions — a combined build of the extensions that
+used to live in four separate repositories:
+
+| Extension | What it does | Origin |
+|---|---|---|
+| [`extensions/pig-pwr`](extensions/pig-pwr) | Keeps the computer awake while a Pig run is active (or pig-bg-tasks still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
+| [`extensions/pig-whoami`](extensions/pig-whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
+| [`extensions/pi-permission-system`](extensions/pi-permission-system) | Allow, ask and deny rules for tool calls: last-match-wins wildcard patterns, the `tool_call` gate for `bash`, the approval dialog, session grants and `yoloMode` | [Pigpen `components/permissions`](https://github.com/MichaelKinsy/pigpen/tree/main/components/permissions) 0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3 |
+| [`extensions/pi-subagents`](extensions/pi-subagents) | Delegate to specialist agents defined in markdown: `subagents_enable` + `subagent` (list/get/status/stop/interrupt/resume/steer, async runs and the fleet views), single-agent and chain runs through a child `pig --mode rpc` process, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
+
+All four are ordinary PiG extensions written in Go; the Package loads every
+directory under `extensions/` (`pi.extensions: ["extensions/*"]`).
+
+## Install
+
+From npm, once published:
+
+```bash
+pig install npm:pig-kcode
+```
+
+From a checkout:
+
+```bash
+pig install ./pig-kcode            # records it in your settings
+pig -e ./pig-kcode/extensions/pig-pwr   # or load one extension for one run
+```
+
+Then start a session (or `/reload`). A Go extension builds on first use, so the
+host needs a Go toolchain (`pig setup go` installs one); later loads come from
+the build cache.
+
+## The extensions
+
+### pig-pwr
 
 Keep the computer awake while a Pig run is active — an agent turn, or a
 background task pig-bg-tasks is still running — so an automatic idle sleep
-cannot interrupt work that is still going. Released the moment Pig goes idle
-*and* pig-bg-tasks reports nothing running — and on every exit path, so the
-machine sleeps normally once the agent is gone.
-
-A PiG extension written in Go, published to npm as a PiG Package.
-
-## Platform support
+cannot interrupt work that is still going.
 
 | Platform | Backend | System sleep | Display keep-alive |
 |---|---|---|---|
@@ -18,36 +48,11 @@ A PiG extension written in Go, published to npm as a PiG Package.
 | anything else | none | no-op | no-op |
 
 Every backend fails soft: a missing tool or an unsupported OS logs one warning
-at `session_start` and the extension stays a no-op. pig-pwr never breaks the
-run it watches.
+at `session_start` and the extension stays a no-op. While a hold is up the
+status line shows the `⚡` icon; it clears once everything has settled and the
+30-second release grace has elapsed.
 
-## Install
-
-From npm, once published:
-
-```bash
-pig install npm:pig-pwr
-```
-
-From a checkout:
-
-```bash
-pig install ./pig-pwr            # records it in your settings
-pig -e ./pig-pwr/extensions/pig-pwr   # or load it for one run
-```
-
-Then start a session (or `/reload`) and check the footer: while a run is
-active — or pig-bg-tasks reports a running task — the status line shows the
-`⚡` icon, and it clears once everything has settled and the 30-second
-release grace has elapsed.
-
-A Go extension builds on first use, so the host needs a Go toolchain
-(`pig setup go` installs one). Later loads come from the build cache.
-
-## Settings
-
-Optional, read from the effective settings object (global or project) under the
-top-level `pig-pwr` key:
+Settings, from the effective settings object under the top-level `pig-pwr` key:
 
 ```json
 {
@@ -64,132 +69,183 @@ top-level `pig-pwr` key:
 | `display` | `false` | Also keep the display on, where the backend supports it. |
 
 Missing or wrongly typed values keep the defaults, so a bad setting cannot
-break a session.
+break a session. The full behavior contract (hold reasons, the pig-bg-tasks
+status-bus busy-watch, the release grace) is documented in the
+[pig-pwr README](https://github.com/xoviat/pig-pwr#readme), whose history this
+repository carries.
 
-## Behavior contract
+### pig-whoami
 
-| Trigger | Action |
-|---|---|
-| `session_start` | arm the mechanism; warn once when this OS has no backend; subscribe to pig-bg-tasks' status event bus for this session |
-| `agent_start` | add the run as a hold reason: block idle system suspend (and display, if enabled) |
-| `agent_settled` | drop that reason (a run settles on abort and error too) |
-| `pig-bg-tasks:status busy=true` (subscription) | add pig-bg-tasks' busy state as a second hold reason |
-| `pig-bg-tasks:status busy=false`, or no status within 30 s of a probe | drop that reason; the run's reason is untouched |
-| last reason down | release after a 30-second grace; a reason coming back inside the window cancels the release |
-| `session_shutdown`, `/reload` | stop the subscription, clear every reason (immediately — no grace), and join the owner goroutine |
-| process exit | the OS clears it: Windows drops the thread's state, macOS/Linux children watch the extension's pid and exit with it |
+One `before_agent_start` handler that rewrites
+`data["systemPromptOptions"]["appendSystemPrompt"]` in place:
 
-"Working" means a run is active, `agent_start` → `agent_settled`, including
-long tool executions — **or** pig-bg-tasks has at least one task running. The
-two reasons are combined before they reach the platform: releasing one never
-releases the other, and only the last reason down lets the machine sleep — and
-only after a 30-second grace. A background task's completion drops the task
-reason and queues the resume turn that re-takes the run reason milliseconds
-later; releasing instantly raced that resume and let the OS commit to an idle
-sleep inside the gap (suspending the resume's request in flight), so the hold
-now survives the window and a reason returning inside it cancels the release.
-`session_shutdown` releases immediately: a session that is over has no resume
-left to protect.
+- keeps only the `# Model policy: <tier>` section for the tier the running
+  model belongs to and retitles it `# Model policy`, dropping the other tier's
+  section;
+- appends an `# Model identity` section naming the running model.
 
-## pig-bg-tasks busy-watch
+Tiers (`default`, `reasoning`) come from
+`<config-root>/agent/extensions/pig-whoami/config.json`:
 
-The background-task reason comes from the pig-bg-tasks plugin's **status
-event bus** — the `pi.events` channels that replaced its link socket's
-`watch-tasks` operation — and **the subscription itself is the
-detection**, exactly as the link's was: pig-pwr never inspects installs or
-version numbers.
+```json
+{
+  "rules": [
+    { "model": "*mimo*pro*", "tier": "reasoning" },
+    { "model": "*k3.1*", "tier": "reasoning" }
+  ]
+}
+```
 
-Two channels carry it, named after the plugin that owns them (one bus is
-shared by every extension of the session):
+The pattern is a case-insensitive glob (`*` matches any run of characters); the
+first matching rule wins, and with no file the built-in rules above apply. A
+file that exists but does not parse is an error, so a typo is visible instead
+of being silently ignored.
 
-| Channel | Direction | Carries |
-|---|---|---|
-| `pig-bg-tasks:status` | pig-bg-tasks → pig-pwr | busy-state flips, the session's initial status, and the answer to a request |
-| `pig-bg-tasks:status.request` | pig-pwr → pig-bg-tasks | "what is the status now?" |
+### pi-permission-system
 
-1. At `session_start` pig-pwr subscribes to `pig-bg-tasks:status` and
-   waits one interval — 500 ms — before asking anything: pig-bg-tasks
-   emits a status of its own from its own `session_start`
-   (`cause:"session-start"`), so in the common case it speaks first. A
-   request can only be answered *as another event* (the bus is
-   fire-and-forget: an emit returns no value), so from then on pig-pwr
-   emits `pig-bg-tasks:status.request` every 500 ms for up to 30 s — the
-   order of the two `session_start`s is the host's to choose, and a plugin
-   that starts later is caught by the retries.
-2. The first status to arrive is the snapshot: a task already running
-   counts from that moment, and every status after it adds or drops the
-   reason. A status also proves the plugin is there — it answers the
-   keepalive below.
-3. Nothing arriving within the window means no background-task hold and
-   nothing else changes: no plugin in this session, or one too old for the
-   status event bus (pig-bg-tasks < 0.4.0). The reason is written to the
-   extension log the host keeps (`PIG_EXT_LOG`) — never stderr, which the
-   host forwards onto the terminal the TUI is drawn on — the run's hold is
-   unaffected, and pig-pwr stays exactly as it was before.
-4. A fire-and-forget bus has no disconnect to notice: an emit with no
-   listener does nothing and reports nothing, so there is no EOF like the
-   link's to end the subscription on. While the hold is up pig-pwr proves
-   the plugin is still there instead — **10 minutes without a status costs
-   another request, and 30 seconds without an answer releases the hold**;
-   any status received resets both. A busy state nobody can retract must
-   not keep the machine up, and a status that arrives later takes the
-   reason again, so a plugin that comes back is not missed.
+Allow, ask and deny rules for tool calls. A rule names a surface (a tool such
+as `bash`, `read` or one of your own) and a wildcard pattern; the last matching
+rule wins; a call that no rule names falls to the top-level `*` (default
+`ask`). A denied call is refused with the reason the rule gives, and a tool
+that is denied outright is not offered to the model.
 
-`internal/bgtasks` speaks that protocol behind a `Bus` interface the
-extension adapts from the SDK, so its tests drive the handshake, the
-keepalive and the release against a fake bus without a host. To watch it
-against a real session, load the extension with pig-bg-tasks installed and
-start a background task: the `⚡` footer line appears while it runs and
-clears 30 s after the last one ends; without the plugin the extension log
-records `pig-bg-tasks busy-watch inactive:` and why.
+Put the rules in `<agent dir>/extensions/pi-permission-system/config.json`, in
+the original's format:
 
-## What it does not do
+```json
+{
+  "yoloMode": false,
+  "permission": {
+    "*": "ask",
+    "path": "allow",
+    "external_directory": "allow",
+    "bash": {
+      "*": "ask",
+      "git status": "allow",
+      "npm *": { "action": "deny", "reason": "Use pnpm instead" }
+    },
+    "write": "deny"
+  }
+}
+```
 
-- It resets the idle timer and blocks *automatic* suspend. It does not override
-  user-initiated sleep, lid close, or power policy.
-- No forced-awake override: once Pig is idle, the machine sleeps normally.
-- The hold is per-process-lifetime: a `pig` that is SIGKILLed still releases
-  within seconds on macOS and Linux (the child watches the pid), and
-  immediately on Windows (the state lives on a thread that dies with it).
+The ask is the approval dialog in PiG's select dialog: *Approve*, *Approve for
+this session*, *Deny* and *Deny with a reason*. A dismissal, a missing UI or a
+dialog failure denies, fail-closed; an approval for the session records a rule
+that answers the next matching call and is cleared with the session;
+`yoloMode` turns asks into allows. The `bash` gate matches simple commands and
+each part of a `&&` / `||` / `;` / `|` / newline chain on its own, and floors
+a wrapper (`sudo`, `env`, `xargs`, `nice`, `eval`, `sh -c`) to **ask** unless
+its payload provably only reads.
+
+### pi-subagents
+
+Delegate work to specialist agents defined in markdown files, in `.pi/agents/
+<name>.md` (the project) or `~/.pi/agent/agents/<name>.md` (yours):
+
+```markdown
+---
+name: helper
+description: Helps with things
+model: provider/model
+tools: read, grep
+---
+
+You help.
+```
+
+The model sees two tools. `subagents_enable` makes the `subagent` tool
+available (it is not offered until then), then:
+
+- `subagent {action: "list"}` lists the agents (`capabilities: true` adds each
+  one's tools, model and thinking), `{action: "get", agent: "helper"}` shows
+  one;
+- `subagent {agent: "helper", task: "..."}` runs one agent in a child
+  `pig --mode rpc` process and returns its answer;
+- `subagent {agent, task, async: true}` runs the child detached: the call
+  returns at once and the run lives in the fleet views, managed with `stop`,
+  `interrupt`, `resume` and `steer`; completions arrive as `subagent-notify`
+  notifications;
+- run options: `timeoutMs`, `output` (bind the answer to a file),
+  `context` (`fresh` | `fork` — a branched copy of this session's transcript),
+  `outputMode: "file-only"`, `checkpointBeforeDeadlineMs`; a child that needs
+  direction mid-run asks with `contact_supervisor {message}` and waits for
+  `reply {id, message}`;
+- `/run-chain <chain> <task>` runs a `.chain.md` chain (`.pi/chains/` or
+  `~/.pi/agent/chains/`): each step's answer flows into the next as
+  `{previous}`.
+
+Thirteen agents ship with the package (the original's `scout`, `worker`,
+`reviewer`, ...). `PIG_SUBAGENT_PIG_BINARY` names the pig to start for a
+child; otherwise the pig running this extension, then a `pig` beside this
+program, then `PATH`. A child may itself delegate only to depth 2
+(`PI_SUBAGENT_MAX_DEPTH`), at most 4 children run at once, and a cancelled
+call (Escape) stops its child. Two event-bus channels
+(`pi-subagents:event-to-parent:v1`, `pi-subagents:event-to-child:v1`) bridge
+events between the parent link's session and its children.
+
+## pitui
+
+`pitui/` is a snapshot of Pigpen's
+[`components/pitui`](https://github.com/MichaelKinsy/pigpen/tree/main/components/pitui)
+— the shared Go library (package `tui`) that `pi-subagents` imports for its
+fleet inspector and TUI panes. It is vendored at the repository root (no
+history of its own) because it is not published as a module; the extension's
+`go.mod` `replace` and `go.work` point at it.
 
 ## Development
 
 ```bash
-npm test                                  # keeper/reasons/bus tests (offline)
-npm run vet
-go -C extensions/pig-pwr vet ./internal/...          # same as npm run vet
+npm test      # every extension's tests (offline)
+npm run vet   # go vet over every module, pitui included
 
-# cross-compile every backend from any host
+# cross-compile pig-pwr's backends from any host
 for t in windows/amd64 darwin/arm64 linux/amd64 freebsd/amd64; do
   GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-pwr build ./internal/...
 done
 
-pig install ./extensions/pig-pwr --validate-only --json   # build + register check
-pig package validate . --json                             # Package manifest check
+pig install ./extensions/pi-subagents --validate-only --json   # build + register check
+pig package validate . --json                                  # Package manifest check
 ```
 
 Layout:
 
 ```text
 package.json                      # npm Package: keyword pig-package, pi.extensions
+.github/workflows/ci.yml          # test matrix, vet, cross-compile, package validate
 extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
   extension.go                    # factory: event wiring, combined hold, status
-  taskwatch.go                    # pig-bg-tasks status subscription + reader, SDK bus adapter
+  taskwatch.go                    # pig-bg-tasks status subscription + reader
   internal/awake/                 # platform backends + keeper goroutine
-    keeper.go                     # the one goroutine that may touch the OS
-    engine.go                     # arm/acquire/release/stop, fail-soft
-    reasons.go                    # combine run + task reasons into the one hold
-    platform_windows.go           # SetThreadExecutionState on a locked OS thread
-    platform_darwin.go            # caffeinate child + pid watch
-    platform_linux.go             # systemd-inhibit child + pid watch
-    platform_other.go             # probe fails, everything no-ops
-    awake_test.go                 # call-sequence tests with a fake backend
-    reasons_test.go               # reason-combination contract
-  internal/diag/                  # diagnostics → extension log (PIG_EXT_LOG), never stderr
-  internal/bgtasks/               # the pig-bg-tasks status-bus subscription client
-    bgtasks.go                    # request/reply handshake, status stream, liveness probes
-    bgtasks_test.go               # fake bus: handshake, keepalive, release, refusal, absence
+  internal/diag/                  # diagnostics -> extension log, never stderr
+  internal/bgtasks/               # the pig-bg-tasks status-bus client
+extensions/pig-whoami/            # the Go extension (identity: pig-whoami)
+  extension.go                    # before_agent_start: policy tier + identity
+  extension_test.go
+extensions/pi-permission-system/  # the Go extension (identity: pi-permission-system)
+extensions/pi-subagents/          # the Go extension (identity: pi-subagents)
+  builtin/                        # the thirteen shipped agents (markdown)
+  tooldefs.json                   # the subagent tool's action schemas
+pitui/                            # vendored shared tui library (snapshot)
 ```
+
+## Provenance
+
+The git history of this repository is the merged history of its four sources:
+
+- `pig-pwr` and `pig-whoami` in full (rewritten so `pig-whoami`'s files sit
+  under `extensions/pig-whoami/`);
+- Pigpen's history **restricted to the two extension directories** that were
+  taken (`components/permissions/extensions/pi-permission-system`,
+  `components/subagents/extensions/pi-subagents`), on the
+  `subagents-rpc-children` line, so the `pig --mode rpc` child-run changes are
+  included;
+- `pitui/` is a snapshot without history.
+
+The ports themselves credit their upstreams: `pi-permission-system` ports
+[`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-permission-system)
+39.0.3 and `pi-subagents` ports Nico Bailon's `pi-subagents`, both made with
+Pigpen's extension-porting skill (see the Pigpen components' `CREDITS.md`).
 
 ## Publish
 
@@ -198,13 +254,3 @@ npm test && pig package validate .
 pig package publish . --to npm            # dry run: validates and shows npm's tarball
 pig package publish . --to npm --yes      # npm publish, your .npmrc and scripts apply
 ```
-
-Plain `npm publish` works too; `prepublishOnly` runs the tests and
-`pig package validate` first. The package carries the `pig-package` keyword, so
-the pi-in-go.dev catalog picks it up on its next daily build. Add
-`repository`/`bugs`/`homepage` to `package.json` before enabling npm trusted
-publishing (provenance needs a repository).
-
-## License
-
-MIT
