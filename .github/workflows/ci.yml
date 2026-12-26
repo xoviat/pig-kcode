@@ -17,24 +17,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          # The newest `go` directive in the tree: extensions/pi-subagents.
-          go-version-file: extensions/pi-subagents/go.mod
+          # The newest `go` directive in the tree: extensions/pig-kcode.
+          go-version-file: extensions/pig-kcode/go.mod
       - name: Test
         shell: bash
         run: |
           set -euo pipefail
-          go -C extensions/pig-pwr test ./internal/...
-          go -C extensions/pig-whoami test ./...
-          go -C extensions/pi-permission-system test ./...
-          go -C extensions/pi-subagents test ./...
+          go -C extensions/pig-kcode test ./...
       - name: Vet
         shell: bash
         run: |
           set -euo pipefail
-          go -C extensions/pig-pwr vet ./internal/...
-          go -C extensions/pig-whoami vet ./...
-          go -C extensions/pi-permission-system vet ./...
-          go -C extensions/pi-subagents vet ./...
+          go -C extensions/pig-kcode vet ./...
           go -C pitui vet ./...
       - name: Cross-compile every backend
         shell: bash
@@ -42,7 +36,7 @@ jobs:
           set -euo pipefail
           for target in windows/amd64 windows/386 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 freebsd/amd64; do
             echo "== $target"
-            GOOS=${target%/*} GOARCH=${target#*/} go -C extensions/pig-pwr build ./internal/...
+            GOOS=${target%/*} GOARCH=${target#*/} go -C extensions/pig-kcode build ./pigpwr/internal/...
           done
 
   package:
@@ -53,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: extensions/pi-subagents/go.mod
+          go-version-file: extensions/pig-kcode/go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -61,7 +55,7 @@ jobs:
         run: npm install -g @pi-in-go/pig
       - name: Validate the Package manifest
         run: pig package validate . --json
-      - name: Build and register every extension
-        run: pig install --validate-only --json ./extensions/pig-pwr ./extensions/pig-whoami ./extensions/pi-permission-system ./extensions/pi-subagents
+      - name: Build and register the extension
+        run: pig install --validate-only --json ./extensions/pig-kcode
       - name: Show what npm would publish
         run: npm pack --dry-run

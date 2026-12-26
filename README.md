@@ -1,17 +1,22 @@
 # pig-kcode
 
-One PiG Package, four Go extensions — a combined build of the extensions that
-used to live in four separate repositories:
+One PiG Package, **one extension** that provides the functionality of four —
+a combined build of the extensions that used to live in four separate
+repositories:
 
-| Extension | What it does | Origin |
+| Part (a Go package under `extensions/pig-kcode/`) | What it does | Origin |
 |---|---|---|
-| [`extensions/pig-pwr`](extensions/pig-pwr) | Keeps the computer awake while a Pig run is active (or pig-bg-tasks still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
-| [`extensions/pig-whoami`](extensions/pig-whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
-| [`extensions/pi-permission-system`](extensions/pi-permission-system) | Allow, ask and deny rules for tool calls: last-match-wins wildcard patterns, the `tool_call` gate for `bash`, the approval dialog, session grants and `yoloMode` | [Pigpen `components/permissions`](https://github.com/MichaelKinsy/pigpen/tree/main/components/permissions) 0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3 |
-| [`extensions/pi-subagents`](extensions/pi-subagents) | Delegate to specialist agents defined in markdown: `subagents_enable` + `subagent` (list/get/status/stop/interrupt/resume/steer, async runs and the fleet views), single-agent and chain runs through a child `pig --mode rpc` process, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
+| [`pigpwr/`](extensions/pig-kcode/pigpwr) | Keeps the computer awake while a Pig run is active (or pig-bg-tasks still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
+| [`whoami/`](extensions/pig-kcode/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
+| [`permissions/`](extensions/pig-kcode/permissions) | Allow, ask and deny rules for tool calls: last-match-wins wildcard patterns, the `tool_call` gate for `bash`, the approval dialog, session grants and `yoloMode` | [Pigpen `components/permissions`](https://github.com/MichaelKinsy/pigpen/tree/main/components/permissions) 0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3 |
+| [`subagents/`](extensions/pig-kcode/subagents) | Delegate to specialist agents defined in markdown: `subagents_enable` + `subagent` (list/get/status/stop/interrupt/resume/steer, async runs and the fleet views), single-agent and chain runs through a child `pig --mode rpc` process, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
 
-All four are ordinary PiG extensions written in Go; the Package loads every
-directory under `extensions/` (`pi.extensions: ["extensions/*"]`).
+Each part keeps its own Go package, tests and identity; `extension.go` is the
+single factory the Package loads — one `*sdk.Extension` carrying every handler,
+tool, command and renderer, registered in the order the four extensions used
+to load in (`pi.extensions: ["extensions/pig-kcode"]`). The SDK dispatches an
+event to every handler it holds, so the four behave exactly as they did as
+separate extensions.
 
 ## Install
 
@@ -25,7 +30,7 @@ From a checkout:
 
 ```bash
 pig install ./pig-kcode            # records it in your settings
-pig -e ./pig-kcode/extensions/pig-pwr   # or load one extension for one run
+pig -e ./pig-kcode/extensions/pig-kcode   # or load the extension for one run
 ```
 
 Then start a session (or `/reload`). A Go extension builds on first use, so the
@@ -188,24 +193,24 @@ events between the parent link's session and its children.
 
 `pitui/` is a snapshot of Pigpen's
 [`components/pitui`](https://github.com/MichaelKinsy/pigpen/tree/main/components/pitui)
-— the shared Go library (package `tui`) that `pi-subagents` imports for its
+— the shared Go library (package `tui`) that `subagents` imports for its
 fleet inspector and TUI panes. It is vendored at the repository root (no
 history of its own) because it is not published as a module; the extension's
-`go.mod` `replace` and `go.work` point at it.
+`go.mod` `replace` and `go.work` (in `extensions/pig-kcode/`) point at it.
 
 ## Development
 
 ```bash
-npm test      # every extension's tests (offline)
-npm run vet   # go vet over every module, pitui included
+npm test      # the extension's tests, every package (offline)
+npm run vet   # go vet over the module, pitui included
 
 # cross-compile pig-pwr's backends from any host
 for t in windows/amd64 darwin/arm64 linux/amd64 freebsd/amd64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-pwr build ./internal/...
+  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-kcode build ./pigpwr/internal/...
 done
 
-pig install ./extensions/pi-subagents --validate-only --json   # build + register check
-pig package validate . --json                                  # Package manifest check
+pig install ./extensions/pig-kcode --validate-only --json   # build + register check
+pig package validate . --json                               # Package manifest check
 ```
 
 Layout:
@@ -213,19 +218,21 @@ Layout:
 ```text
 package.json                      # npm Package: keyword pig-package, pi.extensions
 .github/workflows/ci.yml          # test matrix, vet, cross-compile, package validate
-extensions/pig-pwr/               # the Go extension (identity: pig-pwr)
-  extension.go                    # factory: event wiring, combined hold, status
-  taskwatch.go                    # pig-bg-tasks status subscription + reader
-  internal/awake/                 # platform backends + keeper goroutine
-  internal/diag/                  # diagnostics -> extension log, never stderr
-  internal/bgtasks/               # the pig-bg-tasks status-bus client
-extensions/pig-whoami/            # the Go extension (identity: pig-whoami)
-  extension.go                    # before_agent_start: policy tier + identity
-  extension_test.go
-extensions/pi-permission-system/  # the Go extension (identity: pi-permission-system)
-extensions/pi-subagents/          # the Go extension (identity: pi-subagents)
-  builtin/                        # the thirteen shipped agents (markdown)
-  tooldefs.json                   # the subagent tool's action schemas
+extensions/pig-kcode/             # the one Go extension (identity: pig-kcode)
+  extension.go                    # the single factory: registers all four parts
+  extension_test.go               # wiring smoke test
+  go.mod go.sum go.work           # one module; replace/go.work point at ../../pitui
+  pigpwr/                         # pig-pwr: keep the machine awake while a run is active
+    extension.go                  #   Register(e): lifecycle handlers, combined hold
+    taskwatch.go                  #   pig-bg-tasks status subscription + reader
+    internal/awake/               #   platform backends + keeper goroutine
+    internal/diag/                #   diagnostics -> extension log, never stderr
+    internal/bgtasks/             #   the pig-bg-tasks status-bus client
+  whoami/                         # pig-whoami: policy tier + model identity
+  permissions/                    # pi-permission-system: allow/ask/deny gate
+  subagents/                      # pi-subagents: agents, chains, rpc children
+    builtin/                      #   the thirteen shipped agents (markdown)
+    tooldefs.json                 #   the subagent tool's action schemas
 pitui/                            # vendored shared tui library (snapshot)
 ```
 
@@ -241,6 +248,11 @@ The git history of this repository is the merged history of its four sources:
   `subagents-rpc-children` line, so the `pig --mode rpc` child-run changes are
   included;
 - `pitui/` is a snapshot without history.
+
+The consolidation into the single `extensions/pig-kcode` extension — the
+moves, the one merged `go.mod`, and each part's factory gaining a `Register`
+that the shared `Extension()` calls — is ordinary commits on top; `git log`
+follows the renames.
 
 The ports themselves credit their upstreams: `pi-permission-system` ports
 [`@gotgenes/pi-permission-system`](https://github.com/gotgenes/pi-permission-system)

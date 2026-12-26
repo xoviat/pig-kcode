@@ -3,6 +3,33 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.2.0] - 2026-12-26
+
+The four extensions become **one extension**, still one Package:
+
+- The four trees move under `extensions/pig-kcode/` as one Go module
+  (`github.com/xoviat/pig-kcode`): `pigpwr/`, `whoami/`, `permissions/` and
+  `subagents/` keep their Go packages, tests and identities; the four
+  per-extension `go.mod`s merge into one (SDK `v0.9.0`, PiG `v0.9.6` for the
+  rpc children, and the `pitui` `replace` + `go.work` moved up a directory).
+- Each part's factory gains a `Register(e *sdk.Extension)`; the new root
+  `extension.go` is the single factory the Package loads —
+  `sdk.New("pig-kcode")` with all four registered in the order `extensions/*`
+  used to resolve alphabetically (pig-pwr, pig-whoami, pi-permission-system,
+  pi-subagents). The SDK dispatches an event to every handler it holds, so
+  tools, commands, renderers and handlers behave exactly as they did as four
+  extensions; the shared surface is only the name `pig-kcode`, which both
+  ports' refusal texts already carry.
+- `pi.extensions` is now `["extensions/pig-kcode"]`; `npm test` and
+  `npm run vet` run the whole module in one command; CI tests and vets the
+  single module (plus `pitui`) and builds the one extension with
+  `pig install --validate-only ./extensions/pig-kcode`.
+- `pi-permission-system`'s refusal test reads the Package name from
+  `../../../package.json` at the new depth; it still pins the refusal text to
+  `pig-kcode`.
+- A root `extension_test.go` constructs the combined factory, which is where
+  a duplicate tool, command or event registration would surface.
+
 ## [0.1.0] - 2026-12-26
 
 First release of pig-kcode: one Package combining four extensions that used to
