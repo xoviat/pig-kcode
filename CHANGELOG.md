@@ -3,6 +3,21 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.4.0] - 2026-12-27
+
+The Package gains a second extension:
+
+- **pig-bg-tasks (Rust) joins the Package**: the history of
+  [xoviat/pig-bg-tasks](https://github.com/xoviat/pig-bg-tasks) filtered to
+  what ships here (`extensions/pig-bg-tasks/**` and `.cargo/config.toml`) is
+  merged in; `pi.extensions` now lists both extensions and the manifest's
+  description and keywords follow. CI grows a `rust` job — stage the pinned
+  `pig-sdk` from `MichaelKinsy/PiG@v0.5.3` where `.cargo/config.toml` points,
+  then build and test the `core` crate and the extension on ubuntu and
+  windows (installing the Git for Windows RC the Windows specs run against) —
+  and the package job's `pig install --validate-only` builds both extensions.
+  `target/` joins `.gitignore`.
+
 ## [0.3.0] - 2026-12-26
 
 A simpler subagents part, its models tied to pig-whoami's tiers, and a CI

@@ -1,7 +1,7 @@
 {
   "name": "pig-kcode",
-  "version": "0.3.0",
-  "description": "One PiG extension combining four: pig-pwr keeps the machine awake while a run is active, pig-whoami writes the model policy and identity into the system prompt, pi-permission-system gates tool calls with allow/ask/deny rules, and pi-subagents delegates to specialist agents and chains through child pig processes.",
+  "version": "0.4.0",
+  "description": "One Package, two extensions: pig-kcode (Go) combines pig-pwr's keep-awake, pig-whoami's model policy and identity, pi-permission-system's allow/ask/deny tool rules and pi-subagents' delegation through child pig processes; pig-bg-tasks (Rust) runs background bash and PowerShell jobs with an mxc permission sandbox.",
   "keywords": [
     "pig-package",
     "pig-extension",
@@ -14,7 +14,10 @@
     "subagents",
     "delegation",
     "agents",
-    "model-identity"
+    "model-identity",
+    "background-tasks",
+    "sandbox",
+    "rust"
   ],
   "license": "MIT",
   "repository": {
@@ -26,7 +29,14 @@
     "url": "https://github.com/xoviat/pig-kcode/issues"
   },
   "files": [
-    "extensions",
+    "extensions/pig-kcode",
+    "extensions/pig-bg-tasks/Cargo.toml",
+    "extensions/pig-bg-tasks/Cargo.lock",
+    "extensions/pig-bg-tasks/src",
+    "extensions/pig-bg-tasks/tests",
+    "extensions/pig-bg-tasks/core/Cargo.toml",
+    "extensions/pig-bg-tasks/core/Cargo.lock",
+    "extensions/pig-bg-tasks/core/src",
     "pitui",
     "README.md",
     "LICENSE",
@@ -34,7 +44,8 @@
   ],
   "pi": {
     "extensions": [
-      "extensions/pig-kcode"
+      "extensions/pig-kcode",
+      "extensions/pig-bg-tasks"
     ]
   },
   "scripts": {

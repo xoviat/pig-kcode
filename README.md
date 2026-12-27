@@ -1,8 +1,11 @@
 # pig-kcode
 
-One PiG Package, **one extension** that provides the functionality of four —
-a combined build of the extensions that used to live in four separate
-repositories:
+One PiG Package, **two extensions**: the Go `pig-kcode` extension — the
+combined build of four extensions that used to live in four separate
+repositories — and the Rust `pig-bg-tasks` extension for background jobs
+(`pi.extensions: ["extensions/pig-kcode", "extensions/pig-bg-tasks"]`).
+
+### The `pig-kcode` extension (Go)
 
 | Part (a Go package under `extensions/pig-kcode/`) | What it does | Origin |
 |---|---|---|
@@ -14,9 +17,13 @@ repositories:
 Each part keeps its own Go package, tests and identity; `extension.go` is the
 single factory the Package loads — one `*sdk.Extension` carrying every handler,
 tool, command and renderer, registered in the order the four extensions used
-to load in (`pi.extensions: ["extensions/pig-kcode"]`). The SDK dispatches an
-event to every handler it holds, so the four behave exactly as they did as
-separate extensions.
+to load in. The SDK dispatches an event to every handler it holds, so the four
+behave exactly as they did as separate extensions.
+
+### The `pig-bg-tasks` extension (Rust)
+
+The second extension, `extensions/pig-bg-tasks`, is the Rust background-job
+extension — see [pig-bg-tasks](#pig-bg-tasks) below.
 
 ## Install
 
@@ -33,9 +40,10 @@ pig install ./pig-kcode            # records it in your settings
 pig -e ./pig-kcode/extensions/pig-kcode   # or load the extension for one run
 ```
 
-Then start a session (or `/reload`). A Go extension builds on first use, so the
-host needs a Go toolchain (`pig setup go` installs one); later loads come from
-the build cache.
+Then start a session (or `/reload`). The Go extension builds on first use, so
+the host needs a Go toolchain (`pig setup go` installs one); later loads come
+from the build cache. The Rust extension builds the same way and needs a Rust
+toolchain (`cargo`).
 
 ## The extensions
 
@@ -198,6 +206,38 @@ call (Escape) stops its child. Two event-bus channels
 (`pi-subagents:event-to-parent:v1`, `pi-subagents:event-to-child:v1`) bridge
 events between the parent link's session and its children.
 
+## pig-bg-tasks
+
+`extensions/pig-bg-tasks` is the Rust extension from
+[xoviat/pig-bg-tasks](https://github.com/xoviat/pig-bg-tasks): background bash
+and PowerShell jobs for PiG with an optional
+[mxc](https://github.com/microsoft/mxc) permission sandbox around every spawn.
+
+- **Two composed shell tools** — `bash` everywhere (with `run_in_wsl` only
+  where WSL is detected) and `powershell` on Windows — sharing one
+  foreground/background execution path, sandbox permissions and
+  Windows→WSL jobs.
+- **Three permission modes**: `read-only`, `workspace-write`, and an explicit
+  `danger-full-access` escape hatch. Confined jobs run in the mxc
+  ProcessContainer (Windows), Bubblewrap (Linux) or Seatbelt (macOS).
+- **Background-job lifecycle**: timeout or manual backgrounding
+  (`run_in_background`, `Ctrl+Shift+B`), completion notifications, hung-task
+  reminders, output logs and whole-tree termination — plus a `pi.events`
+  status channel, which is exactly what the pig-pwr part of this Package
+  subscribes to for its awake-hold.
+- Event-driven supervision (exit, output, cancellation, status instead of
+  polling loops) and oversized payloads spliced into temporary script files
+  at the platform argument limits.
+
+`core/` is the pig-sdk-free engine crate (policy, spawn, job registry, link,
+WSL runner); `pig-sdk` is not on crates.io — pig resolves it to the staged
+Rust SDK at cell-build time, and plain cargo (CI, local builds) resolves it
+through the committed `.cargo/config.toml`, which patches crates-io to
+`../../.pig/state/pigsdk/sdk-rs-d8f02d83c091a8c1`. The CI `rust` job stages
+that SDK from `MichaelKinsy/PiG@v0.5.3` (the ref byte-identical to it), builds
+and tests both crates on ubuntu and windows, and installs the Git for Windows
+release candidate the Windows specs run against.
+
 ## pitui
 
 `pitui/` is a snapshot of Pigpen's
@@ -213,6 +253,13 @@ history of its own) because it is not published as a module; the extension's
 npm test      # the extension's tests, every package (offline)
 npm run vet   # go vet over the module, pitui included
 
+# the Rust extension: both crates (plain cargo needs the staged pig-sdk
+# that .cargo/config.toml points at — see pig-bg-tasks above)
+cargo build --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
+cargo test  --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
+cargo build --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets
+cargo test  --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets
+
 # cross-compile pig-pwr's backends from any host
 for t in windows/amd64 darwin/arm64 linux/amd64 freebsd/amd64; do
   GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/pig-kcode build ./pigpwr/internal/...
@@ -226,8 +273,9 @@ Layout:
 
 ```text
 package.json                      # npm Package: keyword pig-package, pi.extensions
-.github/workflows/ci.yml          # test matrix, vet, cross-compile, package validate
-extensions/pig-kcode/             # the one Go extension (identity: pig-kcode)
+cargo config                      # .cargo/config.toml: pig-sdk patch -> staged Rust SDK
+.github/workflows/ci.yml          # go test matrix + rust job + package validate
+extensions/pig-kcode/             # the Go extension (identity: pig-kcode)
   extension.go                    # the single factory: registers all four parts
   extension_test.go               # wiring smoke test
   go.mod go.sum go.work           # one module; replace/go.work point at ../../pitui
@@ -242,12 +290,17 @@ extensions/pig-kcode/             # the one Go extension (identity: pig-kcode)
   subagents/                      # pi-subagents: agents, rpc children
     builtin/                      #   the thirteen shipped agents (markdown)
     tooldefs.json                 #   the subagent tool's action schemas
+extensions/pig-bg-tasks/          # the Rust extension (identity: pig-bg-tasks)
+  Cargo.toml Cargo.lock           #   the pig-facing crate (tools, commands, events)
+  src/ext/                        #   bash/powershell tools, task surface, link
+  core/                           #   the pig-sdk-free engine crate (own workspace)
+  tests/                          #   smoke and WSL integration specs
 pitui/                            # vendored shared tui library (snapshot)
 ```
 
 ## Provenance
 
-The git history of this repository is the merged history of its four sources:
+The git history of this repository is the merged history of its sources:
 
 - `pig-pwr` and `pig-whoami` in full (rewritten so `pig-whoami`'s files sit
   under `extensions/pig-whoami/`);
@@ -256,6 +309,9 @@ The git history of this repository is the merged history of its four sources:
   `components/subagents/extensions/pi-subagents`), on the
   `subagents-rpc-children` line, so the `pig --mode rpc` child-run changes are
   included;
+- `pig-bg-tasks` **restricted to what this Package ships**
+  (`extensions/pig-bg-tasks/**` and `.cargo/config.toml`), on its `master`
+  line, so the Rust extension arrives with its own history;
 - `pitui/` is a snapshot without history.
 
 The consolidation into the single `extensions/pig-kcode` extension — the
