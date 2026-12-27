@@ -77,14 +77,10 @@ type Discovery struct {
 	UserDir          string
 }
 
-// DiscoveryAll is the result of DiscoverAgentsAll: every source separately, plus the chains.
+// DiscoveryAll is the result of DiscoverAgentsAll: every source separately.
 type DiscoveryAll struct {
 	Builtin, Package, User, Project []AgentConfig
 	Diagnostics                     []Diagnostic
-	Chains                          []ChainConfig
-	ChainDiagnostics                []Diagnostic
 	ProjectDir                      string
 	UserDir                         string
-	ProjectChainDir                 string
-	UserChainDir                    string
 }

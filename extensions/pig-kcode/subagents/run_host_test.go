@@ -58,16 +58,10 @@ func TestNestedCallsAreBlockedBeforeAnyChild(t *testing.T) {
 	t.Setenv("PIG_SUBAGENT_DEPTH", "2")
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	writeFile(t, filepath.Join(cwd, ".pi", "chains", "c.chain.md"), "---\nname: c\ndescription: C\n---\n\n## helper\n\nGo\n")
 	h := StartHost(t, New(), HostOptions{Cwd: cwd})
 	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t"})
 	if !strings.HasPrefix(failure, "Nested subagent call blocked (depth=2, max=2).") {
 		t.Errorf("tool: %q", failure)
-	}
-	h.Command("run-chain", "c go")
-	notes := h.CallsTo("ui.notify")
-	if len(notes) == 0 || !strings.HasPrefix(fmt.Sprint(notes[len(notes)-1].Args["message"]), "Nested subagent call blocked") {
-		t.Errorf("command: %v", notes)
 	}
 	eq(t, len(*calls), 0, "no child started")
 }
@@ -108,25 +102,6 @@ func TestSingleRunThroughTheTool(t *testing.T) {
 	sub.WaitForRunsToSettle()
 	eq(t, len(*calls), 2, "children")
 }
-
-func TestChainThroughTheCommand(t *testing.T) {
-	calls := fakeChildren(t, map[string]string{"the request": "step one", "step one": "step two"})
-	cwd := tmp(t)
-	withTempHome(t)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "a.md"), agentMD("a", "A", "A."))
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "b.md"), agentMD("b", "B", "B."))
-	writeFile(t, filepath.Join(cwd, ".pi", "chains", "ab.chain.md"), "---\nname: ab\ndescription: AB\n---\n\n## a\n\n{task}\n\n## b\n\n{previous}\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
-	eq(t, h.Command("run-chain", "  ab   the request  "), "", "command")
-	eq(t, len(*calls), 2, "children")
-	eq(t, (*calls)[0].Stdin, "Task: the request", "first step")
-	eq(t, (*calls)[1].Stdin, "Task: step one", "second step")
-	notes := h.CallsTo("ui.notify")
-	eq(t, fmt.Sprint(notes[len(notes)-1].Args["message"]), "step two", "the chain's answer")
-}
-
-// argsAfter is the n args from the first occurrence of flag: the child's session args ride last (sessionArgs appends
-// after every built flag), so assertions on the built flags anchor at the flag, not at the end of the list.
 func argsAfter(args []string, flag string, n int) []string {
 	for i, a := range args {
 		if a == flag {
@@ -245,24 +220,6 @@ func TestSubagentToolPanes(t *testing.T) {
 	sub.WaitForRunsToSettle()
 	eq(t, []any{fakeCalls("terminal.run"), len(*hidden), strings.Contains(string(raw), "Async: scout [run-")}, []any{1, 1, true}, "setting on: a pane")
 }
-
-func TestChainPanes(t *testing.T) {
-	skipPanesOnWindows(t)
-	socket, fakeCalls := sub.StartPaneFake(t, "answer")
-	t.Setenv("HC_TERMINAL_SOCKET", socket)
-	t.Setenv("HC_TERMINAL_ID", "t1")
-	hidden := fakeChildren(t, nil)
-	cwd := tmp(t)
-	home := withTempHome(t)
-	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"herdrPanes": true}}`)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "a.md"), agentMD("a", "A", "A."))
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "b.md"), agentMD("b", "B", "B."))
-	writeFile(t, filepath.Join(cwd, ".pi", "chains", "ab.chain.md"), "---\nname: ab\ndescription: AB\n---\n\n## a\n\n{task}\n\n## b\n\n{previous}\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
-	eq(t, h.Command("run-chain", "ab the request"), "", "command")
-	eq(t, []any{fakeCalls("terminal.run"), len(*hidden)}, []any{2, 0}, "two panes, no hidden child")
-}
-
 func TestPaneChildGetsTheParentSessionDir(t *testing.T) {
 	skipPanesOnWindows(t)
 	socket, _, params := sub.StartPaneFakeParams(t, "answer")

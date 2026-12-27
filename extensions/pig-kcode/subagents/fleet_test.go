@@ -77,31 +77,6 @@ func TestAsyncAgentsViewCollapsesAFinishedChild(t *testing.T) {
 		"✓ worker · complete · 5.0s",
 	}, "finished child")
 }
-
-// A chain run shows its steps in order.
-func TestAsyncAgentsViewChainShowsSteps(t *testing.T) {
-	r := &runRecord{id: "run-1", mode: "chain", name: "review", task: "check it", cwd: "/work", startedAt: fleetT.Add(-72 * time.Second)}
-	a := r.addStep("scout", "check it", "")
-	a.state = stateComplete
-	a.startedAt = fleetT.Add(-72 * time.Second)
-	a.endedAt = fleetT.Add(-60 * time.Second)
-	b := r.addStep("worker", "a's answer", "")
-	b.state = stateRunning
-	b.startedAt = fleetT.Add(-60 * time.Second)
-	b.lastActivity = fleetT
-	eq(t, asyncWidgetRows([]*runRecord{r}, fleetT), []string{
-		"async subagent chain (2) · background",
-		"● chain · step 2/2 · 1m12s",
-		"  ✓ Step 1/2: scout · complete",
-		"    task: check it",
-		"  ● Step 2/2: worker · running",
-		"    task: a's answer",
-		"    ⎿  active now",
-		"    Configure the expand key for live detail",
-	}, "chain steps")
-}
-
-// Several runs at once get the aggregate "Async agents" header.
 func TestAsyncAgentsViewAggregateHeader(t *testing.T) {
 	mk := func(id, agent string) *runRecord {
 		r := &runRecord{id: id, mode: "single", name: agent, task: "t", cwd: "/work", startedAt: fleetT.Add(-3 * time.Second)}

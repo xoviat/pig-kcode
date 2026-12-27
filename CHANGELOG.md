@@ -42,6 +42,11 @@ matrix without macOS:
 - **Rex pane support removed**: `rexpanes.go`, its tests and the `rexPanes`
   setting are gone — `paneHostFor` runs Herdr Desktop panes only (the unused
   runner goes with them).
+- **The `/run-chain` command is removed** (a port addition — the original
+  runs chains through its scripted workflows, which the port refuses): with
+  it go the chain runner (`runChain`, `chainTask`, `findChain`), the
+  `.chain.md` parsing and discovery, and their tests. The original's
+  `chain`/`chainDir`/`chainName` tool parameters stay refused.
 - **Herdr panes ride the background run**: `paneHostFor`'s runner is passed
   into the detached launch (the foreground runner it used to attach to is
   gone), so `herdrPanes: true` still shows the child's TUI live.

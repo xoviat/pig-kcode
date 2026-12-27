@@ -348,8 +348,6 @@ func TestRunAgentReportsStderrOnFailure(t *testing.T) {
 	}
 	_, _, err := runAgent(nil, ".", &AgentConfig{Name: "a"}, "t", "", nil)
 	hasMatch(t, err, "a exited with code 1: Error: no model")
-	_, err = runChain(nil, ".", &ChainConfig{Name: "c", Steps: []ChainStep{{Agent: "a"}}}, []AgentConfig{{Name: "a"}}, "t", func(string) {}, nil)
-	hasMatch(t, err, "step 1 (a) exited with code 1: Error: no model")
 }
 
 func TestRunCwd(t *testing.T) {

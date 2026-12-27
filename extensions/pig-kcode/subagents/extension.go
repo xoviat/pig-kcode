@@ -1,5 +1,6 @@
-// Package pi_subagents is a Go port (partial) of pi-subagents: delegation to child sessions. It ports the agent and chain
-// definitions, their discovery, the `subagent` tool's list and get actions, and the tool-activation loader; see port/PORT.md.
+// Package pi_subagents is a Go port (partial) of pi-subagents: delegation to child sessions. It ports the agent
+// definitions, their discovery, the `subagent` tool's management and control actions, and the fleet views; see
+// port/PORT.md.
 package pi_subagents
 
 import (
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"slices"
 	"strings"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -79,7 +79,6 @@ func Register(e *sdk.Extension) {
 		Execute:          executeSubagent,
 	})
 
-	e.Command("run-chain", "Run a .chain.md chain: /run-chain <chain> <task> (Go port addition)", runChainCommand)
 	e.Command("subagents-fleet", "Show the subagent fleet inspector (Go port: the original's SubagentFleetComponent; its text view without a UI): /subagents-fleet", fleetCommand)
 
 	// completion notices render in the transcript as one compact ● line (notify.go)
@@ -199,17 +198,6 @@ func cancellation(ctx sdk.Context) (<-chan struct{}, func()) {
 		run = sig.Done()
 	}
 	return eitherDone(ctx.Done(), run)
-}
-
-// findChain returns the chain called name; of several with that name (user, then project) the last one wins.
-func findChain(chains []ChainConfig, name string) *ChainConfig {
-	var found *ChainConfig
-	for i := range chains {
-		if chains[i].Name == name || chains[i].LocalName == name {
-			found = &chains[i]
-		}
-	}
-	return found
 }
 
 // runOne is the single-agent run: {agent, task}, the original's one-child form.
@@ -343,70 +331,6 @@ func includeProgressParam(params map[string]any) (bool, string) {
 		return b, ""
 	}
 	return false, "includeProgress must be a boolean when provided."
-}
-
-// runChainCommand is `/run-chain <chain> <task>`: the chain files are the original's format; running them this way is an
-// addition (the original runs chains through its scripted workflows).
-func runChainCommand(ctx sdk.Context, args string) error {
-	fields := strings.SplitN(jsTrim(args), " ", 2)
-	if fields[0] == "" || len(fields) < 2 || jsTrim(fields[1]) == "" {
-		ctx.Notify("Usage: /run-chain <chain> <task>", "error")
-		return nil
-	}
-	if msg := nestedBlocked(os.Getenv); msg != "" {
-		ctx.Notify(msg, "error")
-		return nil
-	}
-	d := DiscoverAgentsAll(ctx.Cwd())
-	chain := findChain(d.Chains, fields[0])
-	if chain == nil {
-		ctx.Notify(fmt.Sprintf("Unknown chain '%s'.", fields[0]), "error")
-		return nil
-	}
-	defaults, err := subagentSettingsFor(ctx.Cwd(), ScopeBoth)
-	if err != nil {
-		ctx.Notify(err.Error(), "error")
-		return nil
-	}
-	agents := MergeAgentsForScope(ScopeBoth, d.User, d.Project, d.Builtin, d.Package)
-	for i := range agents {
-		agents[i] = defaults.apply(agents[i])
-	}
-	// Each step's model is a tier too (model.go): resolve every step before
-	// the chain starts, so a bad tier or an unconfigured reasoning model
-	// stops the chain instead of failing a step halfway.
-	steps := slices.Clone(chain.Steps)
-	for i := range steps {
-		tier, err := normalizeModelTier(steps[i].Model)
-		if err != nil {
-			ctx.Notify(fmt.Sprintf("chain '%s' step %d: %s", chain.Name, i+1, err), "error")
-			return nil
-		}
-		m, err := concreteModel(ctx, tier)
-		if err != nil {
-			ctx.Notify(fmt.Sprintf("chain '%s' step %d: %s", chain.Name, i+1, err), "error")
-			return nil
-		}
-		steps[i].Model = m
-	}
-	resolved := *chain
-	resolved.Steps = steps
-	for _, s := range steps {
-		if a, _ := ResolveAgentName(s.Agent, agents); a != nil {
-			if w := noExtensionsWarning(a); w != "" {
-				ctx.Notify(w, "warning")
-			}
-		}
-	}
-	done, stop := cancellation(ctx)
-	defer stop()
-	out, err := runChain(done, ctx.Cwd(), &resolved, agents, jsTrim(fields[1]), func(s string) { ctx.Notify(s, "info") }, paneHostFor(ctx, defaults))
-	if err != nil {
-		ctx.Notify(err.Error(), "error")
-		return nil
-	}
-	ctx.Notify(out, "info")
-	return nil
 }
 
 // paneHostFor is the pane runner for this session, or nil when children run hidden (the settings, the terminal's

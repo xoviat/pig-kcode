@@ -351,7 +351,7 @@ func (e *childExit) Error() string {
 	return fmt.Sprintf("%s exited with code %d: %s", e.agent, e.code, e.detail)
 }
 
-// runAgent runs one child. With a parent run (a chain's, or one a caller registered) the child is that run's next step;
+// runAgent runs one child. With a parent run (one a caller registered) the child is that run's next step;
 // without one it is its own single run. The registry feeds the fleet inspector and the async agents view, and the run's
 // control channel stops, interrupts and steers the child (async.go).
 func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, panes paneRunner, parents ...*runRecord) (string, *stepRecord, error) {
@@ -452,50 +452,4 @@ func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequ
 	answer := persistOutput(outputPath, res.Stdout, snapshot, res.Exit, run.outputMode())
 	st.finish(stateComplete, answer, "", session, res.Exit)
 	return answer, nil
-}
-
-// chainTask is a step's task: its own template, else {task} for the first step and {previous} for the rest.
-func chainTask(steps []ChainStep, i int, request, previous string) string {
-	t := steps[i].Task
-	if t == "" {
-		if i == 0 {
-			t = "{task}"
-		} else {
-			t = "{previous}"
-		}
-	}
-	return strings.NewReplacer("{task}", request, "{previous}", previous).Replace(t)
-}
-
-// runChain runs the steps in order, each one's output flowing into the next; it stops at the first failing step. Every
-// agent is resolved before any child starts.
-func runChain(done <-chan struct{}, cwd string, c *ChainConfig, agents []AgentConfig, request string, progress func(string), panes paneRunner) (string, error) {
-	resolved := make([]*AgentConfig, len(c.Steps))
-	for i, s := range c.Steps {
-		a, msg := ResolveAgentName(s.Agent, agents)
-		if a == nil {
-			if msg == "" {
-				msg = fmt.Sprintf("Unknown agent '%s' in step %d of chain '%s'", s.Agent, i+1, c.Name)
-			}
-			return "", fmt.Errorf("%s", msg)
-		}
-		resolved[i] = a
-	}
-	previous := ""
-	run := fleet.beginRun("chain", c.Name, request, cwd)
-	defer fleet.changed()
-	for i, s := range c.Steps {
-		progress(fmt.Sprintf("[%d/%d] %s", i+1, len(c.Steps), s.Agent))
-		model := s.Model
-		out, _, err := runAgent(done, cwd, resolved[i], chainTask(c.Steps, i, request, previous), model, panes, run)
-		if err != nil {
-			var ce *childExit
-			if errors.As(err, &ce) {
-				return out, fmt.Errorf("step %d (%s) exited with code %d: %s", i+1, s.Agent, ce.code, ce.detail)
-			}
-			return out, fmt.Errorf("step %d (%s): %w", i+1, s.Agent, err)
-		}
-		previous = out
-	}
-	return previous, nil
 }

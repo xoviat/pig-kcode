@@ -446,32 +446,6 @@ func readDefinitions(dir string) []definitionFile {
 	return files
 }
 
-func loadChains(dir string, source AgentSource) ([]ChainConfig, []Diagnostic) {
-	var order []string
-	byName := map[string]ChainConfig{}
-	var diags []Diagnostic
-	for _, p := range listFiles(dir, func(n string) bool { return strings.HasSuffix(n, ".chain.md") }) {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		c, err := ParseChain(string(b), source, p)
-		if err != nil {
-			diags = append(diags, Diagnostic{Source: source, FilePath: p, Error: err.Error()})
-			continue
-		}
-		if _, ok := byName[c.Name]; !ok {
-			order = append(order, c.Name)
-		}
-		byName[c.Name] = *c
-	}
-	chains := make([]ChainConfig, 0, len(order))
-	for _, n := range order {
-		chains = append(chains, byName[n])
-	}
-	return chains, diags
-}
-
 func extraUserAgentDirs() []string {
 	var out []string
 	for _, d := range filepath.SplitList(os.Getenv("PI_SUBAGENT_EXTRA_AGENT_DIRS")) {
@@ -482,7 +456,7 @@ func extraUserAgentDirs() []string {
 	return out
 }
 
-// DiscoverAgentsAll finds every agent and chain definition: the builtin ones, the user's (the agent directory's
+// DiscoverAgentsAll finds every agent definition: the builtin ones, the user's (the agent directory's
 // agents and ~/.agents) and the project's (.agents and .pi/agents of the project root).
 func DiscoverAgentsAll(cwd string) DiscoveryAll {
 	cwd, _ = filepath.Abs(cwd)
@@ -503,10 +477,6 @@ func DiscoverAgentsAll(cwd string) DiscoveryAll {
 			r.UserDir = userNew
 		}
 	}
-	r.UserChainDir = filepath.Join(agentDir(), "chains")
-	chains, cd := loadChains(r.UserChainDir, SourceUser)
-	r.Chains = append(r.Chains, chains...)
-	r.ChainDiagnostics = append(r.ChainDiagnostics, cd...)
 
 	if root := FindConfiguredProjectRoot(cwd); root != "" {
 		legacy, preferred := filepath.Join(root, ".agents"), filepath.Join(projectConfigDir(root), "agents")
@@ -528,12 +498,6 @@ func DiscoverAgentsAll(cwd string) DiscoveryAll {
 		}
 		for _, n := range order {
 			r.Project = append(r.Project, byName[n])
-		}
-		r.ProjectChainDir = filepath.Join(projectConfigDir(root), "chains")
-		if isDir(r.ProjectChainDir) {
-			chains, cd := loadChains(r.ProjectChainDir, SourceProject)
-			r.Chains = append(r.Chains, chains...)
-			r.ChainDiagnostics = append(r.ChainDiagnostics, cd...)
 		}
 	}
 	return r

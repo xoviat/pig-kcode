@@ -9,7 +9,7 @@ repositories:
 | [`pigpwr/`](extensions/pig-kcode/pigpwr) | Keeps the computer awake while a Pig run is active (or pig-bg-tasks still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
 | [`whoami/`](extensions/pig-kcode/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
 | [`permissions/`](extensions/pig-kcode/permissions) | Allow, ask and deny rules for tool calls: last-match-wins wildcard patterns, the `tool_call` gate for `bash`, the approval dialog, session grants and `yoloMode` | [Pigpen `components/permissions`](https://github.com/MichaelKinsy/pigpen/tree/main/components/permissions) 0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3 |
-| [`subagents/`](extensions/pig-kcode/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views), chain runs, and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
+| [`subagents/`](extensions/pig-kcode/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views) and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
 
 Each part keeps its own Go package, tests and identity; `extension.go` is the
 single factory the Package loads — one `*sdk.Extension` carrying every handler,
@@ -187,10 +187,7 @@ and every run is a background run:
 - run options: `timeoutMs`, `context` (`fresh` | `fork` — a branched copy of
   this session's transcript), `checkpointBeforeDeadlineMs` and
   `includeProgress`. The output file is the agent's own `output` /
-  `outputMode` frontmatter — the call has no `output` option;
-- `/run-chain <chain> <task>` runs a `.chain.md` chain (`.pi/chains/` or
-  `~/.pi/agent/chains/`): each step's answer flows into the next as
-  `{previous}`.
+  `outputMode` frontmatter — the call has no `output` option.
 
 Thirteen agents ship with the package (the original's `scout`, `worker`,
 `reviewer`, ...). `PIG_SUBAGENT_PIG_BINARY` names the pig to start for a
@@ -242,7 +239,7 @@ extensions/pig-kcode/             # the one Go extension (identity: pig-kcode)
     internal/bgtasks/             #   the pig-bg-tasks status-bus client
   whoami/                         # pig-whoami: policy tier + model identity
   permissions/                    # pi-permission-system: allow/ask/deny gate
-  subagents/                      # pi-subagents: agents, chains, rpc children
+  subagents/                      # pi-subagents: agents, rpc children
     builtin/                      #   the thirteen shipped agents (markdown)
     tooldefs.json                 #   the subagent tool's action schemas
 pitui/                            # vendored shared tui library (snapshot)

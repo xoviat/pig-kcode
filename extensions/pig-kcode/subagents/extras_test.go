@@ -29,51 +29,6 @@ func TestFrontmatterEdges(t *testing.T) {
 	eq(t, ParseFrontmatterList(s("")), []string{}, "empty list")
 	eq(t, ParseFrontmatterList(nil), []string(nil), "absent list")
 }
-
-func TestChainEdges(t *testing.T) {
-	_, err := ParseChain("---\nname: only-name\n---\n\n## a\n\nx\n", SourceProject, "/tmp/c.chain.md")
-	hasMatch(t, err, "Chain frontmatter must include name and description")
-	_, err = ParseChain(chainText("## a\ntoolBudget: {\"hard\":0}\n\nx\n"), SourceProject, "/tmp/c")
-	hasMatch(t, err, "toolBudget for step 'a'.hard must be an integer >= 1.")
-	_, err = ParseChain(chainText("## a\ntoolBudget: {\"hard\":5,\"soft\":5}\n\nx\n"), SourceProject, "/tmp/c")
-	if err != nil {
-		t.Errorf("soft equal to hard is allowed: %v", err)
-	}
-	_, err = ParseChain(chainText("## a\ntoolBudget: {\"hard\":2,\"block\":[]}\n\nx\n"), SourceProject, "/tmp/c")
-	hasMatch(t, err, "block must contain at least one tool name")
-	_, err = ParseChain(chainText("## a\ntoolBudget: nope\n\nx\n"), SourceProject, "/tmp/c")
-	hasMatch(t, err, "Invalid toolBudget in .chain.md step 'a'")
-	_, err = ParseChain(chainText("## a\noutputSchema: [1]\n\nx\n"), SourceProject, "/tmp/c")
-	hasMatch(t, err, "Inline outputSchema values are not supported")
-
-	c := mustChain(t, chainText("## a\noutput: false\nreads: x,y\nskills: false\nprogress: true\nmodel: m1\nmachine: box\n\n\n\nThe task\n\n## b   \noutput: out.md\nreads: false\n\nNext\n"))
-	eq(t, c.Steps[0].Output, Tri[string]{Set: true, False: true}, "output: false")
-	eq(t, c.Steps[0].Reads, TriList{Set: true, Items: []string{"x", "y"}}, "reads list")
-	eq(t, c.Steps[0].Skills, TriList{Set: true, False: true}, "skills: false")
-	eq(t, *c.Steps[0].Progress, true, "progress")
-	eq(t, []string{c.Steps[0].Model, c.Steps[0].Machine, c.Steps[0].Task}, []string{"m1", "box", "The task"}, "model, machine, and a task after several blank lines")
-	eq(t, []string{c.Steps[1].Agent, c.Steps[1].Output.Value}, []string{"b", "out.md"}, "a heading with trailing spaces")
-	eq(t, c.Steps[1].Reads, TriList{Set: true, False: true}, "reads: false")
-	out := SerializeChain(c)
-	for _, want := range []string{"output: false", "reads: x, y", "skills: false", "progress: true", "model: m1", "machine: box", "## b\n", "output: out.md", "reads: false"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("serialized chain lacks %q:\n%s", want, out)
-		}
-	}
-
-	last := mustChain(t, chainText("## a\n\nx\n\n## z  "))
-	eq(t, []string{last.Steps[1].Agent, last.Steps[1].Task}, []string{"z", ""}, "a last heading with trailing spaces and no newline")
-
-	p := mustChain(t, "---\nname: flow\npackage: code-analysis\ndescription: D\nowner: team\n---\n\n## a\n\nx\n")
-	eq(t, marshalJSON(p.ExtraFields, ""), `{"owner":"team"}`, "extra fields keep other keys, not package")
-	s := SerializeChain(p)
-	for _, want := range []string{"name: flow\n", "package: code-analysis\n", "owner: team\n"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("serialized chain lacks %q:\n%s", want, s)
-		}
-	}
-}
-
 func TestPackageNames(t *testing.T) {
 	n, e := parsePackageName("--Code  Analysis--", true, "p")
 	eq(t, []string{n, e}, []string{"code-analysis", ""}, "edges and spaces")
@@ -122,13 +77,6 @@ func TestDiscoveryEdges(t *testing.T) {
 	if findAgent(u, "uagent") == nil || findAgent(u, "oagent") == nil {
 		t.Errorf("both user directories are read: %#v", u)
 	}
-	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(home, "custom"))
-	writeFile(t, filepath.Join(home, "custom", "chains", "c.chain.md"), "---\nname: cc\ndescription: x\n---\n\n## a\n\nx\n")
-	found := false
-	for _, c := range DiscoverAgentsAll(dir).Chains {
-		found = found || c.Name == "cc"
-	}
-	eq(t, found, true, "chains come from the agent directory")
 }
 
 func TestGitRootResolution(t *testing.T) {
@@ -238,14 +186,6 @@ func TestManagementEdges(t *testing.T) {
 		t.Error("capabilities header")
 	}
 }
-
-func TestChainLookup(t *testing.T) {
-	chains := []ChainConfig{{Name: "x", Source: SourceUser}, {Name: "x", Source: SourceProject}, {Name: "pkg.y", LocalName: "y"}}
-	eq(t, findChain(chains, "x").Source, SourceProject, "project over user")
-	eq(t, findChain(chains, "y").Name, "pkg.y", "by local name")
-	eq(t, findChain(chains, "z"), (*ChainConfig)(nil), "unknown")
-}
-
 func TestChildEnvironment(t *testing.T) {
 	old := runChild
 	t.Cleanup(func() { runChild = old })

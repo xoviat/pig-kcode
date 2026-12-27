@@ -75,68 +75,17 @@ func TestDiscovery(t *testing.T) {
 		}
 		eq(t, findAgent(agents, "user-skill"), (*AgentConfig)(nil), "user-skill")
 	})
-	tw(t, dfile, "discovers project chains from .pi/chains", func(t *testing.T) {
-		withTempHome(t)
-		dir := tmp(t)
-		chain := func(name, desc, agent, task string) string {
-			return "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n## " + agent + "\n\n" + task + "\n"
-		}
-		writeFile(t, filepath.Join(dir, ".pi", "agents", "ignored.chain.md"), chain("ignored-chain", "Ignored chain", "scout", "Ignore"))
-		writeFile(t, filepath.Join(dir, ".pi", "chains", "flows", "canonical.chain.md"), chain("canonical-chain", "Canonical chain", "worker", "Inspect canonical"))
-		r := DiscoverAgentsAll(dir)
-		found := false
-		for _, c := range r.Chains {
-			if c.Name == "ignored-chain" {
-				t.Error("ignored chain registered")
-			}
-			if c.Name == "canonical-chain" && c.FilePath == filepath.Join(dir, ".pi", "chains", "flows", "canonical.chain.md") {
-				found = true
-			}
-		}
-		eq(t, found, true, "canonical chain")
-		eq(t, r.ProjectDir, filepath.Join(dir, ".pi", "agents"), "projectDir")
-		eq(t, r.ProjectChainDir, filepath.Join(dir, ".pi", "chains"), "projectChainDir")
-	})
-	tw(t, dfile, "prefers project .pi/chains over user chains on name collisions", func(t *testing.T) {
-		home := withTempHome(t)
-		dir := tmp(t)
-		chain := func(desc, agent, task string) string {
-			return "---\nname: shared-chain\ndescription: " + desc + "\n---\n\n## " + agent + "\n\n" + task + "\n"
-		}
-		writeFile(t, filepath.Join(home, ".pi", "agent", "chains", "shared.chain.md"), chain("User chain", "scout", "Inspect user"))
-		writeFile(t, filepath.Join(dir, ".pi", "chains", "shared.chain.md"), chain("Project chain", "worker", "Inspect project"))
-		var shared []ChainConfig
-		for _, c := range DiscoverAgentsAll(dir).Chains {
-			if c.Name == "shared-chain" {
-				shared = append(shared, c)
-			}
-		}
-		eq(t, len(shared), 2, "count")
-		eq(t, []AgentSource{shared[0].Source, shared[1].Source}, []AgentSource{SourceUser, SourceProject}, "sources")
-		// the lookup the original builds keeps the last chain of a name: the project one
-		last := shared[len(shared)-1]
-		eq(t, last.FilePath, filepath.Join(dir, ".pi", "chains", "shared.chain.md"), "file")
-		eq(t, last.Description, "Project chain", "description")
-		eq(t, last.Steps[0].Agent, "worker", "agent")
-		eq(t, last.Steps[0].Task, "Inspect project", "task")
-	})
 	tw(t, dfile, "recursively discovers nested project agents while keeping chain files separate", func(t *testing.T) {
 		withTempHome(t)
 		dir := tmp(t)
 		nested := filepath.Join(dir, ".pi", "agents", "code-analysis", "deep")
-		nestedChain := filepath.Join(dir, ".pi", "chains", "code-analysis", "deep")
 		writeFile(t, filepath.Join(nested, "scout.md"), agentMD("scout", "Nested scout", "Inspect code"))
-		writeFile(t, filepath.Join(nestedChain, "review.chain.md"), "---\nname: review-flow\ndescription: Review flow\n---\n\n## scout\n\nReview\n")
+		writeFile(t, filepath.Join(nested, "review.chain.md"), "---\nname: review-flow\ndescription: Review flow\n---\n\n## scout\n\nReview\n")
 		r := DiscoverAgentsAll(dir)
 		scout := findAgent(r.Project, "scout")
 		if scout == nil || scout.FilePath != filepath.Join(nested, "scout.md") {
 			t.Errorf("scout: %#v", scout)
 		}
-		ok := false
-		for _, c := range r.Chains {
-			ok = ok || (c.Name == "review-flow" && c.FilePath == filepath.Join(nestedChain, "review.chain.md"))
-		}
-		eq(t, ok, true, "chain")
 		for _, a := range r.Project {
 			if strings.HasSuffix(a.FilePath, "review.chain.md") {
 				t.Error("chain file registered as agent")
@@ -169,26 +118,19 @@ func TestDiscovery(t *testing.T) {
 		}
 		eq(t, []any{w.SystemPromptMode, w.InheritProjectContext, w.InheritSkills}, []any{"replace", false, false}, "defaults")
 	})
-	tw(t, dfile, "normalizes package frontmatter consistently for agents and chains", func(t *testing.T) {
+	tw(t, dfile, "normalizes package frontmatter consistently for agents", func(t *testing.T) {
 		withTempHome(t)
 		dir := tmp(t)
 		writeFile(t, filepath.Join(dir, ".pi", "agents", "scout.md"), "---\nname: scout\npackage: Code Analysis!\ndescription: Fast recon\n---\n\nInspect\n")
-		writeFile(t, filepath.Join(dir, ".pi", "chains", "review.chain.md"), "---\nname: review-flow\npackage: Code Analysis!\ndescription: Review flow\n---\n\n## code-analysis.scout\n\nReview\n")
 		r := DiscoverAgentsAll(dir)
 		if findAgent(r.Project, "code-analysis.scout") == nil {
 			t.Error("packaged agent missing")
 		}
-		ok := false
-		for _, c := range r.Chains {
-			ok = ok || c.Name == "code-analysis.review-flow"
-		}
-		eq(t, ok, true, "packaged chain")
 	})
 	tw(t, dfile, "skips invalid package frontmatter that cannot be normalized", func(t *testing.T) {
 		withTempHome(t)
 		dir := tmp(t)
 		writeFile(t, filepath.Join(dir, ".pi", "agents", "scout.md"), "---\nname: scout\npackage: !!!\ndescription: Fast recon\n---\n\nInspect\n")
-		writeFile(t, filepath.Join(dir, ".pi", "chains", "review.chain.md"), "---\nname: review-flow\npackage: !!!\ndescription: Review flow\n---\n\n## scout\n\nReview\n")
 		r := DiscoverAgentsAll(dir)
 		for _, a := range r.Project {
 			if strings.HasSuffix(a.FilePath, "scout.md") {
@@ -201,11 +143,8 @@ func TestDiscovery(t *testing.T) {
 				msg = d.Error
 			}
 		}
-		matches(t, msg, `Agent 'scout' package is invalid after sanitization`)
-		for _, c := range r.Chains {
-			if strings.HasSuffix(c.FilePath, "review.chain.md") {
-				t.Error("invalid package chain registered")
-			}
+		if !strings.Contains(msg, `Agent 'scout' package is invalid after sanitization`) {
+			t.Errorf("diagnostic: %q", msg)
 		}
 	})
 	tw(t, dfile, "keeps packaged and un-packaged runtime names distinct while preserving un-packaged precedence", func(t *testing.T) {

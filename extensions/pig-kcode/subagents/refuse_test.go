@@ -211,16 +211,13 @@ func TestTaskAndActionErrorsAreTheOriginals(t *testing.T) {
 }
 
 // The original's other slash commands are not registered: a command the port lacks is not offered, and the README says so.
-// /subagents-fleet (the fleet inspector) and the port's own /run-chain are registered.
+// The port's own /run-chain is gone too; only /subagents-fleet (the fleet inspector) is registered.
 func TestTheOriginalsOtherCommandsAreNotRegistered(t *testing.T) {
 	h, _ := refusedHost(t)
-	for _, name := range []string{"subagents", "run", "subagent-cost", "subagents-doctor", "subagents-guide", "subagents-stop", "subagents-steer", "subagents-watchdog", "prompt-workflow"} {
+	for _, name := range []string{"subagents", "run", "subagent-cost", "subagents-doctor", "subagents-guide", "subagents-stop", "subagents-steer", "subagents-watchdog", "prompt-workflow", "run-chain"} {
 		if h.cmds[name] {
 			t.Errorf("/%s is registered", name)
 		}
-	}
-	if !h.cmds["run-chain"] {
-		t.Error("the port's own /run-chain is gone")
 	}
 	if !h.cmds["subagents-fleet"] {
 		t.Error("the fleet inspector's /subagents-fleet is gone")

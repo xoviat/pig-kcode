@@ -18,14 +18,6 @@ func TestBuildChildArgs(t *testing.T) {
 	eq(t, buildChildArgs(a, "p/reasoning"), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, the configured reasoning model")
 	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, ""), []string{"--thinking", "off"}, "bare agent, thinking off")
 }
-
-func TestChainTask(t *testing.T) {
-	steps := []ChainStep{{Agent: "a"}, {Agent: "b"}, {Agent: "c", Task: "Review {previous} for {task}"}}
-	eq(t, chainTask(steps, 0, "the request", ""), "the request", "first step defaults to {task}")
-	eq(t, chainTask(steps, 1, "the request", "out-a"), "out-a", "later steps default to {previous}")
-	eq(t, chainTask(steps, 2, "the request", "out-b"), "Review out-b for the request", "templates substitute both")
-}
-
 func fakeRunner(t *testing.T, outputs map[string]string, failOn string) (calls *[][]string) {
 	t.Helper()
 	old := runChild
@@ -46,35 +38,6 @@ func fakeRunner(t *testing.T, outputs map[string]string, failOn string) (calls *
 	}
 	return &got
 }
-
-func TestRunChainThreadsOutput(t *testing.T) {
-	agents := []AgentConfig{{Name: "a", SystemPromptMode: "replace"}, {Name: "b", SystemPromptMode: "replace"}}
-	chain := &ChainConfig{Name: "ab", Steps: []ChainStep{{Agent: "a"}, {Agent: "b", Task: "Check {previous}"}}}
-	calls := fakeRunner(t, map[string]string{"build it": "built", "Check built": "checked"}, "")
-	var progress []string
-	out, err := runChain(nil, ".", chain, agents, "build it", func(s string) { progress = append(progress, s) }, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eq(t, out, "checked", "final output")
-	eq(t, len(*calls), 2, "two children")
-	eq(t, progress, []string{"[1/2] a", "[2/2] b"}, "progress")
-}
-
-func TestRunChainStopsOnFailureAndChecksAgentsFirst(t *testing.T) {
-	agents := []AgentConfig{{Name: "a", SystemPromptMode: "replace"}}
-	calls := fakeRunner(t, map[string]string{"x": "ok"}, "")
-	_, err := runChain(nil, ".", &ChainConfig{Name: "bad", Steps: []ChainStep{{Agent: "a"}, {Agent: "ghost"}}}, agents, "x", func(string) {}, nil)
-	hasMatch(t, err, "Unknown agent 'ghost' in step 2 of chain 'bad'")
-	eq(t, len(*calls), 0, "no child runs when a step names an unknown agent")
-
-	calls = fakeRunner(t, nil, "fail-me")
-	agents = append(agents, AgentConfig{Name: "b", SystemPromptMode: "replace"})
-	_, err = runChain(nil, ".", &ChainConfig{Name: "stop", Steps: []ChainStep{{Agent: "a"}, {Agent: "b"}}}, agents, "fail-me", func(string) {}, nil)
-	hasMatch(t, err, "step 1 (a) exited with code 3: boom")
-	eq(t, len(*calls), 1, "the chain stops at the failing step")
-}
-
 func TestRunAgentReportsExit(t *testing.T) {
 	fakeRunner(t, map[string]string{"hi": "hello"}, "")
 	out, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "hi", "", nil)
