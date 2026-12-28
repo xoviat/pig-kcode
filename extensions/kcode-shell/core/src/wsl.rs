@@ -925,6 +925,36 @@ mod tests {
             }
         }
 
+        // A host that refuses even an HKCU create — the sandbox these tests
+        // may run under locks the registry (ACCESS_DENIED where a normal
+        // profile allows it) — cannot exercise the FFI at all: the test
+        // skips instead of failing on its very first assertion.
+        let probe_path = r"Software\pig-bg-tasks-test-probe";
+        let mut probe = HKEY::default();
+        let probe_status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide(probe_path).as_ptr()),
+                None,
+                PCWSTR(std::ptr::null()),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut probe,
+                None,
+            )
+        };
+        if probe_status != ERROR_SUCCESS {
+            println!(
+                "skip: registry writes denied on this host ({probe_status:?}) — the FFI test cannot run"
+            );
+            return;
+        }
+        unsafe {
+            let _ = RegCloseKey(probe);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(probe_path).as_ptr()));
+        }
+
         // a leftover from an aborted run must not decide this test
         cleanup();
 

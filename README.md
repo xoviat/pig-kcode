@@ -274,6 +274,11 @@ pig install ./extensions/kcode-agent ./extensions/kcode-shell --validate-only --
 pig package validate . --json                               # Package manifest check
 ```
 
+The two Windows tests that need a real registry or process list probe the
+capability first and skip with a `skip:` line when the host denies it (the
+sandbox these tests may run under hides both), so a sandboxed run is green;
+a healthy host — CI included — runs them for real.
+
 Layout:
 
 ```text

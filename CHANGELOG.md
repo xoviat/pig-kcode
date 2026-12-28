@@ -44,6 +44,12 @@ reduced to the sandbox's modes, and a slimmer subagents part:
   parent link itself stays — hello, the op channel and `sendToChild` as a
   generic parent↔child channel — with the child refusing any operation by
   name until one is defined.
+- **The two host-dependent tests skip in a sandbox.** The Windows registry
+  FFI test probes an `HKCU` create first, and the tree-kill test probes
+  `tasklist` first: a host that denies registry writes or hides its process
+  list (the sandbox the package's tests may run under) skips them with a
+  `skip:` line instead of failing, while a healthy host — CI included —
+  runs them for real.
 
 ## [0.4.0] - 2026-12-27
 
