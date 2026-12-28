@@ -13,7 +13,7 @@ resolver = "2"
 exclude = ["core"]
 
 [package]
-name = "shell"
+name = "kcode-shell"
 version = "0.5.1"
 edition = "2021"
 license = "MIT"

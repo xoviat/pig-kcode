@@ -1,4 +1,4 @@
-// Package pigkcode is the **agent** extension: one PiG extension that
+// Package pigkcode is the **kcode-agent** extension: one PiG extension that
 // provides the functionality of four — pig-pwr (keep the machine awake
 // while a run is active), pig-whoami (the model policy and identity in the
 // appended system prompt), permissions (the sandbox permission modes, the
@@ -12,23 +12,23 @@
 // order the four extensions used to load in. The SDK dispatches an event
 // to every handler it holds, so the four behave exactly as they did as
 // separate extensions; the only surface they share is the extension name
-// "agent".
+// "kcode-agent".
 package pigkcode
 
 import (
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
 	"github.com/xoviat/pig-kcode/permissions"
-	"github.com/xoviat/pig-kcode/pigpwr"
+	"github.com/xoviat/pig-kcode/pwr"
 	"github.com/xoviat/pig-kcode/subagents"
 	"github.com/xoviat/pig-kcode/whoami"
 )
 
-// Extension returns the agent extension: all four factories registered
+// Extension returns the kcode-agent extension: all four factories registered
 // on one *sdk.Extension.
 func Extension() *sdk.Extension {
-	e := sdk.New("agent")
-	pig_pwr.Register(e)
+	e := sdk.New("kcode-agent")
+	pwr.Register(e)
 	pig_whoami.Register(e)
 	permissions.Register(e)
 	pi_subagents.Register(e)

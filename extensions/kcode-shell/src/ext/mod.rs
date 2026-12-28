@@ -50,7 +50,7 @@ fn summary_line(message: Value, width: u32) -> Result<Vec<String>, String> {
 /// Build the factory's extension (E7 scaffold pattern: no `main` — pig
 /// drives `Extension::run`).
 pub fn build() -> Extension {
-    let mut ext = Extension::new("shell");
+    let mut ext = Extension::new("kcode-shell");
 
     // ── Tools ────────────────────────────────────────────────────────
     // Same-name registration replaces the earlier definition in place (host

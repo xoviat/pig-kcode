@@ -1,4 +1,4 @@
-package pig_pwr
+package pwr
 
 import (
 	"errors"
@@ -7,9 +7,9 @@ import (
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
-	"github.com/xoviat/pig-kcode/pigpwr/internal/awake"
-	"github.com/xoviat/pig-kcode/pigpwr/internal/bgtasks"
-	"github.com/xoviat/pig-kcode/pigpwr/internal/diag"
+	"github.com/xoviat/pig-kcode/pwr/internal/awake"
+	"github.com/xoviat/pig-kcode/pwr/internal/bgtasks"
+	"github.com/xoviat/pig-kcode/pwr/internal/diag"
 )
 
 // taskWatch is one pig-bg-tasks busy subscription. It owns the reader

@@ -103,27 +103,12 @@ func Register(e *sdk.Extension) {
 		}
 		if parent := os.Getenv("PIG_PARENT_SESSION"); parent != "" {
 			// this process is a delegated child: serve the parent link's operations on its own session. A steer is not
-			// one of them — a running child is steered over its own RPC channel (rpc.go) — so the link carries the
-			// bridge's events and nothing else.
+			// one of them — a running child is steered over its own RPC channel (rpc.go) — so the link is a generic
+			// channel and any operation it does not know is refused by name.
 			go serveParentLink(parent, parentSessionIDFor(), func(op string, req map[string]any) error {
-				switch op {
-				case "event":
-					// a parent's bridge event (event_bridge.go): re-emit it on this session's bus. An event that names no
-					// channel, or one this bus refuses, is dropped like every bridge event that cannot be delivered.
-					channel, _ := req["channel"].(string)
-					if channel == "" {
-						return nil
-					}
-					return ctx.Events().Emit(channel, req["data"])
-				default:
-					return fmt.Errorf("unknown link operation %q", op)
-				}
+				return fmt.Errorf("unknown link operation %q", op)
 			})
 		}
-		// The event bridge (event_bridge.go): this session's two bus channels — the ones carrying a contained event
-		// for the session across the link — and the bus a child's pushed event is re-emitted on.
-		bindBridgeListeners(ctx)
-		setBridgeEmitter(func(channel string, data any) error { return ctx.Events().Emit(channel, data) })
 		setCompletionSender(func(content string, display bool) error {
 			// the original's pi.sendMessage for its completion notifications: triggerTurn wakes the model
 			return ctx.SendMessage(subagentNotifyType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
@@ -145,8 +130,6 @@ func Register(e *sdk.Extension) {
 		setParentSessionID("")
 		closeSessionLink()
 		setCompletionSender(nil)
-		setBridgeEmitter(nil)    // a child's push arriving now is refused, never emitted into a dead session's bus
-		releaseBridgeListeners() // the pair this session bound at start
 		closeInspectTempFiles()  // the inspect snapshots' blocking handles close, then the copies are removed
 		fleet.setSink(nil)
 		_ = ctx.SetWidget(asyncWidget, nil)

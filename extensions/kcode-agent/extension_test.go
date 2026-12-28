@@ -11,7 +11,7 @@ func TestExtensionRegistersAllFour(t *testing.T) {
 	if e == nil {
 		t.Fatal("Extension() returned nil")
 	}
-	if got := e.Name(); got != "agent" {
-		t.Fatalf("extension name: got %q, want agent", got)
+	if got := e.Name(); got != "kcode-agent" {
+		t.Fatalf("extension name: got %q, want kcode-agent", got)
 	}
 }

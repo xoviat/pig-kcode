@@ -68,12 +68,9 @@ func ToolParamNames() []string {
 
 var Refusal = refusal
 
-// The event bridge (event_bridge.go) for the external tests: the two channels a session bridges on, and the link's
-// ends a test drives — a parent listening for its children, a child serving its parent's operations, and a session
-// sending to one of them.
+// The link's ends for the external tests (link.go): a parent listening for its children, a child serving its
+// parent's operations, and a session sending to one of them.
 var (
-	EventToParentChannel    = eventToParentChannel
-	EventToChildChannel     = eventToChildChannel
 	CloseSessionLinkForTest = closeSessionLink
 	SendToChildForTest      = sendToChild
 	ServeParentLinkForTest  = serveParentLink

@@ -5,13 +5,15 @@ keep their own release histories in git (see README, *Provenance*).
 
 ## [0.5.0] - 2026-12-27
 
-Two extensions named `agent` and `shell`, and a permission model reduced
-to the sandbox's modes:
+Two extensions named `kcode-agent` and `kcode-shell`, a permission model
+reduced to the sandbox's modes, and a slimmer subagents part:
 
 - **The extensions are renamed.** `extensions/pig-kcode` becomes
-  `extensions/agent` (identity `agent`) and `extensions/pig-bg-tasks`
-  becomes `extensions/shell` (identity `shell`); the npm Package keeps the
-  name `pig-kcode`. `pi.extensions`, `files`, CI and the docs follow.
+  `extensions/kcode-agent` (identity `kcode-agent`; its `pigpwr` package
+  renamed `pwr`) and `extensions/pig-bg-tasks` becomes
+  `extensions/kcode-shell` (identity `kcode-shell`, crate `kcode-shell`);
+  the npm Package keeps the name `pig-kcode`. `pi.extensions`, `files`, CI
+  and the docs follow.
 - **The permissions part is now the sandbox's three modes** —
   `read-only`, `workspace-write`, `danger-full-access`, read from
   `<config-root>/agent/sandbox.json` (default `workspace-write`, fail-safe
@@ -29,6 +31,19 @@ to the sandbox's modes:
   and the config for its other settings) and its escalation asks ride the
   bus to the agent's prompt, failing closed on a missed answer. `/sandbox`
   still overrides the mode per session.
+- **Permission prompts time out, denying by default.** A prompt nobody
+  answers gives up after `promptTimeoutSeconds` in `sandbox.json` (default
+  120s, capped at 240s so it always answers before the shell's own 300s ask
+  deadline) and denies with `timed out after <n>s with no answer`; an answer
+  that arrives later lands where nothing reads it. The dialog runs on its
+  own goroutine so the wait can time out, and every other non-answer (no UI,
+  escape, dialog error) still denies as before.
+- **The subagents' event bridge is removed.** The two channels
+  (`pi-subagents:event-to-parent:v1`, `pi-subagents:event-to-child:v1`),
+  their envelope, the emitters and the link's event wiring go with it. The
+  parent link itself stays — hello, the op channel and `sendToChild` as a
+  generic parent↔child channel — with the child refusing any operation by
+  name until one is defined.
 
 ## [0.4.0] - 2026-12-27
 

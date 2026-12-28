@@ -486,6 +486,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kcode-shell"
+version = "0.5.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "pig-bg-tasks-core",
+ "pig-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -938,16 +948,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "shell"
-version = "0.5.1"
-dependencies = [
- "getrandom 0.4.3",
- "pig-bg-tasks-core",
- "pig-sdk",
- "serde_json",
 ]
 
 [[package]]

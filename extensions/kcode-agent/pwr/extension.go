@@ -1,4 +1,4 @@
-// Package pig_pwr keeps the machine awake while a Pig run is active — an
+// Package pwr keeps the machine awake while a Pig run is active — an
 // agent turn, or a background task pig-bg-tasks is still running — so an
 // automatic idle suspend cannot interrupt work that is still going.
 //
@@ -27,15 +27,15 @@
 // swallowed so pig-pwr can never break the run it watches. The two hold
 // reasons are combined before they reach the engine, so releasing one never
 // releases the other.
-package pig_pwr
+package pwr
 
 import (
 	"sync/atomic"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
-	"github.com/xoviat/pig-kcode/pigpwr/internal/awake"
-	"github.com/xoviat/pig-kcode/pigpwr/internal/diag"
+	"github.com/xoviat/pig-kcode/pwr/internal/awake"
+	"github.com/xoviat/pig-kcode/pwr/internal/diag"
 )
 
 // statusKey is the footer status line shown while the system is held awake.

@@ -18,11 +18,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use shell::bg::Handle as _;
-use shell::policy::{self, Mode};
-use shell::runner::converge::State as ConvergeState;
-use shell::runner::proc;
-use shell::wsl;
+use kcode_shell::bg::Handle as _;
+use kcode_shell::policy::{self, Mode};
+use kcode_shell::runner::converge::State as ConvergeState;
+use kcode_shell::runner::proc;
+use kcode_shell::wsl;
 
 /// The first run compiles inside the distro; a second job must not race it.
 static JOB_MU: Mutex<()> = Mutex::new(());

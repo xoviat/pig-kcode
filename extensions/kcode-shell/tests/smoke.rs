@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use shell::bg::Handle as _;
-use shell::policy::Mode;
+use kcode_shell::bg::Handle as _;
+use kcode_shell::policy::Mode;
 
 /// Everything the matrix needs, resolved once. `None` = this host lacks the
 /// native shell (tests then skip with a notice instead of failing — the
@@ -53,7 +53,7 @@ fn fixture() -> Option<Arc<Fixture>> {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let ubin = repo_root.join("pig-tmp/shell-candidates/ubin");
         let host_path = std::env::var("PATH").unwrap_or_default();
-        let sep = shell::runner::request::PATH_SEP;
+        let sep = kcode_shell::runner::request::PATH_SEP;
         let path = if ubin.is_dir() {
             format!("{}{sep}{}", ubin.to_string_lossy(), host_path)
         } else {
@@ -123,10 +123,10 @@ fn confined_probe(f: &Fixture) -> bool {
         "echo PROBE_OK".to_string(),
     ];
     let roots =
-        shell::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
+        kcode_shell::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
     let log = f.logs.join("probe.log");
     let spec = confined_spec(argv, &f.ws, Vec::new(), roots, &log, "probe");
-    match shell::runner::proc::Handle::start(spec) {
+    match kcode_shell::runner::proc::Handle::start(spec) {
         Ok(h) => {
             let exit = h.wait();
             let body = std::fs::read_to_string(&log).unwrap_or_default();
@@ -150,13 +150,13 @@ fn user_home() -> Option<PathBuf> {
 /// — and `bash` on Unix), so the matrix never runs a shell the extension
 /// would refuse.
 fn native_shell() -> Option<String> {
-    shell::runner::shell::reset_shell_cache();
-    shell::runner::shell::set_configured_shell("");
-    shell::runner::shell::resolve().ok()
+    kcode_shell::runner::shell::reset_shell_cache();
+    kcode_shell::runner::shell::set_configured_shell("");
+    kcode_shell::runner::shell::resolve().ok()
 }
 
 /// Run one script confined in the workspace, returning (exit, log body).
-fn confined(f: &Fixture, name: &str, script: &str, mode: Mode) -> (shell::bg::Exit, String) {
+fn confined(f: &Fixture, name: &str, script: &str, mode: Mode) -> (kcode_shell::bg::Exit, String) {
     confined_in(f, name, script, mode, &f.ws.clone())
 }
 
@@ -172,8 +172,8 @@ fn confined_spec(
     roots: Vec<String>,
     log: &std::path::Path,
     job: &str,
-) -> shell::runner::proc::Spec {
-    let mut spec = shell::runner::proc::Spec {
+) -> kcode_shell::runner::proc::Spec {
+    let mut spec = kcode_shell::runner::proc::Spec {
         argv,
         cwd: cwd.to_string_lossy().into_owned(),
         env_extra: Vec::new(),
@@ -182,8 +182,8 @@ fn confined_spec(
         startup: None,
         cleanup: Vec::new(),
     };
-    shell::ext::bash::apply_startup_handshake(&mut spec, job);
-    let req = shell::runner::request::build_request(&spec.argv, &spec.cwd, &env, &roots);
+    kcode_shell::ext::bash::apply_startup_handshake(&mut spec, job);
+    let req = kcode_shell::runner::request::build_request(&spec.argv, &spec.cwd, &env, &roots);
     spec.request = Some(req);
     spec
 }
@@ -194,8 +194,8 @@ fn confined_in(
     script: &str,
     mode: Mode,
     cwd: &std::path::Path,
-) -> (shell::bg::Exit, String) {
-    let roots = shell::policy::writable_roots(mode, &f.ws.to_string_lossy(), &[]);
+) -> (kcode_shell::bg::Exit, String) {
+    let roots = kcode_shell::policy::writable_roots(mode, &f.ws.to_string_lossy(), &[]);
     let argv = vec![f.shell.clone(), "-c".to_string(), script.to_string()];
     let log = f.logs.join(format!("{name}.log"));
     let spec = confined_spec(
@@ -206,7 +206,7 @@ fn confined_in(
         &log,
         name,
     );
-    let h = shell::runner::proc::Handle::start(spec).expect("confined spawn");
+    let h = kcode_shell::runner::proc::Handle::start(spec).expect("confined spawn");
     let exit = h.wait();
     let body = std::fs::read_to_string(&log).unwrap_or_default();
     (exit, body)
@@ -264,10 +264,10 @@ fn s03_profile_write_denied_and_classified() {
     let (exit, body) = confined(&f, "s03", &script, Mode::WorkspaceWrite);
     assert_ne!(exit.code, 0, "outside write must be denied: {body}");
     assert!(
-        shell::classify::denial(
+        kcode_shell::classify::denial(
             Some(exit.code),
             &body,
-            shell::classify::DENIAL_SIGNATURES
+            kcode_shell::classify::DENIAL_SIGNATURES
         ),
         "denial must be classifiable (denial-first escalation depends on it): {body}"
     );
@@ -289,10 +289,10 @@ fn s04_read_only_denies_workspace_write() {
     let (exit, body) = confined(&f, "s04", &script, Mode::Readonly);
     assert_ne!(exit.code, 0, "read-only must deny workspace writes: {body}");
     assert!(
-        shell::classify::denial(
+        kcode_shell::classify::denial(
             Some(exit.code),
             &body,
-            shell::classify::DENIAL_SIGNATURES
+            kcode_shell::classify::DENIAL_SIGNATURES
         ),
         "{body}"
     );
@@ -315,7 +315,7 @@ fn s05_danger_bare_writes_outside() {
         format!("echo BARE_OK > \"{}\"", target.display()),
     ];
     let log = f.logs.join("s05.log");
-    let spec = shell::runner::proc::Spec {
+    let spec = kcode_shell::runner::proc::Spec {
         argv,
         cwd: f.ws.to_string_lossy().into_owned(),
         env_extra: vec![("PATH".to_string(), f.path.clone())],
@@ -324,7 +324,7 @@ fn s05_danger_bare_writes_outside() {
         startup: None,
         cleanup: vec![],
     };
-    let h = shell::runner::proc::Handle::start(spec).expect("bare spawn");
+    let h = kcode_shell::runner::proc::Handle::start(spec).expect("bare spawn");
     let exit = h.wait();
     assert_eq!(exit.code, 0, "{exit:?}");
     assert!(target.is_file(), "bare mode must write outside");
@@ -467,7 +467,7 @@ fn s14_confined_kill() {
         format!("\"{sleeper}\" 30"),
     ];
     let roots =
-        shell::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
+        kcode_shell::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
     let spec = confined_spec(
         argv,
         &f.ws,
@@ -476,7 +476,7 @@ fn s14_confined_kill() {
         &f.logs.join("s14.log"),
         "s14",
     );
-    let h = shell::runner::proc::Handle::start(spec).expect("confined spawn");
+    let h = kcode_shell::runner::proc::Handle::start(spec).expect("confined spawn");
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert!(h.try_wait().is_none(), "still sleeping");
     let t = std::time::Instant::now();
@@ -494,16 +494,16 @@ fn s14_confined_kill() {
 #[test]
 fn s15_epoch_bind_and_status_shape() {
     let Some(f) = skip_or_get() else { return };
-    let eng = shell::runner::converge::Engine::default();
+    let eng = kcode_shell::runner::converge::Engine::default();
     let ws = f.ws.to_string_lossy().into_owned();
-    eng.start(shell::runner::converge::State {
+    eng.start(kcode_shell::runner::converge::State {
         mode: Mode::WorkspaceWrite,
         workspace: ws.clone(),
         temp: std::env::temp_dir().to_string_lossy().into_owned(),
         extras: vec![],
     });
     let state = eng
-        .bind(shell::runner::converge::State {
+        .bind(kcode_shell::runner::converge::State {
             mode: Mode::WorkspaceWrite,
             workspace: ws.clone(),
             temp: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -516,7 +516,7 @@ fn s15_epoch_bind_and_status_shape() {
         "{line}"
     );
     // spawn under the bound state
-    let roots = shell::policy::writable_roots(state.mode, &state.workspace, &[]);
+    let roots = kcode_shell::policy::writable_roots(state.mode, &state.workspace, &[]);
     assert_eq!(roots.len(), 2, "workspace + temp: {roots:?}");
     let argv = vec![f.shell.clone(), "-c".to_string(), "echo S15_OK".into()];
     let spec = confined_spec(
@@ -527,7 +527,7 @@ fn s15_epoch_bind_and_status_shape() {
         &f.logs.join("s15.log"),
         "s15",
     );
-    let h = shell::runner::proc::Handle::start(spec).expect("spawn under bound state");
+    let h = kcode_shell::runner::proc::Handle::start(spec).expect("spawn under bound state");
     let e = h.wait();
     assert_eq!(e.code, 0, "{e:?}");
 }

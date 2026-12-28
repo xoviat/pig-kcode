@@ -182,11 +182,6 @@ func TestParentLinkDirVerification(t *testing.T) {
 		if err := ensureParentLinkDir(rt, false); err == nil || !strings.Contains(err.Error(), "unsafe mode") {
 			t.Fatalf("expected dialer check to refuse unsafe mode, got %v", err)
 		}
-		// the second connection verifies the directory before it dials, the way serveParentLink does: an event push
-		// never reaches a socket this session has not checked
-		if err := pushEventToParent("sess-unsafe", "demo:x", nil); err == nil || !strings.Contains(err.Error(), "unsafe mode") {
-			t.Errorf("the event push did not refuse an unsafe directory: %v", err)
-		}
 	})
 	t.Run("refuses symlink dir", func(t *testing.T) {
 		base := shortTempDir(t)
@@ -201,9 +196,6 @@ func TestParentLinkDirVerification(t *testing.T) {
 		t.Setenv("XDG_RUNTIME_DIR", sym)
 		if _, err := listenParentLink("sess-sym"); err == nil || !strings.Contains(err.Error(), "not a real directory") {
 			t.Fatalf("expected symlink refusal, got %v", err)
-		}
-		if err := pushEventToParent("sess-sym", "demo:x", nil); err == nil || !strings.Contains(err.Error(), "not a real directory") {
-			t.Errorf("the event push did not refuse a symlinked directory: %v", err)
 		}
 	})
 }

@@ -29,14 +29,14 @@
     "url": "https://github.com/xoviat/pig-kcode/issues"
   },
   "files": [
-    "extensions/agent",
-    "extensions/shell/Cargo.toml",
-    "extensions/shell/Cargo.lock",
-    "extensions/shell/src",
-    "extensions/shell/tests",
-    "extensions/shell/core/Cargo.toml",
-    "extensions/shell/core/Cargo.lock",
-    "extensions/shell/core/src",
+    "extensions/kcode-agent",
+    "extensions/kcode-shell/Cargo.toml",
+    "extensions/kcode-shell/Cargo.lock",
+    "extensions/kcode-shell/src",
+    "extensions/kcode-shell/tests",
+    "extensions/kcode-shell/core/Cargo.toml",
+    "extensions/kcode-shell/core/Cargo.lock",
+    "extensions/kcode-shell/core/src",
     "pitui",
     "README.md",
     "LICENSE",
@@ -44,13 +44,13 @@
   ],
   "pi": {
     "extensions": [
-      "extensions/agent",
-      "extensions/shell"
+      "extensions/kcode-agent",
+      "extensions/kcode-shell"
     ]
   },
   "scripts": {
-    "test": "go -C extensions/agent test ./...",
-    "vet": "go -C extensions/agent vet ./... && go -C pitui vet ./...",
+    "test": "go -C extensions/kcode-agent test ./...",
+    "vet": "go -C extensions/kcode-agent vet ./... && go -C pitui vet ./...",
     "prepublishOnly": "npm test && npm run vet && pig package validate ."
   }
 }

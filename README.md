@@ -1,18 +1,18 @@
 # pig-kcode
 
-One PiG Package, **two extensions**: the Go `agent` extension — the
+One PiG Package, **two extensions**: the Go `kcode-agent` extension — the
 combined build of four extensions that used to live in four separate
-repositories — and the Rust `shell` extension for background jobs
-(`pi.extensions: ["extensions/agent", "extensions/shell"]`).
+repositories — and the Rust `kcode-shell` extension for background jobs
+(`pi.extensions: ["extensions/kcode-agent", "extensions/kcode-shell"]`).
 
-### The `agent` extension (Go)
+### The `kcode-agent` extension (Go)
 
-| Part (a Go package under `extensions/agent/`) | What it does | Origin |
+| Part (a Go package under `extensions/kcode-agent/`) | What it does | Origin |
 |---|---|---|
-| [`pigpwr/`](extensions/agent/pigpwr) | Keeps the computer awake while a Pig run is active (or the shell extension still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
-| [`whoami/`](extensions/agent/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
-| [`permissions/`](extensions/agent/permissions) | Owns the Package's permission model: the three sandbox modes read from `sandbox.json`, published to `shell` over the event bus, and the escalation prompts, which originate here (see [permissions](#permissions)) | The Package's own; it replaced Pigpen's `pi-permission-system` port (0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3), whose rule engine is gone |
-| [`subagents/`](extensions/agent/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views) and the event bridge between parent and child sessions | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
+| [`pwr/`](extensions/kcode-agent/pwr) | Keeps the computer awake while a Pig run is active (or the shell extension still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
+| [`whoami/`](extensions/kcode-agent/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
+| [`permissions/`](extensions/kcode-agent/permissions) | Owns the Package's permission model: the three sandbox modes read from `sandbox.json`, published to `kcode-shell` over the event bus, and the escalation prompts, which originate here (see [permissions](#permissions)) | The Package's own; it replaced Pigpen's `pi-permission-system` port (0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3), whose rule engine is gone |
+| [`subagents/`](extensions/kcode-agent/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views) | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
 
 Each part keeps its own Go package, tests and identity; `extension.go` is the
 single factory the Package loads — one `*sdk.Extension` carrying every handler,
@@ -20,10 +20,10 @@ tool, command and renderer, registered in the order the four extensions used
 to load in. The SDK dispatches an event to every handler it holds, so the four
 behave exactly as they did as separate extensions.
 
-### The `shell` extension (Rust)
+### The `kcode-shell` extension (Rust)
 
-The second extension, `extensions/shell`, is the Rust background-job
-extension — see [shell](#shell) below.
+The second extension, `extensions/kcode-shell`, is the Rust background-job
+extension — see [kcode-shell](#kcode-shell) below.
 
 ## Install
 
@@ -37,7 +37,7 @@ From a checkout:
 
 ```bash
 pig install ./pig-kcode            # records it in your settings
-pig -e ./pig-kcode/extensions/agent    # or load the extension for one run
+pig -e ./pig-kcode/extensions/kcode-agent    # or load the extension for one run
 ```
 
 Then start a session (or `/reload`). The Go extension builds on first use, so
@@ -145,7 +145,11 @@ shell's own config validation did.
   (an id plus the byte-stable dialog title) and blocks on
   `agent:permission.answer`. This part shows the dialog — *Approve* or
   *Deny* with an optional reason — in the session that has the UI and
-  answers with the verdict. No UI, an escape, a dialog error, a missing
+  answers with the verdict. **The prompt itself times out**: after
+  `promptTimeoutSeconds` in `sandbox.json` (default 120s, capped at 240s so
+  it always answers before the shell's own 300s ask deadline) it denies on
+  its own with `timed out after <n>s with no answer`, and an answer that
+  arrives later changes nothing. No UI, an escape, a dialog error, a missing
   answer or a missed deadline denies: fail-closed, nothing executes.
 
 The old allow/ask/deny rule engine that lived here — Pigpen's
@@ -197,13 +201,13 @@ Thirteen agents ship with the package (the original's `scout`, `worker`,
 child; otherwise the pig running this extension, then a `pig` beside this
 program, then `PATH`. A child may itself delegate only to depth 2
 (`PI_SUBAGENT_MAX_DEPTH`), at most 4 children run at once, and a cancelled
-call (Escape) stops its child. Two event-bus channels
-(`pi-subagents:event-to-parent:v1`, `pi-subagents:event-to-child:v1`) bridge
-events between the parent link's session and its children.
+call (Escape) stops its child. The parent link between a session and its
+children stays for coordination; the event bridge that used to ride it is
+gone.
 
-## shell
+## kcode-shell
 
-`extensions/shell` is the Rust extension from
+`extensions/kcode-shell` is the Rust extension from
 [xoviat/pig-bg-tasks](https://github.com/xoviat/pig-bg-tasks): background bash
 and PowerShell jobs for PiG with an optional
 [mxc](https://github.com/microsoft/mxc) permission sandbox around every spawn.
@@ -246,7 +250,7 @@ release candidate the Windows specs run against.
 — the shared Go library (package `tui`) that `subagents` imports for its
 fleet inspector and TUI panes. It is vendored at the repository root (no
 history of its own) because it is not published as a module; the extension's
-`go.mod` `replace` and `go.work` (in `extensions/agent/`) point at it.
+`go.mod` `replace` and `go.work` (in `extensions/kcode-agent/`) point at it.
 
 ## Development
 
@@ -256,17 +260,17 @@ npm run vet   # go vet over the module, pitui included
 
 # the Rust extension: both crates (plain cargo needs the staged pig-sdk
 # that .cargo/config.toml points at — see shell above)
-cargo build --manifest-path extensions/shell/core/Cargo.toml --all-targets
-cargo test  --manifest-path extensions/shell/core/Cargo.toml --all-targets
-cargo build --manifest-path extensions/shell/Cargo.toml --all-targets
-cargo test  --manifest-path extensions/shell/Cargo.toml --all-targets
+cargo build --manifest-path extensions/kcode-shell/core/Cargo.toml --all-targets
+cargo test  --manifest-path extensions/kcode-shell/core/Cargo.toml --all-targets
+cargo build --manifest-path extensions/kcode-shell/Cargo.toml --all-targets
+cargo test  --manifest-path extensions/kcode-shell/Cargo.toml --all-targets
 
 # cross-compile pig-pwr's backends from any host
 for t in windows/amd64 darwin/arm64 linux/amd64 freebsd/amd64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/agent build ./pigpwr/internal/...
+  GOOS=${t%/*} GOARCH=${t#*/} go -C extensions/kcode-agent build ./pwr/internal/...
 done
 
-pig install ./extensions/agent ./extensions/shell --validate-only --json   # build + register both
+pig install ./extensions/kcode-agent ./extensions/kcode-shell --validate-only --json   # build + register both
 pig package validate . --json                               # Package manifest check
 ```
 
@@ -276,11 +280,11 @@ Layout:
 package.json                      # npm Package: keyword pig-package, pi.extensions
 cargo config                      # .cargo/config.toml: pig-sdk patch -> staged Rust SDK
 .github/workflows/ci.yml          # go test matrix + rust job + package validate
-extensions/agent/                 # the Go extension (identity: agent)
+extensions/kcode-agent/          # the Go extension (identity: kcode-agent)
   extension.go                    # the single factory: registers all four parts
   extension_test.go               # wiring smoke test
   go.mod go.sum go.work           # one module; replace/go.work point at ../../pitui
-  pigpwr/                         # pig-pwr: keep the machine awake while a run is active
+  pwr/                         # pig-pwr: keep the machine awake while a run is active
     extension.go                  #   Register(e): lifecycle handlers, combined hold
     taskwatch.go                  #   pig-bg-tasks status subscription + reader
     internal/awake/               #   platform backends + keeper goroutine
@@ -291,7 +295,7 @@ extensions/agent/                 # the Go extension (identity: agent)
   subagents/                      # pi-subagents: agents, rpc children
     builtin/                      #   the thirteen shipped agents (markdown)
     tooldefs.json                 #   the subagent tool's action schemas
-extensions/shell/                 # the Rust extension (identity: shell)
+extensions/kcode-shell/          # the Rust extension (identity: kcode-shell)
   Cargo.toml Cargo.lock           #   the pig-facing crate (tools, commands, events)
   src/ext/                        #   bash/powershell tools, task surface, permission bus
   core/                           #   the pig-sdk-free engine crate (own workspace)
@@ -311,15 +315,16 @@ The git history of this repository is the merged history of its sources:
   `subagents-rpc-children` line, so the `pig --mode rpc` child-run changes are
   included;
 - `pig-bg-tasks` **restricted to what this Package ships**
-  (`extensions/pig-bg-tasks/**`, now `extensions/shell/**`, and
+  (`extensions/pig-bg-tasks/**`, now `extensions/kcode-shell/**`, and
   `.cargo/config.toml`), on its `master` line, so the Rust extension arrives
   with its own history;
 - `pitui/` is a snapshot without history.
 
-The consolidation into the single `extensions/agent` extension — the
+The consolidation into the single `extensions/kcode-agent` extension — the
 moves, the one merged `go.mod`, each part's factory gaining a `Register`
-that the shared `Extension()` calls, and the renames to `extensions/agent`
-and `extensions/shell` — is ordinary commits on top; `git log` follows the
+that the shared `Extension()` calls, the renames to `extensions/kcode-agent`
+and `extensions/kcode-shell` (and of `pwr` to `pwr`), and the event
+bridge's removal — is ordinary commits on top; `git log` follows the
 renames. The permissions part's rule engine was replaced by the Package's
 own mode model in the same window.
 

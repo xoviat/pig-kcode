@@ -1,16 +1,14 @@
 package pi_subagents
 
 // The parent link: the agreed OS socket between a session and the children it delegates. It is a generic channel for
-// parent↔child communication — the event bridge rides it (event_bridge.go) — and other coordination rides the same
-// socket. A running child is steered over its own RPC channel instead (rpc.go), so steer is not an operation of this
-// link. Both ends are this extension: the parent session listens at the agreed path, a delegated child dials it
+// parent↔child communication, and other coordination rides the same socket. A running child is steered over its own
+// RPC channel instead (rpc.go), so steer is not an operation of this link. Both ends are this extension: the parent
+// session listens at the agreed path, a delegated child dials it
 // (PIG_PARENT_SESSION is all the child carries; the location is agreed on, never passed) and names itself with its own
 // session id, so the parent routes each operation to the right child.
 //
 // Wire: one JSON object per line. The child opens with {"hello":{"session":"<its session id>"}}; every request is
-// {"id":N,"op":"<name>","..."} and its reply is {"id":N,"ok":true} or {"id":N,"ok":false,"error":"..."}. A child
-// with an event to bridge up (event_bridge.go) opens a second connection the same way, with
-// {"event":{"channel":"<name>","data":...}}, and reads {"ok":true} or {"ok":false,"error":"..."} off it.
+// {"id":N,"op":"<name>","..."} and its reply is {"id":N,"ok":true} or {"id":N,"ok":false,"error":"..."}.
 
 import (
 	"bufio"
@@ -133,8 +131,8 @@ func (l *parentLink) accept(ln net.Listener) {
 	}
 }
 
-// first reads the child's opening line and serves what it names: a hello registers the connection for requests, an
-// event is re-emitted on this session's bus (event_bridge.go). Anything else is not this protocol.
+// first reads the child's opening line and serves what it names: a hello registers the connection for requests.
+// Anything else is not this protocol.
 func (l *parentLink) first(conn net.Conn) {
 	rd := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -147,10 +145,6 @@ func (l *parentLink) first(conn net.Conn) {
 		Hello *struct {
 			Session string `json:"session"`
 		} `json:"hello"`
-		Event *struct {
-			Channel string `json:"channel"`
-			Data    any    `json:"data"`
-		} `json:"event"`
 	}
 	if json.Unmarshal(line, &open) != nil {
 		conn.Close()
@@ -160,8 +154,6 @@ func (l *parentLink) first(conn net.Conn) {
 	switch {
 	case open.Hello != nil && open.Hello.Session != "":
 		l.hello(conn, rd, open.Hello.Session)
-	case open.Event != nil:
-		serveBridgeEvent(conn, open.Event.Channel, open.Event.Data)
 	default:
 		conn.Close()
 	}

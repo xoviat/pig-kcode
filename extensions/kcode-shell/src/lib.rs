@@ -12,7 +12,7 @@ pub mod ext;
 
 // The engine (policy, runner, bg jobs, escalation, classification, wsl)
 // is pig-sdk-free and re-exported here, so every `crate::policy::…`
-// path in the extension layer — and every `shell::…` path in the
+// path in the extension layer — and every `kcode_shell::…` path in the
 // tests — keeps resolving to the ONE definition.
 pub use pig_bg_tasks_core::{bg, classify, escalate, policy, runner, wsl};
 
