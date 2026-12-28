@@ -1,7 +1,7 @@
 {
   "name": "pig-kcode",
-  "version": "0.4.0",
-  "description": "One Package, two extensions: pig-kcode (Go) combines pig-pwr's keep-awake, pig-whoami's model policy and identity, pi-permission-system's allow/ask/deny tool rules and pi-subagents' delegation through child pig processes; pig-bg-tasks (Rust) runs background bash and PowerShell jobs with an mxc permission sandbox.",
+  "version": "0.5.0",
+  "description": "One Package, two extensions: the agent extension (Go) combines pig-pwr's keep-awake, pig-whoami's model policy and identity, the sandbox permission modes with their prompts, and pi-subagents' delegation through child pig processes; the shell extension (Rust) runs background bash and PowerShell jobs with an mxc permission sandbox, taking its permission mode from the agent over the event bus.",
   "keywords": [
     "pig-package",
     "pig-extension",
@@ -29,14 +29,14 @@
     "url": "https://github.com/xoviat/pig-kcode/issues"
   },
   "files": [
-    "extensions/pig-kcode",
-    "extensions/pig-bg-tasks/Cargo.toml",
-    "extensions/pig-bg-tasks/Cargo.lock",
-    "extensions/pig-bg-tasks/src",
-    "extensions/pig-bg-tasks/tests",
-    "extensions/pig-bg-tasks/core/Cargo.toml",
-    "extensions/pig-bg-tasks/core/Cargo.lock",
-    "extensions/pig-bg-tasks/core/src",
+    "extensions/agent",
+    "extensions/shell/Cargo.toml",
+    "extensions/shell/Cargo.lock",
+    "extensions/shell/src",
+    "extensions/shell/tests",
+    "extensions/shell/core/Cargo.toml",
+    "extensions/shell/core/Cargo.lock",
+    "extensions/shell/core/src",
     "pitui",
     "README.md",
     "LICENSE",
@@ -44,13 +44,13 @@
   ],
   "pi": {
     "extensions": [
-      "extensions/pig-kcode",
-      "extensions/pig-bg-tasks"
+      "extensions/agent",
+      "extensions/shell"
     ]
   },
   "scripts": {
-    "test": "go -C extensions/pig-kcode test ./...",
-    "vet": "go -C extensions/pig-kcode vet ./... && go -C pitui vet ./...",
+    "test": "go -C extensions/agent test ./...",
+    "vet": "go -C extensions/agent vet ./... && go -C pitui vet ./...",
     "prepublishOnly": "npm test && npm run vet && pig package validate ."
   }
 }

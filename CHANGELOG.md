@@ -3,6 +3,33 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.5.0] - 2026-12-27
+
+Two extensions named `agent` and `shell`, and a permission model reduced
+to the sandbox's modes:
+
+- **The extensions are renamed.** `extensions/pig-kcode` becomes
+  `extensions/agent` (identity `agent`) and `extensions/pig-bg-tasks`
+  becomes `extensions/shell` (identity `shell`); the npm Package keeps the
+  name `pig-kcode`. `pi.extensions`, `files`, CI and the docs follow.
+- **The permissions part is now the sandbox's three modes** —
+  `read-only`, `workspace-write`, `danger-full-access`, read from
+  `<config-root>/agent/sandbox.json` (default `workspace-write`, fail-safe
+  on any bad shape). It publishes the mode on `agent:permission` at session
+  start and answers `agent:permission.request`, and it owns the prompts:
+  `agent:permission.ask` from the shell is answered on
+  `agent:permission.answer` after an *Approve*/*Deny* dialog in the session
+  with the UI. Pigpen's `pi-permission-system` rule engine (wildcards, the
+  `tool_call` gate, session grants, `yoloMode`, ~7.8k lines with its tests)
+  is deleted — the modes are the whole model now.
+- **The shell's link is gone.** `core/src/link` and `policy::inherit`
+  (parent/child policy mirroring, the ask relay, the local dialog) are
+  deleted with them; the shell takes its mode from the agent extension over
+  the event bus (`sandbox.json` remains its default until the first answer
+  and the config for its other settings) and its escalation asks ride the
+  bus to the agent's prompt, failing closed on a missed answer. `/sandbox`
+  still overrides the mode per session.
+
 ## [0.4.0] - 2026-12-27
 
 The Package gains a second extension:
