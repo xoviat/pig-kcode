@@ -40,5 +40,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
+      # prepublishOnly runs `go test`, `go vet` and `pig package validate`:
+      # the runner needs a matching Go toolchain and the pig CLI.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: extensions/kcode-agent/go.mod
+
+      - name: Install pig
+        run: npm install -g @pi-in-go/pig
+
       - name: npm publish (OIDC, provenance automatic)
         run: npm publish
