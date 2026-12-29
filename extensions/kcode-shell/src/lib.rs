@@ -1,5 +1,5 @@
-//! pig-bg-tasks Rust extension — single extension crate (RUST-PLAN §5);
-//! the engine lives in `pig-bg-tasks-core` (see [`pig_bg_tasks_core`]).
+//! kcode-shell Rust extension — single extension crate (RUST-PLAN §5);
+//! the engine lives in `kcode-shell-core` (see [`kcode_shell_core`]).
 //!
 //! The pig factory: [`new_extension`] builds the combined extension (the
 //! composed shell tools — `bash` everywhere, `powershell` on Windows —
@@ -14,7 +14,7 @@ pub mod ext;
 // is pig-sdk-free and re-exported here, so every `crate::policy::…`
 // path in the extension layer — and every `kcode_shell::…` path in the
 // tests — keeps resolving to the ONE definition.
-pub use pig_bg_tasks_core::{bg, classify, escalate, policy, runner, wsl};
+pub use kcode_shell_core::{bg, classify, escalate, policy, runner, wsl};
 
 /// The conventional factory entry point.
 pub fn new_extension() -> pig_sdk::Extension {

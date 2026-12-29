@@ -1,14 +1,14 @@
 // Package pwr keeps the machine awake while a Pig run is active — an
-// agent turn, or a background task pig-bg-tasks is still running — so an
+// agent turn, or a background task kcode-shell is still running — so an
 // automatic idle suspend cannot interrupt work that is still going.
 //
 // The lifecycle contract:
 //
 //	session_start     arm the mechanism, warn once when this OS has no
-//	                  backend, and subscribe to pig-bg-tasks' status bus
+//	                  backend, and subscribe to kcode-shell' status bus
 //	agent_start       add the run as a hold reason
 //	agent_settled     drop it (runs settle on abort and error too)
-//	status busy=true  add pig-bg-tasks' busy state as a hold reason
+//	status busy=true  add kcode-shell' busy state as a hold reason
 //	status busy=false drop it; a status that never answers a probe drops
 //	                  it too
 //	session_shutdown  stop the subscription, clear every reason, join the
@@ -61,7 +61,7 @@ func Register(ext *sdk.Extension) {
 	})
 
 	// The combined hold lives outside the handlers: it is written by the
-	// agent events and by the pig-bg-tasks subscription's reader goroutine
+	// agent events and by the kcode-shell subscription's reader goroutine
 	// alike, and it owns the status line both report through.
 	var reasons atomic.Pointer[awake.Reasons]
 	var watcher atomic.Pointer[taskWatch]
@@ -84,7 +84,7 @@ func Register(ext *sdk.Extension) {
 			return nil, nil
 		}
 		diag.Logf("armed with %s", engine.Platform())
-		// The pig-bg-tasks busy-watch. Detecting the plugin is the
+		// The kcode-shell busy-watch. Detecting the plugin is the
 		// subscription itself: no status ever arrives (plugin absent, or
 		// too old for the status event bus) leaves this watch inactive and
 		// the agent-run reason alone. Nothing else inspects installs or

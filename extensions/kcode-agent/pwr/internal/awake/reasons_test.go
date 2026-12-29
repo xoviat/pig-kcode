@@ -45,7 +45,7 @@ func waitForCalls(t *testing.T, backend *fake, n int) {
 }
 
 // TestReasonsCombineRunAndTasks is the contract of the two hold reasons:
-// the run and pig-bg-tasks' busy state are independent, so releasing one
+// the run and kcode-shell' busy state are independent, so releasing one
 // while the other is up must not release the platform hold, and only the
 // last reason down lets the machine sleep.
 func TestReasonsCombineRunAndTasks(t *testing.T) {
@@ -94,7 +94,7 @@ func TestReasonsCombineRunAndTasks(t *testing.T) {
 }
 
 // TestReasonsTasksAloneHold: a busy background task with no run in
-// flight holds the machine by itself — the reason pig-bg-tasks adds.
+// flight holds the machine by itself — the reason kcode-shell adds.
 func TestReasonsTasksAloneHold(t *testing.T) {
 	backend := &fake{}
 	engine := newEngine(nil, backend.platform(true))

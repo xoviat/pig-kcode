@@ -66,13 +66,13 @@ func TestLogfCreatesTheLogWhenGranted(t *testing.T) {
 	t.Setenv(extLogEnv, path)
 	t.Setenv(extLogCreateEnv, "1")
 
-	Logf("pig-bg-tasks busy-watch ended")
+	Logf("kcode-shell busy-watch ended")
 
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "pig-pwr: pig-bg-tasks busy-watch ended\n"
+	const want = "pig-pwr: kcode-shell busy-watch ended\n"
 	if string(data) != want {
 		t.Errorf("log = %q, want %q", data, want)
 	}

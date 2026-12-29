@@ -1,4 +1,4 @@
-//! pig-bg-tasks-core — the engine behind the `pig-bg-tasks` extension.
+//! kcode-shell-core — the engine behind the `kcode-shell` extension.
 //!
 //! Everything here is deliberately **pig-sdk-free**: no `pig_sdk`, no host
 //! socket, no `PIG_EXT_*` plumbing. That boundary exists so the same code can
@@ -7,10 +7,10 @@
 //! time and run [`bin@pig_wsl_runner`] to apply the very same `ContainerRequest`
 //! through mxc's Bubblewrap backend.
 //!
-//! The extension crate (`pig-bg-tasks`) is the pig-facing surface: the
+//! The extension crate (`kcode-shell`) is the pig-facing surface: the
 //! composed `bash` tool, task tools, commands, notifications, session
 //! wiring. It re-exports these modules at its crate root
-//! (`pig_bg_tasks::policy`, `pig_bg_tasks::runner`, …), so every
+//! (`kcode_shell::policy`, `kcode_shell::runner`, …), so every
 //! `crate::policy::…` path in the extension layer keeps pointing at the one
 //! definition.
 //!

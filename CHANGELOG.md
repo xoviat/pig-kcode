@@ -50,6 +50,22 @@ reduced to the sandbox's modes, and a slimmer subagents part:
   `tools:` only applies when the session's set cannot be read, and the
   output instruction's write/read-only wording follows the same effective
   set. The shell's `/sandbox` command is renamed `/permissions`.
+- **The `pig-bg-tasks` name is gone from the running system.** The status
+  channels are `kcode-shell:status` / `kcode-shell:status.request`, the
+  engine crate is `kcode-shell-core`, and comments, log paths, cache dirs
+  and test keys say kcode-shell too; only the provenance history and the
+  upstream repository links keep the name they came from.
+- **A completion notice waits for the child's background tasks.** The
+  parent queries the settled child over the parent link (the `bg-tasks`
+  op, whose replies now carry data) from the child's `kcode-shell:status`
+  snapshot and polls until the count reaches zero — bounded at 10 minutes,
+  and returning at once for a child it can no longer reach — before the
+  child is stopped and its notice reaches the parent's model. The child's
+  system prompt carries the matching contract: kill every background task
+  before you complete.
+- **The license is consolidated.** Every xoviat project in the Package —
+  pig-kcode, pig-pwr, pig-whoami and pig-bg-tasks — is one author's and is
+  credited once; Pigpen's ported portions keep their credit.
 - **The two host-dependent tests skip in a sandbox.** The Windows registry
   FFI test probes an `HKCU` create first, and the tree-kill test probes
   `tasklist` first: a host that denies registry writes or hides its process

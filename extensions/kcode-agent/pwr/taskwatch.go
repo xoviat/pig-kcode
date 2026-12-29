@@ -12,7 +12,7 @@ import (
 	"github.com/xoviat/pig-kcode/pwr/internal/diag"
 )
 
-// taskWatch is one pig-bg-tasks busy subscription. It owns the reader
+// taskWatch is one kcode-shell busy subscription. It owns the reader
 // goroutine: session_start starts it, session_shutdown stops it and waits
 // (briefly) for the reader to let go, so no hold for background tasks can
 // outlive the session.
@@ -50,7 +50,7 @@ func (b bus) Emit(channel string, data any) error {
 	return b.ext.Events().Emit(channel, data)
 }
 
-// startTaskWatch subscribes to this session's pig-bg-tasks status and
+// startTaskWatch subscribes to this session's kcode-shell status and
 // holds the machine awake while the plugin reports busy tasks.
 //
 // The subscription IS the detection: a session without the plugin hears no
@@ -119,10 +119,10 @@ func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reas
 			w.setState("stopped")
 			return
 		}
-		// Expected whenever pig-bg-tasks is absent or too old: one line of
+		// Expected whenever kcode-shell is absent or too old: one line of
 		// context, and background-task holds simply stay off.
 		w.setState("inactive")
-		diag.Logf("pig-bg-tasks busy-watch inactive: %v", err)
+		diag.Logf("kcode-shell busy-watch inactive: %v", err)
 		return
 	}
 	w.setLive(watch)
@@ -135,7 +135,7 @@ func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reas
 	default:
 	}
 	w.setState("watching")
-	diag.Logf("pig-bg-tasks busy-watch watching (busy=%v)", watch.Busy)
+	diag.Logf("kcode-shell busy-watch watching (busy=%v)", watch.Busy)
 
 	// The handshake's status is a snapshot: a task already running counts
 	// from now.
@@ -151,10 +151,10 @@ func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reas
 	// busy state anymore, so stop holding on it.
 	setTasks(ctx, reasons, false)
 	w.setState("stopped")
-	diag.Logf("pig-bg-tasks busy-watch stopped")
+	diag.Logf("kcode-shell busy-watch stopped")
 }
 
-// setTasks records one pig-bg-tasks busy state as a hold reason, reading
+// setTasks records one kcode-shell busy state as a hold reason, reading
 // the display setting fresh so a mid-session change is honoured the same
 // way agent_start honours it.
 func setTasks(ctx sdk.Context, reasons *awake.Reasons, busy bool) {

@@ -8,6 +8,7 @@ package pi_subagents
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -132,7 +133,7 @@ func TestSessionLinkFailuresAreReported(t *testing.T) {
 	t.Cleanup(closeSessionLink)
 	t.Run("no session id", func(t *testing.T) {
 		startSessionLink("")
-		err := sendToChild("child-1", map[string]any{"op": "ping"})
+		_, err := sendToChild("child-1", map[string]any{"op": "ping"})
 		if err == nil || !strings.Contains(err.Error(), "session id") {
 			t.Fatalf("the link failure never reached the caller: %v", err)
 		}
@@ -140,7 +141,7 @@ func TestSessionLinkFailuresAreReported(t *testing.T) {
 	t.Run("temp too deep", func(t *testing.T) {
 		setTempDir(t, padTemp(t, linkPathLimit()))
 		startSessionLink("sess-1")
-		err := sendToChild("child-1", map[string]any{"op": "ping"})
+		_, err := sendToChild("child-1", map[string]any{"op": "ping"})
 		if err == nil || !strings.Contains(err.Error(), "too deep") {
 			t.Fatalf("the link failure never reached the caller: %v", err)
 		}
@@ -232,7 +233,7 @@ func TestOpDropsADesyncedChild(t *testing.T) {
 	// the first op the registered child answers desyncs the channel, and the caller hears why
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		err = sendToChild("child-1", map[string]any{"op": "ping"})
+		_, err = sendToChild("child-1", map[string]any{"op": "ping"})
 		if err != nil && strings.Contains(err.Error(), "malformed") {
 			break
 		}
@@ -241,7 +242,60 @@ func TestOpDropsADesyncedChild(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := sendToChild("child-1", map[string]any{"op": "ping"}); err == nil || !strings.Contains(err.Error(), "no link to that child") {
+	if _, err := sendToChild("child-1", map[string]any{"op": "ping"}); err == nil || !strings.Contains(err.Error(), "no link to that child") {
 		t.Fatalf("the desynced child was not dropped: %v", err)
+	}
+}
+
+// TestOpCarriesTheChildsAnswer: an operation answers with data — the `bg-tasks` query's read path (childtasks.go).
+// The child's reply rides the link back to the caller intact, so the parent can gate the completion notification on
+// what the child actually reports.
+func TestOpCarriesTheChildsAnswer(t *testing.T) {
+	t.Cleanup(closeSessionLink)
+	startSessionLink("link-data")
+	path, err := parentLinkPath("link-data")
+	if err != nil {
+		t.Fatalf("parentLinkPath: %v", err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("dial the link: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"hello":{"session":"child-1"}}` + "\n")); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	answered := make(chan struct{})
+	go func() {
+		rd := bufio.NewReader(conn)
+		line, err := rd.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		out, _ := json.Marshal(map[string]any{"id": req["id"], "ok": true, "data": map[string]any{"running": 2}})
+		_, _ = conn.Write(append(out, '\n'))
+		close(answered)
+	}()
+	// the hello registers asynchronously: the first attempts hear "no link to that child" and write nothing, so the
+	// responder only ever sees the attempt that got through
+	deadline := time.Now().Add(2 * time.Second)
+	var data any
+	for {
+		data, err = sendToChild("child-1", map[string]any{"op": "bg-tasks"})
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the query never reached the child: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	<-answered
+	if got := childTaskCount(data); got != 2 {
+		t.Errorf("the child's answer: got %d running, want 2 (%v)", got, data)
 	}
 }

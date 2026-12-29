@@ -213,6 +213,12 @@ func rpcChild(done <-chan struct{}, req childRequest) (childResult, error) {
 		return rpcCancelledResult(client, req, snapshot()), errCancelled
 	}
 
+	// The run settled: before the child is stopped — and before its completion notification reaches the parent's
+	// model — wait its background tasks out over the parent link (childtasks.go). The child's own system prompt
+	// tells it to kill them before it completes, so this is the parent's verification: the notice only lands once
+	// the child has settled AND every background task is done.
+	waitForChildBackgroundTasks(req.SessionID, done)
+
 	// The run settled: take its outcome, then stop the child — print mode disposed its runtime and exited here.
 	client.Stop()
 	return rpcSettledResult(client, req, snapshot()), nil

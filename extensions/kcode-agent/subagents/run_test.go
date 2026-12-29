@@ -13,10 +13,10 @@ func TestBuildChildArgs(t *testing.T) {
 	a := &AgentConfig{Name: "helper", Thinking: "high", Tools: []string{"read", "grep"}, SystemPromptMode: "append", SystemPrompt: "You help."}
 	// The task is not an argument (it travels on stdin: run_safety_test.go), and the model is what the two tiers
 	// resolved to (model.go): "" is the default tier — pig's own default model, no --model flag.
-	eq(t, buildChildArgs(a, "", nil), []string{"--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help."}, "append mode, default tier")
+	eq(t, buildChildArgs(a, "", nil), []string{"--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help.\n\n" + childCompletionContract}, "append mode, default tier")
 	a.SystemPromptMode = "replace"
-	eq(t, buildChildArgs(a, "p/reasoning", nil), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, the configured reasoning model")
-	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, "", nil), []string{"--thinking", "off"}, "bare agent, thinking off")
+	eq(t, buildChildArgs(a, "p/reasoning", nil), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help.\n\n" + childCompletionContract}, "replace mode, the configured reasoning model")
+	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, "", nil), []string{"--thinking", "off", "--append-system-prompt", childCompletionContract}, "bare agent, thinking off")
 }
 
 // The child runs with exactly the parent session's active tools: the launch
@@ -25,9 +25,9 @@ func TestBuildChildArgs(t *testing.T) {
 // no flag — pig's default set, as every session without a pin gets.
 func TestChildMirrorsTheParentTools(t *testing.T) {
 	a := &AgentConfig{Name: "helper", Tools: []string{"read"}}
-	eq(t, buildChildArgs(a, "", []string{"bash", "read", "subagent"}), []string{"--tools", "bash,read,subagent"}, "the parent's tools win")
-	eq(t, buildChildArgs(a, "", nil), []string{"--tools", "read"}, "the definition applies when the session's tools are unknown")
-	eq(t, buildChildArgs(&AgentConfig{Name: "bare"}, "", nil), []string{}, "no tools known: no flag")
+	eq(t, buildChildArgs(a, "", []string{"bash", "read", "subagent"}), []string{"--tools", "bash,read,subagent", "--append-system-prompt", childCompletionContract}, "the parent's tools win")
+	eq(t, buildChildArgs(a, "", nil), []string{"--tools", "read", "--append-system-prompt", childCompletionContract}, "the definition applies when the session's tools are unknown")
+	eq(t, buildChildArgs(&AgentConfig{Name: "bare"}, "", nil), []string{"--append-system-prompt", childCompletionContract}, "no tools known: the contract still rides")
 }
 
 // The run record carries the captured tools from the launch (extension.go)

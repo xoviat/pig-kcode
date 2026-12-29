@@ -10,7 +10,7 @@
 //! read, the last-value compare-and-advance and the listener handoff, so
 //! two flips can never apply stale values out of order — and hands the
 //! value to whichever listener the extension installed.
-//! `pig-bg-tasks-core` must stay pig-sdk-free (it is compiled from source
+//! `kcode-shell-core` must stay pig-sdk-free (it is compiled from source
 //! inside WSL), so the event bus itself lives in the extension crate.
 //!
 //! A listener is called **inline on the task's start/exit path**, so it

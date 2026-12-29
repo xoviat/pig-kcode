@@ -92,7 +92,7 @@ func completionPreview(text string) string {
 	return text
 }
 
-// notifyRenderer draws a completion notice in the transcript as one compact line — ● summary, the pig-bg-tasks
+// notifyRenderer draws a completion notice in the transcript as one compact line — ● summary, the kcode-shell
 // rendering — the notice's header with its markdown emphasis dropped, cut to width. The original's renderer is a
 // richer icon/preview card; the port renders every notice (a divergence from its sendCompletion display rule, which
 // keeps a plain background success out of the transcript) and keeps that rendering to a single line.

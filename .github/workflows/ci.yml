@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The same two legs pig-bg-tasks' own CI runs: ubuntu and windows.
+        # The same two legs this extension's own CI runs: ubuntu and windows.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:

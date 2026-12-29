@@ -8,7 +8,9 @@ package pi_subagents
 // session id, so the parent routes each operation to the right child.
 //
 // Wire: one JSON object per line. The child opens with {"hello":{"session":"<its session id>"}}; every request is
-// {"id":N,"op":"<name>","..."} and its reply is {"id":N,"ok":true} or {"id":N,"ok":false,"error":"..."}.
+// {"id":N,"op":"<name>","..."} and its reply is {"id":N,"ok":true} or {"id":N,"ok":false,"error":"..."}. An
+// operation that answers with something carries it as {"id":N,"ok":true,"data":...} — the `bg-tasks` query the
+// completion gate runs (childtasks.go) reads the child's answer off it.
 
 import (
 	"bufio"
@@ -169,17 +171,18 @@ func (l *parentLink) hello(conn net.Conn, rd *bufio.Reader, session string) {
 	l.mu.Unlock()
 }
 
-// op sends one operation to the named child and waits for its reply. A write that fails, a reply that never comes
+// op sends one operation to the named child and waits for its reply: the reply's `data` (nil when the operation
+// answers with none) comes back to the caller. A write that fails, a reply that never comes
 // (the ack timeout) and a line that is not a reply all leave this end holding a stream the next request cannot read
 // its own answer off — so the connection is closed and forgotten, and the child is "no link to that child" until a
 // later hello replaces it. A refusal (a well-formed {"ok":false}) is an answer, not a failure: the channel is still
 // in step and stays.
-func (l *parentLink) op(session string, request map[string]any) error {
+func (l *parentLink) op(session string, request map[string]any) (any, error) {
 	l.mu.Lock()
 	c := l.conns[session]
 	l.mu.Unlock()
 	if c == nil {
-		return errors.New("no link to that child")
+		return nil, errors.New("no link to that child")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -187,33 +190,34 @@ func (l *parentLink) op(session string, request map[string]any) error {
 	request["id"] = c.next
 	line, err := json.Marshal(request)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_ = c.conn.SetDeadline(time.Now().Add(linkAckTimeout))
 	if _, err := c.conn.Write(append(line, '\n')); err != nil {
 		l.drop(session, c)
-		return err
+		return nil, err
 	}
 	reply, err := c.rd.ReadBytes('\n')
 	if err != nil {
 		l.drop(session, c)
-		return err
+		return nil, err
 	}
 	var r struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
+		Data  any    `json:"data"`
 	}
 	if json.Unmarshal(reply, &r) != nil {
 		l.drop(session, c)
-		return errors.New("a malformed reply came back on the link")
+		return nil, errors.New("a malformed reply came back on the link")
 	}
 	if !r.OK {
 		if r.Error != "" {
-			return errors.New(r.Error)
+			return nil, errors.New(r.Error)
 		}
-		return errors.New("the child refused the operation")
+		return nil, errors.New("the child refused the operation")
 	}
-	return nil
+	return r.Data, nil
 }
 
 // drop closes a connection that can no longer be read in step and forgets it, when it is still the session's: a later
@@ -228,9 +232,10 @@ func (l *parentLink) drop(session string, c *linkConn) {
 	_ = c.conn.Close()
 }
 
-// serveParentLink dials the parent session's link and serves its operations until either end goes away. apply performs
-// one operation; a child with no reachable parent link simply has none (steering falls back to queued turns).
-func serveParentLink(parentSession, ownSession string, apply func(op string, request map[string]any) error) {
+// serveParentLink dials the parent session's link and serves its operations until either end goes away. apply
+// performs one operation and returns the data to answer with (nil when the operation answers with nothing); a child
+// with no reachable parent link simply has none (steering falls back to queued turns).
+func serveParentLink(parentSession, ownSession string, apply func(op string, request map[string]any) (any, error)) {
 	path, err := parentLinkPath(parentSession)
 	if err != nil {
 		return // a child with no reachable parent link simply has none (steering falls back to queued turns)
@@ -268,11 +273,15 @@ func serveParentLink(parentSession, ownSession string, apply func(op string, req
 		id, _ := req["id"].(float64)
 		op, _ := req["op"].(string)
 		reply := map[string]any{"id": id}
-		if err := apply(op, req); err != nil {
+		data, err := apply(op, req)
+		if err != nil {
 			reply["ok"] = false
 			reply["error"] = err.Error()
 		} else {
 			reply["ok"] = true
+			if data != nil {
+				reply["data"] = data
+			}
 		}
 		out, _ := json.Marshal(reply)
 		if _, err := conn.Write(append(out, '\n')); err != nil {
@@ -312,19 +321,20 @@ func closeSessionLink() {
 	}
 }
 
-// sendToChild runs one operation on a child's link.
-func sendToChild(session string, request map[string]any) error {
+// sendToChild runs one operation on a child's link and returns the reply's data (nil when the operation answers with
+// none).
+func sendToChild(session string, request map[string]any) (any, error) {
 	sessionLinkMu.Lock()
 	l, linkErr := sessionLink, sessionLinkErr
 	sessionLinkMu.Unlock()
 	if l == nil {
 		if linkErr != nil {
-			return fmt.Errorf("this session has no parent link: %w", linkErr)
+			return nil, fmt.Errorf("this session has no parent link: %w", linkErr)
 		}
-		return errors.New("this session has no parent link")
+		return nil, errors.New("this session has no parent link")
 	}
 	if session == "" {
-		return errors.New("the child names no session")
+		return nil, errors.New("the child names no session")
 	}
 	return l.op(session, request)
 }

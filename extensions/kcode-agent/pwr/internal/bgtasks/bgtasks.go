@@ -1,18 +1,18 @@
-// Package bgtasks subscribes to a pig-bg-tasks session's task busy state
+// Package bgtasks subscribes to a kcode-shell session's task busy state
 // over the session's shared event bus — the replacement for the plugin's
 // link socket, whose `watch-tasks` operation it deprecated.
 //
 // Two channels carry everything, both as plain JSON values:
 //
-//	pig-bg-tasks:status          ← this extension listens: the busy state
+//	kcode-shell:status          ← this extension listens: the busy state
 //	                               as it changes, the session's initial
 //	                               state, and the answer to a request
-//	pig-bg-tasks:status.request  → this extension emits: "what is the
+//	kcode-shell:status.request  → this extension emits: "what is the
 //	                               status now?"
 //
 // The bus is fire-and-forget — [Bus.Emit] returns no value — so the
 // handshake is a request answered as another event: [Subscribe] listens,
-// waits one [Options.RequestInterval] for the status pig-bg-tasks emits
+// waits one [Options.RequestInterval] for the status kcode-shell emits
 // from its own session_start, and only then asks — repeating the request
 // every interval until a status arrives or [Options.WaitWindow] runs out.
 // The order of the two session_starts is the host's to choose, so the
@@ -45,12 +45,12 @@ import (
 // The two endpoints of the protocol. Both are named after the plugin that
 // owns them, as one bus is shared by every extension of the session.
 const (
-	// StatusChannel is where pig-bg-tasks sends: busy-state flips, the
+	// StatusChannel is where kcode-shell sends: busy-state flips, the
 	// session's initial status, and the answer to a request.
-	StatusChannel = "pig-bg-tasks:status"
-	// RequestChannel is where pig-bg-tasks listens: an emit here is
+	StatusChannel = "kcode-shell:status"
+	// RequestChannel is where kcode-shell listens: an emit here is
 	// answered with one status on [StatusChannel].
-	RequestChannel = "pig-bg-tasks:status.request"
+	RequestChannel = "kcode-shell:status.request"
 )
 
 // statusEvent is the payload's `event` field: every emission the plugin
@@ -60,7 +60,7 @@ const statusEvent = "status"
 // Defaults for the zero value of [Options].
 const (
 	// DefaultWaitWindow bounds the wait for the first status: the window
-	// the link's dial took, for the same reason — pig-bg-tasks arms its
+	// the link's dial took, for the same reason — kcode-shell arms its
 	// bus inside its own session_start, whose order relative to this
 	// extension's is the host's to choose.
 	DefaultWaitWindow = 30 * time.Second
@@ -85,8 +85,8 @@ var ErrStopped = errors.New("subscription attempt stopped")
 // ErrNoStatus reports that nothing arrived within [Options.WaitWindow]:
 // the plugin is not installed in this session, or it predates the status
 // event bus. That is the expected answer in a session without
-// pig-bg-tasks — a subscription that never happens, not a fault.
-var ErrNoStatus = errors.New("no pig-bg-tasks status")
+// kcode-shell — a subscription that never happens, not a fault.
+var ErrNoStatus = errors.New("no kcode-shell status")
 
 // errNoBus is what [Subscribe] reports without a bus to subscribe
 // through: nothing could ever be heard, so the attempt must not be
@@ -153,7 +153,7 @@ func (o Options) withDefaults() Options {
 // watch is returned on failure, so nothing stays subscribed.
 func Subscribe(bus Bus, opts Options) (*Watch, error) {
 	if bus == nil {
-		return nil, fmt.Errorf("pig-bg-tasks status subscription: %w", errNoBus)
+		return nil, fmt.Errorf("kcode-shell status subscription: %w", errNoBus)
 	}
 	opts = opts.withDefaults()
 	w := &Watch{
@@ -166,7 +166,7 @@ func Subscribe(bus Bus, opts Options) (*Watch, error) {
 	}
 	unsubscribe, err := bus.On(StatusChannel, w.receive)
 	if err != nil {
-		return nil, fmt.Errorf("pig-bg-tasks status subscription: %w", err)
+		return nil, fmt.Errorf("kcode-shell status subscription: %w", err)
 	}
 	w.unsubscribe = unsubscribe
 
@@ -180,7 +180,7 @@ func Subscribe(bus Bus, opts Options) (*Watch, error) {
 		return nil, ErrStopped
 	default:
 	}
-	// The first request waits one interval. pig-bg-tasks emits a status of
+	// The first request waits one interval. kcode-shell emits a status of
 	// its own from its session_start (`cause:"session-start"`), so in the
 	// common case it arrives without being asked for; the plugin may also
 	// be starting its session right now, and asking into that silence is
@@ -215,8 +215,8 @@ type Watch struct {
 
 	bus         Bus
 	opts        Options
-	in          *slot  // listener → handshake and reader
-	out         *slot  // reader → Next
+	in          *slot // listener → handshake and reader
+	out         *slot // reader → Next
 	stop        chan struct{}
 	done        chan struct{}
 	unsubscribe func()
@@ -233,7 +233,7 @@ type Watch struct {
 //
 // It is one deep because the writer is a bus listener: the host runs
 // listeners in order and one that does not return blocks its emitter, so
-// pig-bg-tasks' emitter thread — which is what every other extension's
+// kcode-shell' emitter thread — which is what every other extension's
 // statuses arrive on — must never wait for this reader. It is
 // latest-wins because a status is a state, not a log: a reader that has
 // fallen behind needs the newest one, and the states it skipped are
@@ -280,7 +280,7 @@ func (w *Watch) receive(data any) {
 func (w *Watch) ask() {
 	if err := w.bus.Emit(RequestChannel, map[string]any{}); err != nil && w.opts.Logf != nil && !w.askFailed {
 		w.askFailed = true
-		w.opts.Logf("pig-bg-tasks status request failed: %v", err)
+		w.opts.Logf("kcode-shell status request failed: %v", err)
 	}
 }
 
@@ -324,7 +324,7 @@ func (w *Watch) serve(busy bool) {
 			w.ask()
 			asked = time.Now()
 		case <-answer:
-			// Asked and heard nothing: pig-bg-tasks is gone, or its
+			// Asked and heard nothing: kcode-shell is gone, or its
 			// request endpoint never registered. Release the hold — a
 			// busy state nobody can retract must not keep the machine
 			// up — and go back to listening, so a plugin that comes
@@ -333,7 +333,7 @@ func (w *Watch) serve(busy bool) {
 			w.out.put(false)
 			if w.opts.Logf != nil {
 				w.opts.Logf(
-					"pig-bg-tasks status: no update within %s of a request; releasing the background-task hold",
+					"kcode-shell status: no update within %s of a request; releasing the background-task hold",
 					w.opts.ProbeTimeout)
 			}
 		case <-w.stop:
@@ -372,7 +372,7 @@ func (w *Watch) Close() error {
 	return nil
 }
 
-// parse reads one pig-bg-tasks status payload: the busy state, and ok —
+// parse reads one kcode-shell status payload: the busy state, and ok —
 // whether this payload was one at all. Anything else on the channel (a
 // foreign frame, a malformed value, an object without the busy state) is
 // skipped rather than acted on, the way the link skipped a frame that was

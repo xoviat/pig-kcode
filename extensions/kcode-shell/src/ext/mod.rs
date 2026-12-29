@@ -199,8 +199,8 @@ pub fn build() -> Extension {
         // ── The status event bus (send + receive endpoints) ──────────
         // How another extension observes this session's task busy state:
         // we emit flips, the session-start status and any requested status
-        // on `pig-bg-tasks:status`, and we listen on
-        // `pig-bg-tasks:status.request` for a request to emit one.
+        // on `kcode-shell:status`, and we listen on
+        // `kcode-shell:status.request` for a request to emit one.
         events::install(ctx);
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this

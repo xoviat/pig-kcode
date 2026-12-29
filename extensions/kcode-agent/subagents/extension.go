@@ -105,10 +105,20 @@ func Register(e *sdk.Extension) {
 			// this process is a delegated child: serve the parent link's operations on its own session. A steer is not
 			// one of them — a running child is steered over its own RPC channel (rpc.go) — so the link is a generic
 			// channel and any operation it does not know is refused by name.
-			go serveParentLink(parent, parentSessionIDFor(), func(op string, req map[string]any) error {
-				return fmt.Errorf("unknown link operation %q", op)
+			go serveParentLink(parent, parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
+				switch op {
+				case "bg-tasks":
+					// this session's background tasks (kcode-shell's status snapshot): the parent waits them
+					// out over the link before it delivers the completion notification (childtasks.go).
+					return map[string]any{"running": backgroundTaskCount()}, nil
+				default:
+					return nil, fmt.Errorf("unknown link operation %q", op)
+				}
 			})
 		}
+		// kcode-shell's status snapshot for this session (childtasks.go): what a parent's `bg-tasks` query answers
+		// from, in a child, and what seeds a parent's own view.
+		bindBackgroundStatus(ctx)
 		setCompletionSender(func(content string, display bool) error {
 			// the original's pi.sendMessage for its completion notifications: triggerTurn wakes the model
 			return ctx.SendMessage(subagentNotifyType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
@@ -130,7 +140,8 @@ func Register(e *sdk.Extension) {
 		setParentSessionID("")
 		closeSessionLink()
 		setCompletionSender(nil)
-		closeInspectTempFiles()  // the inspect snapshots' blocking handles close, then the copies are removed
+		releaseBackgroundStatus() // the status snapshot dies with the session's bus
+		closeInspectTempFiles()   // the inspect snapshots' blocking handles close, then the copies are removed
 		fleet.setSink(nil)
 		_ = ctx.SetWidget(asyncWidget, nil)
 		return nil, nil

@@ -21,12 +21,12 @@
 use std::io::Write;
 use std::time::Duration;
 
-use pig_bg_tasks_core::bg::Handle as _;
-use pig_bg_tasks_core::policy::{self, Mode};
-use pig_bg_tasks_core::runner::payload;
-use pig_bg_tasks_core::runner::proc::{self, Spec};
-use pig_bg_tasks_core::runner::request::{self, Target};
-use pig_bg_tasks_core::wsl::PAYLOAD_VERSION;
+use kcode_shell_core::bg::Handle as _;
+use kcode_shell_core::policy::{self, Mode};
+use kcode_shell_core::runner::payload;
+use kcode_shell_core::runner::proc::{self, Spec};
+use kcode_shell_core::runner::request::{self, Target};
+use kcode_shell_core::wsl::PAYLOAD_VERSION;
 use serde_json::Value;
 
 fn main() {
@@ -195,7 +195,7 @@ fn run(job: &Job) -> i32 {
     // Relay each appended chunk directly from the process pumps. The
     // subscription exists before spawn so no early output is missed, and
     // an idle job has no log-tail timer at all.
-    let output = pig_bg_tasks_core::bg::output::subscribe_log(&log_path, |bytes| {
+    let output = kcode_shell_core::bg::output::subscribe_log(&log_path, |bytes| {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(bytes);
         let _ = out.flush();
@@ -333,7 +333,7 @@ fn passwd_home(user: &str, passwd: &str) -> Option<String> {
 
 /// Shell resolution, mirroring the host's fail-closed wording.
 fn crate_shell() -> Result<String, String> {
-    pig_bg_tasks_core::runner::shell::resolve()
+    kcode_shell_core::runner::shell::resolve()
         .map_err(|e| format!("no usable sandbox runner on this host: {e}"))
 }
 

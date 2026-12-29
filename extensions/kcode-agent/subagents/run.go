@@ -42,6 +42,7 @@ type childRequest struct {
 	Stdin     string
 	Cwd       string
 	Env       []string
+	SessionID string // the pinned child session id, when the launch pins one: the parent link's bg-tasks query names it
 	OnOutput  func(stdout string)
 	OnSession func(dir, id string)
 	OnSteerer func(steerer childSteerer)
@@ -181,6 +182,12 @@ func thinkingLevelFor(a *AgentConfig) string {
 	return ""
 }
 
+// childCompletionContract is appended to every child's system prompt: the
+// child verifies its background tasks are killed before it completes, and
+// the parent's completion notice waits for exactly that (childtasks.go).
+const childCompletionContract = "Before you complete, verify that every background task you started has been killed: " +
+	"list your background tasks and stop any that are still running. Never finish while a background task is still running."
+
 // buildChildArgs is the child's command line: the model the two tiers resolved
 // to (model.go; "" means pig's own default), plus what the agent definition
 // pins (thinking, tools, system prompt, extensions). The tools are the
@@ -209,12 +216,18 @@ func buildChildArgs(a *AgentConfig, model string, parentTools []string) []string
 	if tools := effectiveTools(a, parentTools); len(tools) > 0 {
 		args = append(args, "--tools", strings.Join(tools, ","))
 	}
-	if jsTrim(a.SystemPrompt) != "" {
-		flag := "--system-prompt"
-		if a.SystemPromptMode == "append" {
-			flag = "--append-system-prompt"
-		}
-		args = append(args, flag, a.SystemPrompt)
+	// The completion contract rides the system prompt: the agent's own text
+	// first — its replace/append mode intact — and the contract always, so
+	// every child is told to kill its background tasks before it completes
+	// (childtasks.go waits for exactly that before the parent is notified).
+	prompt := jsTrim(a.SystemPrompt)
+	switch {
+	case prompt == "":
+		args = append(args, "--append-system-prompt", childCompletionContract)
+	case a.SystemPromptMode == "append":
+		args = append(args, "--append-system-prompt", prompt+"\n\n"+childCompletionContract)
+	default: // replace: the definition's whole prompt, the contract at its end
+		args = append(args, "--system-prompt", prompt+"\n\n"+childCompletionContract)
 	}
 	exts := a.SubagentOnlyExtensions
 	if a.Extensions != nil {
@@ -387,6 +400,7 @@ func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model stri
 				args = []string{"--session-dir", dir, "--session-id", id}
 			}
 			req.Args = append(req.Args, args...)
+			req.SessionID = id // the parent link's bg-tasks query names this child (childtasks.go)
 		}
 	}
 	run.setLaunch(req, dir, id)

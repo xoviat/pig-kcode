@@ -1,7 +1,7 @@
 package pi_subagents
 
 // The parent-session marker (PIG_PARENT_SESSION): what every child carries, and nothing else — this plugin declares
-// provenance, not policy (../pig-bg-tasks/DELEGATED-WORKSPACES.md).
+// provenance, not policy (the shell extension reads it that way).
 
 import "testing"
 

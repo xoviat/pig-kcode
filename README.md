@@ -50,7 +50,7 @@ toolchain (`cargo`).
 ### pig-pwr
 
 Keep the computer awake while a Pig run is active — an agent turn, or a
-background task pig-bg-tasks is still running — so an automatic idle sleep
+background task kcode-shell is still running — so an automatic idle sleep
 cannot interrupt work that is still going.
 
 | Platform | Backend | System sleep | Display keep-alive |
@@ -82,7 +82,7 @@ Settings, from the effective settings object under the top-level `pig-pwr` key:
 | `display` | `false` | Also keep the display on, where the backend supports it. |
 
 Missing or wrongly typed values keep the defaults, so a bad setting cannot
-break a session. The full behavior contract (hold reasons, the pig-bg-tasks
+break a session. The full behavior contract (hold reasons, the kcode-shell
 status-bus busy-watch, the release grace) is documented in the
 [pig-pwr README](https://github.com/xoviat/pig-pwr#readme), whose history this
 repository carries.
@@ -197,6 +197,15 @@ and every run is a background run:
   bound it). The agent's frontmatter `tools:` only applies when the
   session's own tool set cannot be read, and the output instruction's
   write/read-only wording follows the same effective set;
+- **background tasks** — a completion notice is delivered only once the
+  child has settled **and** its background tasks are all done: the parent
+  queries the child over the parent link (`bg-tasks` op, answered from the
+  child's `kcode-shell:status` snapshot) and waits — polling once a second,
+  bounded at 10 minutes — for the count to reach zero. The child's system
+  prompt carries the matching contract (kill every background task before
+  you complete), so the wait is normally over on the first query; a child
+  the parent cannot reach any more counts as done, its tasks having died
+  with it;
 - run options: `timeoutMs`, `context` (`fresh` | `fork` — a branched copy of
   this session's transcript), `checkpointBeforeDeadlineMs` and
   `includeProgress`. The output file is the agent's own `output` /
@@ -297,10 +306,10 @@ extensions/kcode-agent/          # the Go extension (identity: kcode-agent)
   go.mod go.sum go.work           # one module; replace/go.work point at ../../pitui
   pwr/                         # pig-pwr: keep the machine awake while a run is active
     extension.go                  #   Register(e): lifecycle handlers, combined hold
-    taskwatch.go                  #   pig-bg-tasks status subscription + reader
+    taskwatch.go                  #   kcode-shell status subscription + reader
     internal/awake/               #   platform backends + keeper goroutine
     internal/diag/                #   diagnostics -> extension log, never stderr
-    internal/bgtasks/             #   the pig-bg-tasks status-bus client
+    internal/bgtasks/             #   the kcode-shell status-bus client
   whoami/                         # pig-whoami: policy tier + model identity
   permissions/                    # the permission model: modes, bus, prompts
   subagents/                      # pi-subagents: agents, rpc children

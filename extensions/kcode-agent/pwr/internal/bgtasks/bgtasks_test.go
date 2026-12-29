@@ -10,7 +10,7 @@ import (
 
 // fakeBus is the event bus a test drives by hand: listeners it pushes to,
 // a record of every emit, and a hook that answers a request the way
-// pig-bg-tasks does — from inside the emit, as its emitter thread does.
+// kcode-shell does — from inside the emit, as its emitter thread does.
 type fakeBus struct {
 	mu        sync.Mutex
 	listeners []*fakeListener
@@ -110,7 +110,7 @@ func (b *fakeBus) unsubscribed() bool {
 	return len(b.listeners) > 0
 }
 
-// payload is one pig-bg-tasks status, in the shape the host decodes for a
+// payload is one kcode-shell status, in the shape the host decodes for a
 // listener: numbers arrive as float64, exactly as a JSON value would.
 func payload(busy bool, cause string) map[string]any {
 	running := 0.0
@@ -225,7 +225,7 @@ func handshake(t *testing.T, b *fakeBus, opts Options) *Watch {
 	return w
 }
 
-// pig-bg-tasks emits a status of its own from its session_start
+// kcode-shell emits a status of its own from its session_start
 // (`cause:"session-start"`), so a plugin that is already running is taken
 // over without a single request.
 func TestThePluginsOwnSessionStartStatusIsTakenWithoutAsking(t *testing.T) {
@@ -326,7 +326,7 @@ func TestSubscribeAsksAgainUntilAStatusArrives(t *testing.T) {
 	}
 }
 
-// A session without pig-bg-tasks: nobody is on the request channel and
+// A session without kcode-shell: nobody is on the request channel and
 // nothing is ever emitted on the status channel. The subscription is the
 // capability probe, so this failure is the feature-gate.
 func TestSubscribeReportsAnAbsentPlugin(t *testing.T) {
@@ -381,8 +381,8 @@ func TestSubscribeStopsWhenAsked(t *testing.T) {
 				}()
 			}
 			w, err := Subscribe(b, Options{
-				Stop:           stop,
-				WaitWindow:     2 * time.Second,
+				Stop:            stop,
+				WaitWindow:      2 * time.Second,
 				RequestInterval: 5 * time.Millisecond,
 			})
 			if w != nil {
@@ -399,7 +399,7 @@ func TestSubscribeStopsWhenAsked(t *testing.T) {
 }
 
 // The host runs listeners in order and one that does not return blocks its
-// emitter — pig-bg-tasks' emitter thread is what every other extension's
+// emitter — kcode-shell' emitter thread is what every other extension's
 // statuses arrive on. A backlog of statuses must therefore never make the
 // listener wait, and the reader must end up with the newest state.
 func TestTheListenerNeverWaitsForTheReader(t *testing.T) {

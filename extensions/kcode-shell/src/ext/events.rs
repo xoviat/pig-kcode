@@ -7,18 +7,18 @@
 //!
 //! ```js
 //! // receive: flips as they happen, plus the status asked for below
-//! pi.events.on('pig-bg-tasks:status', (_ctx, e) => setBusy(e.busy));
+//! pi.events.on('kcode-shell:status', (_ctx, e) => setBusy(e.busy));
 //! // request: ask for the current status (answered on the same channel)
-//! pi.events.emit('pig-bg-tasks:status.request', {});
+//! pi.events.emit('kcode-shell:status.request', {});
 //! ```
 //!
 //! There are **two endpoints** because the bus is fire-and-forget — `emit`
 //! returns no value, so a request can only be answered *as another event*:
 //!
-//! - **`pig-bg-tasks:status`** (SEND — we emit): a busy/not-busy status as
+//! - **`kcode-shell:status`** (SEND — we emit): a busy/not-busy status as
 //!   it changes, the session's initial status, and the answer to a
 //!   request;
-//! - **`pig-bg-tasks:status.request`** (RECEIVE — we `on`): another
+//! - **`kcode-shell:status.request`** (RECEIVE — we `on`): another
 //!   extension asks for the current status; we answer on the send endpoint.
 //!
 //! One payload shape for all of them, read live from the registry so `busy`
@@ -61,11 +61,11 @@ use serde_json::{json, Value};
 use crate::bg::registry::Registry;
 
 /// The SEND endpoint: statuses as this session's busy state changes.
-pub const STATUS_CHANNEL: &str = "pig-bg-tasks:status";
+pub const STATUS_CHANNEL: &str = "kcode-shell:status";
 
 /// The RECEIVE endpoint: "give me the current status" from another
 /// extension, answered on [`STATUS_CHANNEL`].
-pub const REQUEST_CHANNEL: &str = "pig-bg-tasks:status.request";
+pub const REQUEST_CHANNEL: &str = "kcode-shell:status.request";
 
 /// `cause` values: a busy-state change, a reply to a request, the
 /// session's initial status.
@@ -445,8 +445,8 @@ mod tests {
 
     #[test]
     fn the_endpoints_are_the_documented_channels() {
-        assert_eq!(STATUS_CHANNEL, "pig-bg-tasks:status");
-        assert_eq!(REQUEST_CHANNEL, "pig-bg-tasks:status.request");
+        assert_eq!(STATUS_CHANNEL, "kcode-shell:status");
+        assert_eq!(REQUEST_CHANNEL, "kcode-shell:status.request");
         // the send endpoint is a prefix of the receive one only by
         // coincidence — they must never collapse into one channel
         assert_ne!(STATUS_CHANNEL, REQUEST_CHANNEL);
