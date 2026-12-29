@@ -49,7 +49,7 @@ func init() {
 }
 
 // extensionHooks add what a slice registers (tools, commands, events, flags) to the extension. A slice appends its hook from
-// an init() in its own file, so no slice edits New() for another.
+// an init() in its own file, so no slice edits the factory for another.
 var extensionHooks []func(e *sdk.Extension)
 
 // manageOutcome is the tool result of a management action.
@@ -59,13 +59,6 @@ func manageOutcome(r manageResult) (any, error) {
 		return nil, sdk.NewToolError(r.text)
 	}
 	return explicitOK{Content: r.text, Details: map[string]any{"mode": "management", "results": []any{}}}, nil
-}
-
-// New returns the subagents extension.
-func New() *sdk.Extension {
-	e := sdk.New(extensionID)
-	Register(e)
-	return e
 }
 
 // Register wires the subagents extension onto e: pig-kcode's factory registers

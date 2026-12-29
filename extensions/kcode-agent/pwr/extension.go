@@ -45,13 +45,6 @@ const statusKey = "pig-pwr"
 // glyph keeps the footer short.
 const statusIcon = "⚡"
 
-// New builds the pig-pwr factory.
-func New() *sdk.Extension {
-	ext := sdk.New("pig-pwr")
-	Register(ext)
-	return ext
-}
-
 // Register wires pig-pwr's lifecycle handlers onto ext: the pig-kcode
 // package registers all four extensions' factories on one *sdk.Extension,
 // and a standalone pig-pwr still registers itself under its own name.

@@ -21,7 +21,7 @@ func refusedHost(t *testing.T) (*Host, *[]sub.ChildRequest) {
 	cwd := tmp(t)
 	withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	return StartHost(t, New(), HostOptions{Cwd: cwd}), calls
+	return StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd}), calls
 }
 
 func wantRefusal(t *testing.T, failure, feature string) {

@@ -71,7 +71,7 @@ func startForkHost(t *testing.T, cwd string, s sessionHost) (*Host, *[]sub.Child
 	prev := sub.ChildSessionDirFor() // TestMain pins one for the whole binary; restore what this test replaces
 	sub.SetChildSessionDir(s.childDir)
 	t.Cleanup(func() { sub.SetChildSessionDir(prev) })
-	h := StartHost(t, New(), HostOptions{Cwd: cwd, OnCallValue: s.handler()})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd, OnCallValue: s.handler()})
 	return h, calls
 }
 

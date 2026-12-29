@@ -31,7 +31,9 @@ var (
 	tmp          = sub.Tmp
 	agentMD      = sub.AgentMD
 	withTempHome = sub.WithTempHome
-	New          = sub.New
+	// the shared factory (export_test.go): the package root's Extension() is
+	// the only one a build loads; this is the host tests' own constructor.
+	NewTestExtension = sub.NewTestExtension
 )
 
 func fakeChildren(t *testing.T, outputs map[string]string) *[]sub.ChildRequest {
@@ -58,7 +60,7 @@ func TestNestedCallsAreBlockedBeforeAnyChild(t *testing.T) {
 	t.Setenv("PIG_SUBAGENT_DEPTH", "2")
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 	_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t"})
 	if !strings.HasPrefix(failure, "Nested subagent call blocked (depth=2, max=2).") {
 		t.Errorf("tool: %q", failure)
@@ -73,7 +75,7 @@ func TestSingleRunThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, "sub", "x"), "")
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(home, ".pi", "agent", "agents", "mine.md"), agentMD("mine", "Mine", "Mine."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	// the reasoning tier's model comes from the pig-whoami config (model.go)
 	t.Setenv("PIG_HOME", filepath.Join(home, "pighome"))
@@ -121,7 +123,7 @@ func TestExtensionsThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"defaultExtensions": ["/provider.ts"]}}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), agentMD("def", "Def", "Def."))
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "none.md"), "---\nname: none\ndescription: None\nextensions:\nsubagentOnlyExtensions: /child.ts\n---\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -164,7 +166,7 @@ func TestModelTiersThroughTheTool(t *testing.T) {
 	writeFile(t, filepath.Join(home, "pighome", "agent", "extensions", "pig-whoami", "config.json"), `{"reasoningModel": "p/mimo"}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "def.md"), "---\nname: def\ndescription: Def\nmodel: reasoning\n---\n\nYou help.\n")
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "other.md"), agentMD("other", "Other", "Other."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	_, failure := h.Tool("subagent", map[string]any{"agent": "def", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -207,7 +209,7 @@ func TestSubagentToolPanes(t *testing.T) {
 	cwd := tmp(t)
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
 	eq(t, failure, "", "failure")
@@ -230,7 +232,7 @@ func TestPaneChildGetsTheParentSessionDir(t *testing.T) {
 	home := withTempHome(t)
 	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"herdrPanes": true}}`)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd, OnCallValue: func(method string, args map[string]any) (any, string) {
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd, OnCallValue: func(method string, args map[string]any) (any, string) {
 		switch method {
 		case "getSessionFile":
 			return map[string]any{"sessionFile": filepath.Join(sessions, "1_parent.jsonl")}, ""
@@ -261,7 +263,7 @@ func TestIncludeProgressIsHonored(t *testing.T) {
 	fakeChildren(t, map[string]string{"build": "built it\nsecond line"})
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "build"})
 	eq(t, failure, "", "run")

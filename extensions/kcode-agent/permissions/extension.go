@@ -37,14 +37,6 @@ var (
 	offs  []func()
 )
 
-// New returns the standalone permissions extension; pig-kcode's factory
-// registers it on the shared extension instead.
-func New() *sdk.Extension {
-	e := sdk.New("agent")
-	Register(e)
-	return e
-}
-
 // Register wires the permission model onto e: session start brings the link up and binds the endpoints, session
 // shutdown releases them.
 func Register(e *sdk.Extension) {

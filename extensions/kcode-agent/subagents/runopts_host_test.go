@@ -97,7 +97,7 @@ func TestTimeoutMsEndsTheRunAtItsDeadline(t *testing.T) {
 	})
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	for _, c := range []struct {
 		params map[string]any
@@ -135,7 +135,7 @@ func TestOutputBindsTheAnswerToAFile(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"),
 		"---\nname: helper\ndescription: Helps\noutput: notes/report.md\n---\n\nYou help.\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "write the report"})
 	eq(t, failure, "", "the run")
@@ -174,7 +174,7 @@ func TestAgentOutputModeFrontmatterIsTheDefault(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "pointer.md"),
 		"---\nname: pointer\ndescription: Writes\noutput: draft.md\noutputMode: file-only\n---\n\nYou write.\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "pointer", "task": "draft it"})
 	eq(t, failure, "", "the run")
@@ -197,7 +197,7 @@ func TestAgentOutputFrontmatterIsTheDefault(t *testing.T) {
 	cwd := tmp(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "writer.md"),
 		"---\nname: writer\ndescription: Writes\ntools: read, grep\noutput: draft.md\n---\n\nYou write.\n")
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "writer", "task": "draft it"})
 	eq(t, failure, "", "the agent's own output is used")
@@ -230,7 +230,7 @@ func TestCheckpointBeforeDeadlineMsIsAccepted(t *testing.T) {
 	cwd := tmp(t)
 	withTempHome(t)
 	writeFile(t, filepath.Join(cwd, ".pi", "agents", "helper.md"), agentMD("helper", "Helps", "You help."))
-	h := StartHost(t, New(), HostOptions{Cwd: cwd})
+	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
 
 	raw, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t",
 		"timeoutMs": 60_000, "checkpointBeforeDeadlineMs": 30_000})

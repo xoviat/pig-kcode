@@ -83,6 +83,13 @@ reduced to the sandbox's modes, and a slimmer subagents part:
   always reaches the approval dialog — no prior denial required — and the
   ledger module, its record/forget plumbing and the "fields were ignored"
   feedback are deleted with it.
+- **kcode-agent is one program with one factory.** The per-part standalone
+  constructors (`whoami.New`, `pwr.New`, `permissions.New`,
+  `subagents.New`, which built `pig-whoami` / `pig-pwr` / `agent` /
+  `pi-subagents` extensions that nothing called) are deleted: the package
+  root's `Extension()` is the only factory a build loads, so exactly two
+  extensions register — `kcode-agent` and `kcode-shell`. The fake-host
+  tests build theirs through an exported test-only helper instead.
 - **The two host-dependent tests skip in a sandbox.** The Windows registry
   FFI test probes an `HKCU` create first, and the tree-kill test probes
   `tasklist` first: a host that denies registry writes or hides its process

@@ -13,12 +13,6 @@ import (
 // New returns the pig-whoami factory: one before_agent_start handler
 // that writes the running model's policy and identity into the appended
 // system prompt.
-func New() *sdk.Extension {
-	e := sdk.New("pig-whoami")
-	Register(e)
-	return e
-}
-
 // Register wires pig-whoami's handler onto e (pig-kcode registers all four
 // factories on one *sdk.Extension).
 func Register(e *sdk.Extension) {

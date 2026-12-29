@@ -3,6 +3,8 @@ package pi_subagents
 import (
 	"testing"
 	"time"
+
+	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
 // Internals for the external tests (run_host_test.go, which uses the fake host of package pi_subagents_test).
@@ -67,6 +69,16 @@ func ToolParamNames() []string {
 }
 
 var Refusal = refusal
+
+// NewTestExtension is the extension the fake-host tests drive. The package
+// root's Extension() is the only factory a build ever loads — one program,
+// one extension (kcode-agent) — so the standalone constructors are gone and
+// the host tests build their extension here instead.
+func NewTestExtension() *sdk.Extension {
+	e := sdk.New(extensionID)
+	Register(e)
+	return e
+}
 
 // The session id a start hook binds (parent.go) — a host test that fires session_start leaves one behind for every
 // test after it, the way it leaves the session directory, so a test reads the id back and puts it where it found it.
