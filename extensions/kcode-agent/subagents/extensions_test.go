@@ -10,9 +10,9 @@ import (
 
 func TestChildExtensionArgs(t *testing.T) {
 	base := []string{}
-	eq(t, buildChildArgs(&AgentConfig{Name: "a", SubagentOnlyExtensions: []string{"/x.ts"}}, ""), append(base, "--extension", "/x.ts"), "child-only extensions keep discovery")
-	eq(t, buildChildArgs(&AgentConfig{Name: "a", Extensions: []string{}}, ""), append(base, "--no-extensions"), "an empty list loads nothing")
-	eq(t, buildChildArgs(&AgentConfig{Name: "a", Extensions: []string{"/p.ts", "npm:q"}, SubagentOnlyExtensions: []string{"/p.ts", "/c.ts"}}, ""),
+	eq(t, buildChildArgs(&AgentConfig{Name: "a", SubagentOnlyExtensions: []string{"/x.ts"}}, "", nil), append(base, "--extension", "/x.ts"), "child-only extensions keep discovery")
+	eq(t, buildChildArgs(&AgentConfig{Name: "a", Extensions: []string{}}, "", nil), append(base, "--no-extensions"), "an empty list loads nothing")
+	eq(t, buildChildArgs(&AgentConfig{Name: "a", Extensions: []string{"/p.ts", "npm:q"}, SubagentOnlyExtensions: []string{"/p.ts", "/c.ts"}}, "", nil),
 		append(base, "--no-extensions", "--extension", "/p.ts", "--extension", "npm:q", "--extension", "/c.ts"), "a list, then child-only, each once")
 	eq(t, noExtensionsWarning(&AgentConfig{Name: "a"}), "", "no warning when unset")
 	eq(t, noExtensionsWarning(&AgentConfig{Name: "a", Extensions: []string{"/p.ts"}}), "", "no warning for a list")

@@ -139,7 +139,7 @@ shell's own config validation did.
   `agent:permission` at session start and answers
   `agent:permission.request`; the shell subscribes *then* asks, so however
   the two session_starts interleaved, exactly one answer lands. The shell's
-  `/sandbox` command still overrides the mode per session, on top.
+  `/permissions` command still overrides the mode per session, on top.
 - **The prompts originate here.** When the shell's sandbox denies a command
   whose call asks for a wider mode, the shell emits `agent:permission.ask`
   (an id plus the byte-stable dialog title) and blocks on
@@ -191,6 +191,12 @@ and every run is a background run:
 - **thinking** — the parent's launch-time `thinking` parameter
   (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`) overrides the agent's
   own for that run;
+- **tools** — a child runs with exactly this session's active tools: the
+  launch captures them and passes them with `--tools`, so a child can do
+  whatever the parent agent can (the depth and concurrency limits still
+  bound it). The agent's frontmatter `tools:` only applies when the
+  session's own tool set cannot be read, and the output instruction's
+  write/read-only wording follows the same effective set;
 - run options: `timeoutMs`, `context` (`fresh` | `fork` — a branched copy of
   this session's transcript), `checkpointBeforeDeadlineMs` and
   `includeProgress`. The output file is the agent's own `output` /
@@ -221,7 +227,7 @@ and PowerShell jobs for PiG with an optional
   ProcessContainer (Windows), Bubblewrap (Linux) or Seatbelt (macOS). The
   mode comes from the agent extension over the event bus
   (`agent:permission`, with `sandbox.json` as its default until the first
-  answer), `/sandbox` overrides it per session, and an escalation ask rides
+  answer), `/permissions` overrides it per session, and an escalation ask rides
   `agent:permission.ask` to the agent extension's prompt (see
   [permissions](#permissions)) — the shell has no dialog and no link of its
   own any more, and an unanswered ask fails closed.

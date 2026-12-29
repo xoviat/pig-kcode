@@ -103,6 +103,27 @@ type runRecord struct {
 	pendingSteers []string // messages queued for the run's next turns (steer without a live link, follow_up)
 	pumping       bool     // a turn goroutine owns the run's turns (nothing else may drain the queue)
 	turnNotice    string   // the completion notice kind every detached turn of this run carries
+
+	// parentTools is the parent session's active tools as the launch saw them
+	// (extension.go): the child runs with exactly that set (run.go). Set
+	// before the launch goroutine starts, read after — never concurrently.
+	parentTools []string
+}
+
+// setParentTools records the parent session's active tools for this run's
+// launch. It runs before startAsyncRunOn spawns the launch goroutine.
+func (r *runRecord) setParentTools(tools []string) {
+	r.ctrlMu.Lock()
+	r.parentTools = tools
+	r.ctrlMu.Unlock()
+}
+
+// getParentTools is setParentTools' reader: nil when the session's tools
+// could not be read, so the agent definition's own tools apply.
+func (r *runRecord) getParentTools() []string {
+	r.ctrlMu.Lock()
+	defer r.ctrlMu.Unlock()
+	return r.parentTools
 }
 
 // terminate stops the run's child process: intent is stateStopped (stop) or statePaused (interrupt, steer). It reports

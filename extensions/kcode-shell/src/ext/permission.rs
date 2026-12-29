@@ -58,7 +58,7 @@ pub fn bus_mode() -> Option<Mode> {
     *lock(&MODE)
 }
 
-/// The mode every spawn runs under: the process-wide `/sandbox` override,
+/// The mode every spawn runs under: the process-wide `/permissions` override,
 /// else the mode the agent extension published, else this session's
 /// `sandbox.json` default.
 pub fn effective(config_default: Mode) -> Mode {

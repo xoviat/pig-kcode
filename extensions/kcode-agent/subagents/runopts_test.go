@@ -107,7 +107,7 @@ func TestOutputInstructionIsTheOriginals(t *testing.T) {
 	cwd := filepath.Join(string(filepath.Separator), "w")
 	inside := filepath.Join(cwd, "out.md")
 	writeCapable := &AgentConfig{Name: "a", Tools: []string{"read", "bash"}}
-	eq(t, injectSingleOutputInstruction("do it", inside, cwd, writeCapable),
+	eq(t, injectSingleOutputInstruction("do it", inside, cwd, writeCapable, nil),
 		"do it\n\n---\n**Output:**\n"+
 			"Write your findings to exactly this path: "+inside+"\n"+
 			"This path is authoritative for this run.\n"+
@@ -116,20 +116,36 @@ func TestOutputInstructionIsTheOriginals(t *testing.T) {
 	// a path outside the run's cwd: the child's write tools cannot reach it, so the original's read-only wording
 	// sends the artifact back for the runtime to persist (which no tool permission gates)
 	outside := filepath.Join(string(filepath.Separator), "elsewhere", "out.md")
-	if !strings.Contains(injectSingleOutputInstruction("do it", outside, cwd, writeCapable),
+	if !strings.Contains(injectSingleOutputInstruction("do it", outside, cwd, writeCapable, nil),
 		"Return the complete artifact in your final response.\nThe runtime will persist it to exactly this path: "+outside+"\n") {
-		t.Errorf("the outside-cwd wording: %q", injectSingleOutputInstruction("do it", outside, cwd, writeCapable))
+		t.Errorf("the outside-cwd wording: %q", injectSingleOutputInstruction("do it", outside, cwd, writeCapable, nil))
 	}
 	readOnly := &AgentConfig{Name: "a", Tools: []string{"read", "grep", "find", "ls"}}
-	eq(t, hasOutputWriteCapability(readOnly), false, "read-only tools")
-	if !strings.Contains(injectSingleOutputInstruction("do it", inside, cwd, readOnly),
+	eq(t, hasOutputWriteCapability(readOnly, nil), false, "read-only tools")
+	if !strings.Contains(injectSingleOutputInstruction("do it", inside, cwd, readOnly, nil),
 		"Return the complete artifact in your final response.\nThe runtime will persist it to exactly this path: "+inside+"\n") {
-		t.Errorf("the read-only wording: %q", injectSingleOutputInstruction("do it", inside, cwd, readOnly))
+		t.Errorf("the read-only wording: %q", injectSingleOutputInstruction("do it", inside, cwd, readOnly, nil))
 	}
-	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a"}), true, "no tools declared")
-	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a", Tools: []string{}}), false, "an empty list is read-only")
-	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a", Tools: []string{"read"}, McpDirectTools: []string{"x"}}), true, "one MCP tool")
-	eq(t, injectSingleOutputInstruction("do it", "", cwd, readOnly), "do it", "no path, no instruction")
+	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a"}, nil), true, "no tools declared")
+	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a", Tools: []string{}}, nil), false, "an empty list is read-only")
+	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a", Tools: []string{"read"}, McpDirectTools: []string{"x"}}, nil), true, "one MCP tool")
+	eq(t, injectSingleOutputInstruction("do it", "", cwd, readOnly, nil), "do it", "no path, no instruction")
+}
+
+// The write capability follows the same effective tool set as the spawn: a
+// child that mirrors a writable parent writes its answer itself even when
+// the agent definition only names read-only tools, and a child of a
+// read-only parent gets the read-only wording.
+func TestCapabilityFollowsTheParentTools(t *testing.T) {
+	readOnly := &AgentConfig{Name: "a", Tools: []string{"read", "grep"}}
+	eq(t, hasOutputWriteCapability(readOnly, []string{"bash"}), true, "the parent's tools can write")
+	eq(t, hasOutputWriteCapability(&AgentConfig{Name: "a"}, []string{"read", "grep"}), false, "a read-only parent")
+	cwd := filepath.Join(string(filepath.Separator), "w")
+	inside := filepath.Join(cwd, "out.md")
+	if !strings.Contains(injectSingleOutputInstruction("do it", inside, cwd, readOnly, []string{"bash"}),
+		"Write your findings to exactly this path:") {
+		t.Errorf("a writable parent must get the write wording")
+	}
 }
 
 func TestContextParamIsTheOriginals(t *testing.T) {

@@ -29,8 +29,8 @@ reduced to the sandbox's modes, and a slimmer subagents part:
   deleted with them; the shell takes its mode from the agent extension over
   the event bus (`sandbox.json` remains its default until the first answer
   and the config for its other settings) and its escalation asks ride the
-  bus to the agent's prompt, failing closed on a missed answer. `/sandbox`
-  still overrides the mode per session.
+  bus to the agent's prompt, failing closed on a missed answer. `/permissions`
+  (the rename of `/sandbox`) still overrides the mode per session.
 - **Permission prompts time out, denying by default.** A prompt nobody
   answers gives up after `promptTimeoutSeconds` in `sandbox.json` (default
   120s, capped at 240s so it always answers before the shell's own 300s ask
@@ -44,6 +44,12 @@ reduced to the sandbox's modes, and a slimmer subagents part:
   parent link itself stays — hello, the op channel and `sendToChild` as a
   generic parent↔child channel — with the child refusing any operation by
   name until one is defined.
+- **Subagents run with exactly the parent's tools.** Every launch captures
+  the session's active tools and passes them with `--tools`, so a child has
+  the tools the parent agent has — the agent definition's frontmatter
+  `tools:` only applies when the session's set cannot be read, and the
+  output instruction's write/read-only wording follows the same effective
+  set. The shell's `/sandbox` command is renamed `/permissions`.
 - **The two host-dependent tests skip in a sandbox.** The Windows registry
   FFI test probes an `HKCU` create first, and the tree-kill test probes
   `tasklist` first: a host that denies registry writes or hides its process

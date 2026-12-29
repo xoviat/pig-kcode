@@ -31,7 +31,7 @@ func TestThinkingSettings(t *testing.T) {
 	eq(t, own.Thinking, any(false), "the definition's thinking, off, wins over the defaults")
 	bare := d.apply(AgentConfig{Name: "other"})
 	eq(t, bare.Thinking, any("low"), "the defaults fill what the definition leaves unset")
-	eq(t, buildChildArgs(&scout, ""), []string{"--thinking", "off"}, "the child gets it")
+	eq(t, buildChildArgs(&scout, "", nil), []string{"--thinking", "off"}, "the child gets it")
 
 	eq(t, subagentSettings{}.apply(AgentConfig{Name: "a"}).Thinking, nil, "without a default, thinking stays unset")
 

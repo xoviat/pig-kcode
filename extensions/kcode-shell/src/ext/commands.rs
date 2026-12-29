@@ -1,5 +1,5 @@
 //! Port of `internal/tools/commands.go` — the user-facing command surface:
-//! `/sandbox` show/switch, `/bg`, `/bg-tasks`.
+//! `/permissions` show/switch, `/bg`, `/bg-tasks`.
 //!
 //! Documented divergence (post-E13): the Go `/sandbox` set-message said
 //! "converging on the background thread; the next bash call waits for it" —
@@ -13,11 +13,11 @@ use pig_sdk::{AutocompleteItem, CommandResult, Context};
 
 use crate::ext::{port::port_for, resolve::config_for};
 
-pub const SANDBOX_DESC: &str = "Show sandbox status (mode, writable set, env, epoch/convergence) or switch mode: /sandbox read-only | workspace-write | danger-full-access";
+pub const SANDBOX_DESC: &str = "Show sandbox status (mode, writable set, env, epoch/convergence) or switch mode: /permissions read-only | workspace-write | danger-full-access";
 pub const BG_DESC: &str = "Background the current foreground process";
 pub const BG_TASKS_DESC: &str = "List background tasks";
 
-/// `/sandbox` argument completions: the modes matching the prefix.
+/// `/permissions` argument completions: the modes matching the prefix.
 pub fn sandbox_completions(argument_prefix: &str) -> Option<Vec<AutocompleteItem>> {
     let prefix = argument_prefix.trim();
     let items: Vec<AutocompleteItem> = crate::policy::SANDBOX_MODES
@@ -40,7 +40,7 @@ fn join_modes() -> String {
         .join(", ")
 }
 
-/// `/sandbox` handler.
+/// `/permissions` handler.
 pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     let arg = args.trim();
     if arg.is_empty() {
@@ -50,7 +50,7 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     if !crate::policy::is_mode(arg) {
         ctx.notify(
             &format!(
-                "sandbox: unknown mode \"{arg}\". Available: {}",
+                "permissions: unknown mode \"{arg}\". Available: {}",
                 join_modes()
             ),
             "error",
@@ -59,8 +59,8 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     }
     // Non-blocking (and now literally synchronous): install the process-wide
     // override, bump + converge the epoch, report. The convergence status
-    // line ("epoch N — converged: …") is not echoed here — `/sandbox` with
-    // no args still shows it.
+    // line ("epoch N — converged: …") is not echoed here — `/permissions`
+    // with no args still shows it.
     let requested = match arg {
         "read-only" => Mode::Readonly,
         "workspace-write" => Mode::WorkspaceWrite,
@@ -72,7 +72,7 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     let epoch = Engine::shared().set_mode(requested);
     ctx.notify(
         &format!(
-            "sandbox: mode set to {requested} (process-wide) — epoch {epoch} converged; the next bash call runs under it."
+            "permissions: mode set to {requested} (process-wide) — epoch {epoch} converged; the next bash call runs under it."
         ),
         "info",
     );
@@ -85,7 +85,7 @@ pub fn sandbox_status(ctx: &Context) -> String {
     let cfg = config_for(ctx);
     let effective = crate::ext::permission::effective(cfg.mode);
     let source = if crate::policy::permission::get().is_some() {
-        "/sandbox override"
+        "/permissions override"
     } else if crate::ext::permission::bus_mode().is_some() {
         "agent"
     } else {

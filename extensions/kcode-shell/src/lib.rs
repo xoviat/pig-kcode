@@ -3,7 +3,7 @@
 //!
 //! The pig factory: [`new_extension`] builds the combined extension (the
 //! composed shell tools — `bash` everywhere, `powershell` on Windows —
-//! each = bg layer × sandbox layer, plus task tools, `/sandbox`-family
+//! each = bg layer × sandbox layer, plus task tools, `/permissions`-family
 //! commands, notifications and session wiring). Pig owns
 //! the entry point (`Extension::run` is called by the host loader — the E7
 //! scaffold pattern: factory only, no `main`).

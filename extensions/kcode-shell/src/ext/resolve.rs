@@ -32,7 +32,7 @@ pub fn config_home(ctx: &Context) -> String {
 }
 
 /// The process-cached sandbox config for this host — one choke point, so
-/// every consumer (bash, `/sandbox` status, session start) sees the same
+/// every consumer (bash, `/permissions` status, session start) sees the same
 /// roots the spawn will actually get.
 pub fn config_for(ctx: &Context) -> config::Config {
     config::get(&config_home(ctx))
@@ -58,7 +58,7 @@ pub struct ResolvedCall {
 }
 
 /// Resolve denial-first escalation for bash (subject=command): placeholder
-/// normalize → pair validation → effective mode (`/sandbox` override > the
+/// normalize → pair validation → effective mode (`/permissions` override > the
 /// mode the agent extension published > config default) → denial-ledger
 /// gate → approval dialogue. Nothing runs when it returns an error
 /// (fail-closed, nothing executed).

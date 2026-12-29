@@ -183,13 +183,17 @@ func thinkingLevelFor(a *AgentConfig) string {
 
 // buildChildArgs is the child's command line: the model the two tiers resolved
 // to (model.go; "" means pig's own default), plus what the agent definition
-// pins (thinking, tools, system prompt, extensions). Without `extensions` the
-// child discovers extensions as the original's background child (its
-// own process) does: a model provider (and its login) comes from one. The task
-// is not an argument: it travels on stdin (childPrompt). The mode is not an
-// argument either: rpcChild gives the argv to rpcclient, which runs the child
-// with `--mode rpc`, and paneArgs turns the same argv into an interactive one.
-func buildChildArgs(a *AgentConfig, model string) []string {
+// pins (thinking, tools, system prompt, extensions). The tools are the
+// parent session's active tools when the launch captured them — the child
+// has exactly the tools the parent agent has — falling back to the
+// definition's own, and with neither no flag (pig's default set). Without
+// `extensions` the child discovers extensions as the original's background
+// child (its own process) does: a model provider (and its login) comes from
+// one. The task is not an argument: it travels on stdin (childPrompt). The
+// mode is not an argument either: rpcChild gives the argv to rpcclient,
+// which runs the child with `--mode rpc`, and paneArgs turns the same argv
+// into an interactive one.
+func buildChildArgs(a *AgentConfig, model string, parentTools []string) []string {
 	args := []string{}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -202,8 +206,8 @@ func buildChildArgs(a *AgentConfig, model string) []string {
 			args = append(args, "--thinking", "off")
 		}
 	}
-	if len(a.Tools) > 0 {
-		args = append(args, "--tools", strings.Join(a.Tools, ","))
+	if tools := effectiveTools(a, parentTools); len(tools) > 0 {
+		args = append(args, "--tools", strings.Join(tools, ","))
 	}
 	if jsTrim(a.SystemPrompt) != "" {
 		flag := "--system-prompt"
@@ -365,10 +369,11 @@ func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model stri
 	defer run.stopDeadline() // and a run that settles keeps no timer
 	st := run.addStep(a.Name, task, thinkingLevelFor(a))
 	depth, _ := subagentDepth(os.Getenv)
+	parentTools := run.getParentTools() // the parent session's active tools: the child gets exactly them (runopts.go)
 	// The record keeps the task as the call wrote it; only the child's prompt carries the original's output-path
 	// instruction (runopts.go), as the original keeps its authoredTask apart from the effective prompt.
-	req := childRequest{Bin: pigBinary(), Args: buildChildArgs(a, model),
-		Stdin: childPrompt(injectSingleOutputInstruction(task, run.outputFile(), cwd, a)), Cwd: cwd,
+	req := childRequest{Bin: pigBinary(), Args: buildChildArgs(a, model, parentTools),
+		Stdin: childPrompt(injectSingleOutputInstruction(task, run.outputFile(), cwd, a, parentTools)), Cwd: cwd,
 		Env: childEnv(os.Environ(), depth, a.Name)}
 	dir, id := "", ""
 	if panes == nil {

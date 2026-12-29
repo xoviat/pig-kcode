@@ -1,6 +1,6 @@
 //! The ext layer: registers everything the combined extension serves — the
 //! composed `bash` tool (plus `powershell` on Windows), the three task
-//! tools, the `/sandbox`-family commands (with completions), Ctrl+Shift+B,
+//! tools, the `/permissions`-family commands (with completions), Ctrl+Shift+B,
 //! the `<task-notification>` renderer, steering auto-background, and
 //! session lifecycle (port of `extension.go`).
 
@@ -66,8 +66,8 @@ pub fn build() -> Extension {
     ext.register_tool(tasks::bg_stop_definition());
 
     // ── Commands / completions ───────────────────────────────────────
-    ext.command("sandbox", commands::SANDBOX_DESC, commands::sandbox_handler);
-    ext.command_argument_completions("sandbox", commands::sandbox_completions);
+    ext.command("permissions", commands::SANDBOX_DESC, commands::sandbox_handler);
+    ext.command_argument_completions("permissions", commands::sandbox_completions);
     ext.command("bg", commands::BG_DESC, commands::bg_handler);
     ext.command(
         "bg-tasks",

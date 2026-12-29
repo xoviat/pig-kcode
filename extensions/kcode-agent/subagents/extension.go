@@ -287,6 +287,12 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	}
 	run := fleet.beginRun("single", a.Name, task, cwd)
 	run.setOutputMode(outputMode)
+	// The child runs with exactly this session's active tools (buildChildArgs
+	// passes them on). A session whose tool set cannot be read leaves the run
+	// without one, so the agent definition's own tools apply.
+	if tools, err := ctx.GetActiveTools(); err == nil {
+		run.setParentTools(tools)
+	}
 	if forkID != "" {
 		run.setForkID(forkID)
 	}

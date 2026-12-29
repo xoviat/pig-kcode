@@ -198,13 +198,31 @@ var readOnlyOutputTools = map[string]bool{
 	"structured_output": true, "watchdog_diff": true,
 }
 
-// hasOutputWriteCapability is the original's: unknown tools (none declared) count as writable, and one MCP tool is
-// enough.
-func hasOutputWriteCapability(a *AgentConfig) bool {
-	if len(a.McpDirectTools) > 0 || a.Tools == nil {
+// effectiveTools is the tool set the child runs with: the parent session's
+// active tools when the launch captured them (the child has exactly the
+// tools the parent agent has), else the agent definition's own, else nil —
+// unknown, so pig's default set applies (no --tools flag).
+func effectiveTools(a *AgentConfig, parentTools []string) []string {
+	if len(parentTools) > 0 {
+		return parentTools
+	}
+	return a.Tools
+}
+
+// hasOutputWriteCapability is the original's: unknown tools (none declared
+// and no parent set captured) count as writable, and one MCP tool is
+// enough. The effective set decides — the parent's tools when they are
+// known, so a child that mirrors a writable parent is told to write its
+// answer itself.
+func hasOutputWriteCapability(a *AgentConfig, parentTools []string) bool {
+	if len(a.McpDirectTools) > 0 {
 		return true
 	}
-	for _, t := range a.Tools {
+	tools := effectiveTools(a, parentTools)
+	if tools == nil {
+		return true
+	}
+	for _, t := range tools {
 		if !readOnlyOutputTools[t] {
 			return true
 		}
@@ -235,11 +253,11 @@ func formatOutputPathInstruction(outputPath string, writeCapable bool) string {
 // tools to — so any path outside it gets the original's read-only wording instead: the
 // child returns the artifact inline and persistOutput writes it from the extension process, which no tool permission
 // gates.
-func injectSingleOutputInstruction(task, outputPath, cwd string, a *AgentConfig) string {
+func injectSingleOutputInstruction(task, outputPath, cwd string, a *AgentConfig, parentTools []string) string {
 	if outputPath == "" {
 		return task
 	}
-	writeCapable := hasOutputWriteCapability(a) && pathWithinDir(outputPath, cwd)
+	writeCapable := hasOutputWriteCapability(a, parentTools) && pathWithinDir(outputPath, cwd)
 	return task + "\n\n---\n**Output:**\n" + formatOutputPathInstruction(outputPath, writeCapable)
 }
 

@@ -28,7 +28,7 @@ const (
 )
 
 // Modes lists every mode, cheapest privileges first — the dialog's and the
-// shell's `/sandbox` command's order.
+// shell's `/permissions` command's order.
 var Modes = []Mode{ModeReadonly, ModeWorkspaceWrite, ModeDangerFullAccess}
 
 // defaultMode is the fail-safe when no mode is configured: the sandbox's

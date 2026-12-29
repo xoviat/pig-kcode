@@ -13,10 +13,32 @@ func TestBuildChildArgs(t *testing.T) {
 	a := &AgentConfig{Name: "helper", Thinking: "high", Tools: []string{"read", "grep"}, SystemPromptMode: "append", SystemPrompt: "You help."}
 	// The task is not an argument (it travels on stdin: run_safety_test.go), and the model is what the two tiers
 	// resolved to (model.go): "" is the default tier — pig's own default model, no --model flag.
-	eq(t, buildChildArgs(a, ""), []string{"--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help."}, "append mode, default tier")
+	eq(t, buildChildArgs(a, "", nil), []string{"--thinking", "high", "--tools", "read,grep", "--append-system-prompt", "You help."}, "append mode, default tier")
 	a.SystemPromptMode = "replace"
-	eq(t, buildChildArgs(a, "p/reasoning"), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, the configured reasoning model")
-	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, ""), []string{"--thinking", "off"}, "bare agent, thinking off")
+	eq(t, buildChildArgs(a, "p/reasoning", nil), []string{"--model", "p/reasoning", "--thinking", "high", "--tools", "read,grep", "--system-prompt", "You help."}, "replace mode, the configured reasoning model")
+	eq(t, buildChildArgs(&AgentConfig{Name: "bare", SystemPromptMode: "replace", Thinking: false}, "", nil), []string{"--thinking", "off"}, "bare agent, thinking off")
+}
+
+// The child runs with exactly the parent session's active tools: the launch
+// passes them on with --tools and they beat the agent definition's own;
+// without a captured set the definition applies, and with neither there is
+// no flag — pig's default set, as every session without a pin gets.
+func TestChildMirrorsTheParentTools(t *testing.T) {
+	a := &AgentConfig{Name: "helper", Tools: []string{"read"}}
+	eq(t, buildChildArgs(a, "", []string{"bash", "read", "subagent"}), []string{"--tools", "bash,read,subagent"}, "the parent's tools win")
+	eq(t, buildChildArgs(a, "", nil), []string{"--tools", "read"}, "the definition applies when the session's tools are unknown")
+	eq(t, buildChildArgs(&AgentConfig{Name: "bare"}, "", nil), []string{}, "no tools known: no flag")
+}
+
+// The run record carries the captured tools from the launch (extension.go)
+// to the child's argv and prompt (run.go): set before the launch goroutine
+// starts, read after.
+func TestTheRunCarriesTheParentTools(t *testing.T) {
+	run := &runRecord{}
+	run.setParentTools([]string{"bash", "read"})
+	eq(t, run.getParentTools(), []string{"bash", "read"}, "set before the launch, read by it")
+	run.setParentTools(nil)
+	eq(t, run.getParentTools(), []string(nil), "an unreadable set falls back to the definition")
 }
 func fakeRunner(t *testing.T, outputs map[string]string, failOn string) (calls *[][]string) {
 	t.Helper()
