@@ -289,7 +289,10 @@ fn link_dir() -> PathBuf {
                 return xdg.components().collect();
             }
         }
-        return std::env::temp_dir().join(format!("pig-{}", unsafe { libc::getuid() }));
+        // The tail of this cfg block (the windows block is stripped on unix):
+        // an expression, not a `return` — clippy's needless_return on the
+        // linux leg.
+        std::env::temp_dir().join(format!("pig-{}", unsafe { libc::getuid() }))
     }
     #[cfg(windows)]
     {
