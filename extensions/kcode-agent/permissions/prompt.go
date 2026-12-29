@@ -1,8 +1,8 @@
 package permissions
 
 // The Package's permission prompt: one escalation ask, Approve or Deny with
-// an optional reason. The shell extension sends the ask over the event bus
-// (extension.go) because every prompt must originate here — in the session
+// an optional reason. The shell extension sends the ask over the Package's
+// link (extension.go) because every prompt must originate here — in the session
 // that owns the UI — and the shell blocks on the answer, fail-closed.
 
 import (

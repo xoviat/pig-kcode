@@ -1,13 +1,11 @@
-//! Port of `internal/escalation` — the mode ladder, denial-first gating
-//! vocabulary, approval dialogue, and the model-visible markers (byte-stable
-//! wording matters — the model keys off them). Parity with the reference's
-//! `src/escalation.ts`.
+//! Port of `internal/escalation` — the mode ladder, the approval dialogue,
+//! and the model-visible markers (byte-stable wording matters — the model
+//! keys off them). Parity with the reference's `src/escalation.ts`, minus
+//! the denial-first ledger: this build lets the model ask for a wider level
+//! on any call, at any time.
 //!
 //! This build is bash-only (write/edit fencing is owned by a separate
 //! permission-system extension), so the subject vocabulary is just "command".
-//! `internal/ledger` ports alongside in [`ledger`].
-
-pub mod ledger;
 
 use crate::policy::Mode;
 
@@ -107,14 +105,6 @@ pub fn escalation_hint_marker() -> &'static str {
 pub fn applied_marker(mode: Mode) -> String {
     format!(
         "[sandbox: this call ran with a one-shot escalation to {:?}; the approval covered this call only — later calls are confined again]",
-        mode.as_str()
-    )
-}
-
-/// In-place feedback when the denial-first gate dropped the escalation fields.
-pub fn ignored_marker(mode: Mode) -> String {
-    format!(
-        "[sandbox: escalation fields were ignored — no sandbox denial was recorded for this session, so this call ran under {:?} mode. Send escalation fields only when retrying a call that just returned a denial marker.]",
         mode.as_str()
     )
 }
@@ -322,8 +312,6 @@ mod tests {
             applied_marker(Mode::WorkspaceWrite),
             "[sandbox: this call ran with a one-shot escalation to \"workspace-write\"; the approval covered this call only — later calls are confined again]"
         );
-        assert!(ignored_marker(Mode::WorkspaceWrite)
-            .contains("no sandbox denial was recorded for this session"));
         assert!(escalation_hint_marker().starts_with("[sandbox: escalation available"));
         assert_eq!(sanitize_denial_reason("  a \n b  "), "a b");
         assert_eq!(sanitize_denial_reason(""), "");

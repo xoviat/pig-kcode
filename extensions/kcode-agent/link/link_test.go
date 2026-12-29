@@ -4,7 +4,7 @@
 // bind error, so every steer silently became a queued turn. These tests pin the length budget against long ids and
 // deep temp directories, that both ends derive the same path, and that a link failure reaches the caller.
 
-package pi_subagents
+package link
 
 import (
 	"bufio"
@@ -75,7 +75,7 @@ func TestParentLinkPathFitsTheSocketLimit(t *testing.T) {
 			room := linkPathLimit() - len(linkDir) - 1
 			for name, id := range ids {
 				t.Run(name, func(t *testing.T) {
-					path, err := parentLinkPath(id)
+					path, err := Path(id)
 					if room < 1+minLinkHashHex {
 						// deeper than any socket name fits: the failure is explicit, never a blind bind miss
 						if err == nil || !strings.Contains(err.Error(), "too deep") {
@@ -104,18 +104,18 @@ func TestParentLinkPathFitsTheSocketLimit(t *testing.T) {
 // so the two derivations must agree — and different sessions must never share a socket.
 func TestParentLinkPathIsTheSameAtBothEnds(t *testing.T) {
 	id := "0193b2c4-7f11-7a2b-9c3d-8e6f5a4b2c1d"
-	first, err := parentLinkPath(id)
+	first, err := Path(id)
 	if err != nil {
 		t.Fatalf("parentLinkPath: %v", err)
 	}
-	again, err := parentLinkPath(id)
+	again, err := Path(id)
 	if err != nil {
 		t.Fatalf("parentLinkPath: %v", err)
 	}
 	if first != again {
 		t.Fatalf("the two ends derive different paths: %q vs %q", first, again)
 	}
-	other, err := parentLinkPath(id + "-b")
+	other, err := Path(id + "-b")
 	if err != nil {
 		t.Fatalf("parentLinkPath: %v", err)
 	}
@@ -130,18 +130,18 @@ func TestParentLinkPathIsTheSameAtBothEnds(t *testing.T) {
 // TestSessionLinkFailuresAreReported: the bind error used to be dropped at startSessionLink, leaving only the bare
 // "no parent link" long after the fact. Whatever kills the link, the caller hears the reason.
 func TestSessionLinkFailuresAreReported(t *testing.T) {
-	t.Cleanup(closeSessionLink)
+	t.Cleanup(Stop)
 	t.Run("no session id", func(t *testing.T) {
-		startSessionLink("")
-		_, err := sendToChild("child-1", map[string]any{"op": "ping"})
+		Start("")
+		_, err := SendToChild("child-1", map[string]any{"op": "ping"})
 		if err == nil || !strings.Contains(err.Error(), "session id") {
 			t.Fatalf("the link failure never reached the caller: %v", err)
 		}
 	})
 	t.Run("temp too deep", func(t *testing.T) {
 		setTempDir(t, padTemp(t, linkPathLimit()))
-		startSessionLink("sess-1")
-		_, err := sendToChild("child-1", map[string]any{"op": "ping"})
+		Start("sess-1")
+		_, err := SendToChild("child-1", map[string]any{"op": "ping"})
 		if err == nil || !strings.Contains(err.Error(), "too deep") {
 			t.Fatalf("the link failure never reached the caller: %v", err)
 		}
@@ -158,7 +158,7 @@ func TestParentLinkDirVerification(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("XDG_RUNTIME_DIR", rt)
-		p, err := parentLinkPath("sess-xdg")
+		p, err := Path("sess-xdg")
 		if err != nil {
 			t.Fatalf("parentLinkPath: %v", err)
 		}
@@ -205,9 +205,9 @@ func TestParentLinkDirVerification(t *testing.T) {
 // would read as its own, so op closes the connection and forgets it — the child answers "no link to that child" until
 // a later hello replaces it, and no later op reads the desynced stream.
 func TestOpDropsADesyncedChild(t *testing.T) {
-	t.Cleanup(closeSessionLink)
-	startSessionLink("link-desync")
-	path, err := parentLinkPath("link-desync")
+	t.Cleanup(Stop)
+	Start("link-desync")
+	path, err := Path("link-desync")
 	if err != nil {
 		t.Fatalf("parentLinkPath: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestOpDropsADesyncedChild(t *testing.T) {
 	// the first op the registered child answers desyncs the channel, and the caller hears why
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		_, err = sendToChild("child-1", map[string]any{"op": "ping"})
+		_, err = SendToChild("child-1", map[string]any{"op": "ping"})
 		if err != nil && strings.Contains(err.Error(), "malformed") {
 			break
 		}
@@ -242,7 +242,7 @@ func TestOpDropsADesyncedChild(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if _, err := sendToChild("child-1", map[string]any{"op": "ping"}); err == nil || !strings.Contains(err.Error(), "no link to that child") {
+	if _, err := SendToChild("child-1", map[string]any{"op": "ping"}); err == nil || !strings.Contains(err.Error(), "no link to that child") {
 		t.Fatalf("the desynced child was not dropped: %v", err)
 	}
 }
@@ -251,9 +251,9 @@ func TestOpDropsADesyncedChild(t *testing.T) {
 // The child's reply rides the link back to the caller intact, so the parent can gate the completion notification on
 // what the child actually reports.
 func TestOpCarriesTheChildsAnswer(t *testing.T) {
-	t.Cleanup(closeSessionLink)
-	startSessionLink("link-data")
-	path, err := parentLinkPath("link-data")
+	t.Cleanup(Stop)
+	Start("link-data")
+	path, err := Path("link-data")
 	if err != nil {
 		t.Fatalf("parentLinkPath: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestOpCarriesTheChildsAnswer(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	var data any
 	for {
-		data, err = sendToChild("child-1", map[string]any{"op": "bg-tasks"})
+		data, err = SendToChild("child-1", map[string]any{"op": "bg-tasks"})
 		if err == nil {
 			break
 		}
@@ -295,7 +295,9 @@ func TestOpCarriesTheChildsAnswer(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	<-answered
-	if got := childTaskCount(data); got != 2 {
-		t.Errorf("the child's answer: got %d running, want 2 (%v)", got, data)
+	m, _ := data.(map[string]any)
+	running, _ := m["running"].(float64)
+	if int(running) != 2 {
+		t.Errorf("the child's answer: got %v running, want 2 (%v)", running, data)
 	}
 }

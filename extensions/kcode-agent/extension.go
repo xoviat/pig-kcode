@@ -2,7 +2,8 @@
 // provides the functionality of four — pig-pwr (keep the machine awake
 // while a run is active), pig-whoami (the model policy and identity in the
 // appended system prompt), permissions (the sandbox permission modes, the
-// mode published to the Package's shell extension over the event bus and
+// mode published to the Package's shell extension over the Package's
+// link and
 // the escalation prompts, which originate here) and pi-subagents
 // (specialist agents through child pig processes).
 //

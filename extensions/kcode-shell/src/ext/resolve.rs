@@ -1,5 +1,6 @@
 //! Port of `internal/tools/resolve.go` — config plumbing and the
-//! denial-first escalation resolution for the composed `bash` tool.
+//! escalation resolution for the composed `bash` tool (ask for a wider
+//! level on any call: no denial-first gate).
 
 use std::sync::OnceLock;
 
@@ -53,15 +54,14 @@ pub struct ResolvedCall {
     pub mode: Mode,
     /// Approved escalation applied to THIS call.
     pub escalated: bool,
-    /// Denial-first gate dropped the fields.
-    pub ignored_escalation: bool,
 }
 
-/// Resolve denial-first escalation for bash (subject=command): placeholder
-/// normalize → pair validation → effective mode (`/permissions` override > the
-/// mode the agent extension published > config default) → denial-ledger
-/// gate → approval dialogue. Nothing runs when it returns an error
-/// (fail-closed, nothing executed).
+/// Resolve escalation for bash (subject=command): placeholder normalize →
+/// pair validation → effective mode (`/permissions` override > the mode the
+/// agent extension published > config default) → approval dialogue. The
+/// model may ask for a wider level on ANY call, at any time — no prior
+/// denial is required. Nothing runs when it returns an error (fail-closed,
+/// nothing executed).
 pub fn resolve_call(
     ctx: &Context,
     params: &Value,
@@ -83,22 +83,7 @@ pub fn resolve_call(
         return Ok(ResolvedCall {
             mode: effective,
             escalated: false,
-            ignored_escalation: false,
         });
-    }
-
-    // Denial-first hard gate: a strictly wider request needs an unconsumed
-    // real denial of the same subject this session; otherwise the fields are
-    // ignored and the call runs at the current mode.
-    if crate::escalate::is_strictly_wider(effective, &requested) {
-        let session_id = ctx.get_session_id().unwrap_or_default();
-        if !crate::escalate::ledger::consume(&session_id, crate::escalate::ledger::Kind::Command) {
-            return Ok(ResolvedCall {
-                mode: effective,
-                escalated: false,
-                ignored_escalation: true,
-            });
-        }
     }
 
     let req = Request {
@@ -112,7 +97,6 @@ pub fn resolve_call(
     Ok(ResolvedCall {
         mode,
         escalated: mode != effective,
-        ignored_escalation: false,
     })
 }
 
@@ -177,12 +161,9 @@ pub fn strip_escalation_placeholders(params: Value) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
-/// Post-call feedback the model needs: approval covers one call; ignored
-/// fields were dropped by the denial gate.
+/// Post-call feedback the model needs: approval covers one call.
 pub fn escalation_notes(rc: &ResolvedCall) -> String {
-    if rc.ignored_escalation {
-        crate::escalate::ignored_marker(rc.mode)
-    } else if rc.escalated {
+    if rc.escalated {
         crate::escalate::applied_marker(rc.mode)
     } else {
         String::new()

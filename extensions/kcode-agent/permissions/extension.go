@@ -1,19 +1,21 @@
 package permissions
 
-// The permission model's wiring: at session start the configured mode is
-// published to the shell extension and the two endpoints the shell drives
-// are bound; session shutdown releases them. The bus is fire-and-forget —
-// Emit returns no value — so every answer travels as another event, and
-// both sides subscribe before they ask, in their own session_start: however
-// the two starts interleaved, one of the two paths lands.
+// The permission model's wiring: at session start this session's link server is up — idempotently, the subagents
+// part starts the same server with the same session id (link/) — and the two events the shell drives are bound;
+// session shutdown releases them. Everything the two halves of this Package used to trade over pi.events now rides
+// the Package's persistent link: the mode, the escalation asks and their verdicts are events on one connection that
+// is opened once and stays open.
 
 import (
 	"sync"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+
+	"github.com/xoviat/pig-kcode/link"
 )
 
-// The four event-bus channels between the two extensions of this Package.
+// The four link event channels between the two extensions of this Package — the names the bus used, so the payloads
+// and their handling are unchanged; only the transport moved.
 const (
 	// modeChannel (agent → shell): the configured mode, as it changes and
 	// as the answer to a request.
@@ -29,10 +31,10 @@ const (
 	answerChannel = "agent:permission.answer"
 )
 
-// The bus handlers this session bound, unsubscribed at session_shutdown.
+// The link subscriptions this session bound, unsubscribed at session_shutdown.
 var (
-	busMu   sync.Mutex
-	busOffs []func()
+	offMu sync.Mutex
+	offs  []func()
 )
 
 // New returns the standalone permissions extension; pig-kcode's factory
@@ -43,71 +45,67 @@ func New() *sdk.Extension {
 	return e
 }
 
-// Register wires the permission model onto e: session start publishes the
-// mode and binds the endpoints, session shutdown releases them.
+// Register wires the permission model onto e: session start brings the link up and binds the endpoints, session
+// shutdown releases them.
 func Register(e *sdk.Extension) {
 	e.OnEvent(sdk.EventSessionStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		bindBus(ctx)
+		if sid, err := ctx.SessionManager().GetSessionID(); err == nil && sid != "" {
+			_ = link.Start(sid)
+		}
+		bindLink(ctx)
 		publishMode(ctx, "session-start")
 		return nil, nil
 	})
 	e.OnEvent(sdk.EventSessionShutdown, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		releaseBus()
+		releaseLink()
+		link.Stop()
 		return nil, nil
 	})
 }
 
-// publishMode hands the shell the configured mode.
+// publishMode hands the shell the configured mode. With the shell not yet connected the emit fails and the shell's
+// own request (or its next one) picks the mode up instead — the same "one of the two paths lands" the bus had.
 func publishMode(ctx sdk.Context, cause string) {
 	payload := map[string]any{"mode": string(loadMode(ctx)), "cause": cause}
 	if sid, err := ctx.SessionManager().GetSessionID(); err == nil && sid != "" {
 		payload["session"] = sid
 	}
-	_ = ctx.Events().Emit(modeChannel, payload)
+	_ = link.Emit(modeChannel, payload)
 }
 
-// bindBus subscribes the two endpoints the shell drives. A previous
-// session's handlers are released first, so a reload never answers twice.
-func bindBus(ctx sdk.Context) {
-	var offs []func()
-	if off, err := ctx.Events().On(modeRequestChannel, func(sdk.Context, any) error {
+// bindLink binds the two events the shell drives. A previous session's subscriptions are released first, so a
+// reload never answers twice.
+func bindLink(ctx sdk.Context) {
+	var bound []func()
+	bound = append(bound, link.On(modeRequestChannel, func(any) {
 		publishMode(ctx, "request")
-		return nil
-	}); err == nil {
-		offs = append(offs, off)
-	}
-	if off, err := ctx.Events().On(askChannel, func(_ sdk.Context, data any) error {
+	}))
+	bound = append(bound, link.On(askChannel, func(data any) {
 		handleAsk(ctx, data)
-		return nil
-	}); err == nil {
-		offs = append(offs, off)
-	}
-	busMu.Lock()
-	old := busOffs
-	busOffs = offs
-	busMu.Unlock()
+	}))
+	offMu.Lock()
+	old := offs
+	offs = bound
+	offMu.Unlock()
 	for _, o := range old {
 		o()
 	}
 }
 
-// releaseBus unsubscribes both endpoints. The host dropped them with the
-// connection when it has already gone, which the call reports and this
-// ignores.
-func releaseBus() {
-	busMu.Lock()
-	offs := busOffs
-	busOffs = nil
-	busMu.Unlock()
-	for _, o := range offs {
+// releaseLink unsubscribes both endpoints.
+func releaseLink() {
+	offMu.Lock()
+	old := offs
+	offs = nil
+	offMu.Unlock()
+	for _, o := range old {
 		o()
 	}
 }
 
-// handleAsk is the shell's escalation ask: prompt here (prompt.go), where
-// the UI is, and answer on the bus. The id travels both ways so the shell
-// matches the verdict to its waiting ask; an ask with no id cannot be
-// answered and the shell fails closed on its own deadline.
+// handleAsk is the shell's escalation ask: prompt here (prompt.go), where the UI is, and push the verdict back over
+// the link. The id travels both ways so the shell matches the verdict to its waiting ask; an ask with no id cannot
+// be answered and the shell fails closed on its own deadline.
 func handleAsk(ctx sdk.Context, data any) {
 	raw, _ := data.(map[string]any)
 	id, _ := raw["id"].(string)
@@ -120,7 +118,7 @@ func handleAsk(ctx sdk.Context, data any) {
 		title = "Sandbox escalation: allow this command?\n\n" + summary
 	}
 	allow, reason := permissionPrompt(ctx, title)
-	_ = ctx.Events().Emit(answerChannel, map[string]any{
+	_ = link.Emit(answerChannel, map[string]any{
 		"id": id, "allow": allow, "reason": reason,
 	})
 }

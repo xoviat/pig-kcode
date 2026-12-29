@@ -491,8 +491,11 @@ version = "0.5.1"
 dependencies = [
  "getrandom 0.4.3",
  "kcode-shell-core",
+ "libc",
  "pig-sdk",
  "serde_json",
+ "sha2",
+ "uds_windows",
 ]
 
 [[package]]
@@ -505,7 +508,6 @@ dependencies = [
  "mxc-sdk",
  "serde_json",
  "sha2",
- "uds_windows",
  "windows",
 ]
 

@@ -86,7 +86,7 @@ func Register(ext *sdk.Extension) {
 		diag.Logf("armed with %s", engine.Platform())
 		// The kcode-shell busy-watch. Detecting the plugin is the
 		// subscription itself: no status ever arrives (plugin absent, or
-		// too old for the status event bus) leaves this watch inactive and
+		// too old for the status events) leaves this watch inactive and
 		// the agent-run reason alone. Nothing else inspects installs or
 		// versions.
 		watcher.Store(startTaskWatch(ext, ctx, reasons.Load()))

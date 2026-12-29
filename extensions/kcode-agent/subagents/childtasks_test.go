@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xoviat/pig-kcode/link"
 )
 
 // childTaskCount reads the running count out of a `bg-tasks` reply: JSON numbers, hand-written ints, and anything
@@ -44,9 +46,9 @@ func TestBackgroundTasksGateTheWait(t *testing.T) {
 	})
 
 	t.Run("waits through nonzero to zero", func(t *testing.T) {
-		t.Cleanup(closeSessionLink)
-		startSessionLink("gate-child")
-		path, err := parentLinkPath("gate-child")
+		t.Cleanup(link.Stop)
+		link.Start("gate-child")
+		path, err := link.Path("gate-child")
 		if err != nil {
 			t.Fatalf("parentLinkPath: %v", err)
 		}
@@ -83,7 +85,7 @@ func TestBackgroundTasksGateTheWait(t *testing.T) {
 		// the hello registers asynchronously: ask until the child answers, then let the wait drain the count
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			if _, err := sendToChild("child-1", map[string]any{"op": "bg-tasks"}); err == nil {
+			if _, err := link.SendToChild("child-1", map[string]any{"op": "bg-tasks"}); err == nil {
 				break
 			}
 			if time.Now().After(deadline) {

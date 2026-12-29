@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+
+	"github.com/xoviat/pig-kcode/link"
 )
 
 const (
@@ -99,13 +101,13 @@ func Register(e *sdk.Extension) {
 		if sid, err := ctx.SessionManager().GetSessionID(); err == nil {
 			id = sid
 			setParentSessionID(id)
-			startSessionLink(id) // this session's children talk to it over the parent link (link.go)
+			link.Start(id) // this session's children and its shell talk over the Package's link (link/)
 		}
 		if parent := os.Getenv("PIG_PARENT_SESSION"); parent != "" {
 			// this process is a delegated child: serve the parent link's operations on its own session. A steer is not
 			// one of them — a running child is steered over its own RPC channel (rpc.go) — so the link is a generic
 			// channel and any operation it does not know is refused by name.
-			go serveParentLink(parent, parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
+			go link.ServeAsChild(parent, parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
 				switch op {
 				case "bg-tasks":
 					// this session's background tasks (kcode-shell's status snapshot): the parent waits them
@@ -118,7 +120,7 @@ func Register(e *sdk.Extension) {
 		}
 		// kcode-shell's status snapshot for this session (childtasks.go): what a parent's `bg-tasks` query answers
 		// from, in a child, and what seeds a parent's own view.
-		bindBackgroundStatus(ctx)
+		bindBackgroundStatus()
 		setCompletionSender(func(content string, display bool) error {
 			// the original's pi.sendMessage for its completion notifications: triggerTurn wakes the model
 			return ctx.SendMessage(subagentNotifyType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
@@ -138,7 +140,7 @@ func Register(e *sdk.Extension) {
 		fleet.stopAll()
 		setChildSessionDir("")
 		setParentSessionID("")
-		closeSessionLink()
+		link.Stop()
 		setCompletionSender(nil)
 		releaseBackgroundStatus() // the status snapshot dies with the session's bus
 		closeInspectTempFiles()   // the inspect snapshots' blocking handles close, then the copies are removed

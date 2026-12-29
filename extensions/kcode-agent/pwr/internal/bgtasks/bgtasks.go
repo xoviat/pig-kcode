@@ -1,6 +1,7 @@
 // Package bgtasks subscribes to a kcode-shell session's task busy state
-// over the session's shared event bus — the replacement for the plugin's
-// link socket, whose `watch-tasks` operation it deprecated.
+// over the Package's persistent link (link/): the extension adapts that
+// connection to the [Bus] below, so this package — and its tests — never
+// see the transport.
 //
 // Two channels carry everything, both as plain JSON values:
 //
@@ -84,7 +85,7 @@ var ErrStopped = errors.New("subscription attempt stopped")
 
 // ErrNoStatus reports that nothing arrived within [Options.WaitWindow]:
 // the plugin is not installed in this session, or it predates the status
-// event bus. That is the expected answer in a session without
+// link. That is the expected answer in a session without
 // kcode-shell — a subscription that never happens, not a fault.
 var ErrNoStatus = errors.New("no kcode-shell status")
 
@@ -93,9 +94,10 @@ var ErrNoStatus = errors.New("no kcode-shell status")
 // mistaken for an absent plugin.
 var errNoBus = errors.New("no event bus")
 
-// Bus is the slice of the session's event bus this subscription needs. The
-// extension adapts the SDK's bus to it, so this package — and its tests —
-// never import the SDK and can drive a subscription entirely by hand.
+// Bus is the slice of the transport this subscription needs. The
+// extension adapts the Package's link to it, so this package — and its
+// tests — never import the SDK and can drive a subscription entirely by
+// hand.
 type Bus interface {
 	// On subscribes handler to channel and returns an idempotent
 	// unsubscribe function. A failure to register leaves nothing
@@ -200,7 +202,7 @@ func Subscribe(bus Bus, opts Options) (*Watch, error) {
 		case <-wait.C:
 			w.abort()
 			return nil, fmt.Errorf(
-				"%w after %s (the plugin is not installed, or predates the status event bus)",
+				"%w after %s (the plugin is not installed, or predates the status link)",
 				ErrNoStatus, opts.WaitWindow)
 		}
 	}

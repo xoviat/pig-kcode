@@ -1,19 +1,20 @@
-//! The status event bus — how another extension observes this session's
-//! task busy state.
+//! The status events — how the other half of this Package (the agent
+//! extension) observes this session's task busy state.
 //!
-//! `pi.events` is shared with every other realm of the session, so any
-//! extension — node, python, rust, host or child — can listen with no
-//! socket, no protocol version and no parent/child relationship:
+//! Everything rides the Package's persistent link ([`crate::ext::link`]:
+//! this extension is the CLIENT, the session's kcode-agent the SERVER, one
+//! connection kept for the whole session), so both ends hear the events
+//! with no bus, no protocol negotiation and no parent/child relationship:
 //!
 //! ```js
 //! // receive: flips as they happen, plus the status asked for below
-//! pi.events.on('kcode-shell:status', (_ctx, e) => setBusy(e.busy));
+//! link.on('kcode-shell:status', (e) => setBusy(e.busy));
 //! // request: ask for the current status (answered on the same channel)
-//! pi.events.emit('kcode-shell:status.request', {});
+//! link.emit('kcode-shell:status.request', {});
 //! ```
 //!
-//! There are **two endpoints** because the bus is fire-and-forget — `emit`
-//! returns no value, so a request can only be answered *as another event*:
+//! There are **two endpoints** because an emission carries no value — a
+//! request can only be answered *as another event*:
 //!
 //! - **`kcode-shell:status`** (SEND — we emit): a busy/not-busy status as
 //!   it changes, the session's initial status, and the answer to a
@@ -29,33 +30,32 @@
 //!  "cause":"flip"|"request"|"session-start","ts":"<rfc3339>"}
 //! ```
 //!
-//! **The bus never blocks this plugin.** Nothing here runs a host RPC on a
-//! path the plugin owns: [`publish`] hands a reason to ONE emitter thread
-//! (a mutex-guarded *latest-wins* slot — no queue — and a condvar) and
-//! returns, and only that thread calls `events.emit`. So a task's
+//! **The link never blocks this plugin.** Nothing here runs a host RPC on
+//! a path the plugin owns: [`publish`] hands a reason to ONE emitter
+//! thread (a mutex-guarded *latest-wins* slot — no queue — and a condvar)
+//! and returns, and only that thread writes the line. So a task's
 //! start/exit path, `session_start` and the request handler all cost a
 //! couple of lock ops, whatever a foreign listener does. The price of
 //! latest-wins is coalescing: two flips the emitter has not reached yet are
 //! reported as the state they ended at — a status is a state, not a log, so
 //! the newest value is the truthful answer either way.
 //!
-//! Like `dbg::trace`, an emission NEVER fails the caller: a bus error is
-//! traced (`event_bus_emit_failed`) and the job that triggered it is
-//! untouched.
+//! Like `dbg::trace`, an emission NEVER fails the caller: a transport
+//! error is traced (`event_bus_emit_failed`) and the job that triggered it
+//! is untouched.
 //!
-//! **Lifecycle.** `session_start` arms the bus and registers the receive
-//! endpoint; a re-install closes the previous endpoint FIRST (the SDK's
-//! `Subscription` has no `Drop` — a leaked handler would answer every
-//! request twice), and `session_shutdown`'s [`uninstall`] removes every
-//! handler (flip listener + receive endpoint), **drains** the emissions
-//! that are pending or in flight (bounded — see [`uninstall`]), and only
-//! then releases the retained `Context`.
+//! **Lifecycle.** `session_start` arms the emitter and registers the
+//! receive endpoint; a re-install closes the previous endpoint FIRST (a
+//! leaked handler would answer every request twice), and
+//! `session_shutdown`'s [`uninstall`] removes every handler — the flip
+//! listener and the receive endpoint — **drains** the emissions that are
+//! pending or in flight (bounded — see [`uninstall`]), and only then
+//! releases the retained `Context`.
 
-use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use pig_sdk::{Context, Subscription};
+use pig_sdk::Context;
 use serde_json::{json, Value};
 
 use crate::bg::registry::Registry;
@@ -72,6 +72,18 @@ pub const REQUEST_CHANNEL: &str = "kcode-shell:status.request";
 pub const CAUSE_FLIP: &str = "flip";
 pub const CAUSE_REQUEST: &str = "request";
 pub const CAUSE_SESSION_START: &str = "session-start";
+
+/// The cause for a status pushed as soon as the agent link comes up: the
+/// session-start emission may have raced the connect, and a subscriber on
+/// the other side must not stay blind after a (re)connect.
+pub const CAUSE_CONNECT: &str = "connect";
+
+/// Publish one status now that the agent link is connected — the pump
+/// calls this on every (re)connect, nothing more than [`publish`] with the
+/// connect cause.
+pub fn publish_on_connect() {
+    publish(CAUSE_CONNECT);
+}
 
 fn g<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -101,13 +113,13 @@ pub fn current(ctx: &Context, cause: &str) -> Value {
     )
 }
 
-/// Emit the current status on [`STATUS_CHANNEL`]. Never fails the caller —
-/// the trace is the only thing a bus failure costs (same contract as
-/// `dbg::trace`). This is the emitter thread's job; everything else goes
-/// through [`publish`].
+/// Push the current status on [`STATUS_CHANNEL`] over the link. Never
+/// fails the caller — the trace is the only thing a transport failure
+/// costs (same contract as `dbg::trace`). This is the emitter thread's
+/// job; everything else goes through [`publish`].
 pub fn emit(ctx: &Context, cause: &str) {
     let data = current(ctx, cause);
-    let outcome = ctx.events().emit(STATUS_CHANNEL, data.clone());
+    let outcome = crate::ext::link::emit(STATUS_CHANNEL, data.clone());
     let record = match outcome {
         Ok(()) => json!({
             "phase": "event_bus_status", "channel": STATUS_CHANNEL, "cause": cause,
@@ -128,20 +140,22 @@ type Deliver = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 static DELIVER: Mutex<Option<Deliver>> = Mutex::new(None);
 
-/// What the bus wiring needs from a registered receive endpoint: close it.
-/// The SDK's `Subscription` has no `Drop` unsubscribe, so every swap and
-/// `uninstall` must close the previous handler explicitly — a reinstall
-/// that skipped it would leave the old handler registered (and answering
-/// every request) for the rest of the process. Tests drive the same
-/// lifecycle with a counting stand-in, because a real `Subscription`'s
-/// closed state is not observable from this crate.
+/// What the wiring needs from a registered receive endpoint: close it.
+/// Every swap and `uninstall` must close the previous handler explicitly —
+/// a reinstall that skipped it would leave the old handler registered (and
+/// answering every request) for the rest of the process. Tests drive the
+/// same lifecycle with a counting stand-in.
 trait Endpoint: Send + 'static {
     fn close(self: Box<Self>);
 }
 
-impl Endpoint for Subscription {
+/// A link subscription: the unsubscribe closure [`crate::ext::link::on`]
+/// returned, as an endpoint.
+struct LinkEndpoint(Box<dyn FnOnce() + Send>);
+
+impl Endpoint for LinkEndpoint {
     fn close(self: Box<Self>) {
-        (*self).unsubscribe();
+        (self.0)()
     }
 }
 
@@ -300,18 +314,17 @@ pub fn busy_listener() -> crate::bg::status::BusyListener {
     Arc::new(|_busy: bool| publish(CAUSE_FLIP))
 }
 
-/// Register the RECEIVE endpoint: any emit on [`REQUEST_CHANNEL`] is
+/// Register the RECEIVE endpoint: any event on [`REQUEST_CHANNEL`] is
 /// answered with a status on [`STATUS_CHANNEL`] (`cause:"request"`), from
 /// the emitter thread — the handler itself only publishes, so a requester
 /// is never held by another extension's status listener either.
 ///
 /// A requester subscribes to [`STATUS_CHANNEL`] FIRST, then emits the
-/// request — the bus has no return value, the answer is the event it hears
-/// back.
-pub fn on_request_endpoint(ctx: &Context) -> io::Result<Subscription> {
-    ctx.events().on(REQUEST_CHANNEL, |_reply_ctx, _request| {
+/// request — an emission has no return value, the answer is the event it
+/// hears back.
+pub fn on_request_endpoint() -> Box<dyn FnOnce() + Send> {
+    crate::ext::link::on(REQUEST_CHANNEL, |_request| {
         publish(CAUSE_REQUEST);
-        Ok(())
     })
 }
 
@@ -325,15 +338,7 @@ pub fn install(ctx: &Context) {
     let session_ctx = ctx.clone();
     *g(&DELIVER) = Some(Arc::new(move |cause| emit(&session_ctx, cause)));
     start_worker();
-    replace_request_endpoint(|| match on_request_endpoint(ctx) {
-        Ok(sub) => Some(Box::new(sub)),
-        Err(e) => {
-            crate::bg::dbg::trace(json!({
-                "phase": "event_bus_on_failed", "channel": REQUEST_CHANNEL, "err": e.to_string()
-            }));
-            None
-        }
-    });
+    replace_request_endpoint(|| Some(Box::new(LinkEndpoint(on_request_endpoint()))));
     crate::bg::status::set_listener(Some(busy_listener()));
     g(&HAND).armed = true;
     publish(CAUSE_SESSION_START);

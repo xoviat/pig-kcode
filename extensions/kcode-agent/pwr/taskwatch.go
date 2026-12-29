@@ -7,6 +7,7 @@ import (
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
+	"github.com/xoviat/pig-kcode/link"
 	"github.com/xoviat/pig-kcode/pwr/internal/awake"
 	"github.com/xoviat/pig-kcode/pwr/internal/bgtasks"
 	"github.com/xoviat/pig-kcode/pwr/internal/diag"
@@ -25,29 +26,21 @@ type taskWatch struct {
 	once   sync.Once
 }
 
-// bus adapts this session's event bus to the interface internal/bgtasks
+// bus adapts this session's link (link/) to the interface internal/bgtasks
 // subscribes through, so that package and its tests never import the SDK.
 //
-// Every call it makes comes from the subscription's own goroutine, never
-// from inside a handler, so they ride the extension's connection
-// ([sdk.Extension.Events]) rather than the session_start request's
-// ([sdk.Context.Events]): a request-bound call is ordered and cancelled
-// with that request, and session_start has long returned by the time the
-// reader asks for a status.
-type bus struct{ ext *sdk.Extension }
+// Both calls are in-process: On registers a local handler for the events
+// kcode-shell pushes over the persistent connection, Emit pushes one back
+// over it. There is no host RPC and no request lifetime anywhere on this
+// path, so the subscription's own goroutine may call them freely.
+type bus struct{}
 
 func (b bus) On(channel string, handler func(any)) (func(), error) {
-	return b.ext.Events().On(channel, func(_ sdk.Context, data any) error {
-		// The listener must not fail the emitter: a payload this
-		// subscription cannot read is skipped inside, and the error of a
-		// bus handler is reported as this extension's error.
-		handler(data)
-		return nil
-	})
+	return link.On(channel, handler), nil
 }
 
 func (b bus) Emit(channel string, data any) error {
-	return b.ext.Events().Emit(channel, data)
+	return link.Emit(channel, data)
 }
 
 // startTaskWatch subscribes to this session's kcode-shell status and
@@ -110,7 +103,7 @@ func (w *taskWatch) Stop() {
 func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons) {
 	defer close(w.done)
 
-	watch, err := bgtasks.Subscribe(bus{ext}, bgtasks.Options{
+	watch, err := bgtasks.Subscribe(bus{}, bgtasks.Options{
 		Stop: w.stopCh,
 		Logf: diag.Logf,
 	})

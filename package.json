@@ -1,7 +1,7 @@
 {
   "name": "pig-kcode",
   "version": "0.5.0",
-  "description": "One Package, two extensions: the agent extension (Go) combines pig-pwr's keep-awake, pig-whoami's model policy and identity, the sandbox permission modes with their prompts, and pi-subagents' delegation through child pig processes; the shell extension (Rust) runs background bash and PowerShell jobs with an mxc permission sandbox, taking its permission mode from the agent over the event bus.",
+  "description": "One Package, two extensions: the agent extension (Go) combines pig-pwr's keep-awake, pig-whoami's model policy and identity, the sandbox permission modes with their prompts, and pi-subagents' delegation through child pig processes; the shell extension (Rust) runs background bash and PowerShell jobs with an mxc permission sandbox, taking its permission mode from the agent over the Package's persistent link.",
   "keywords": [
     "pig-package",
     "pig-extension",

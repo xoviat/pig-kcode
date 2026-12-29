@@ -292,7 +292,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
         .unwrap_or(crate::bg::DEFAULT_TIMEOUT_MS);
 
     // Foreground timeout cap — checked BEFORE resolve_call so a refused call
-    // consumes nothing (no denial-ledger entry, no spawn, no convergence).
+    // consumes nothing (no spawn, no convergence).
     if let Err(e) = check_foreground_timeout(run_bg, timeout_ms) {
         crate::bg::dbg::trace(json!({
             "phase": "refused", "reason": "foreground_timeout_too_long",
@@ -303,8 +303,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
 
     // `wsl` is a Windows-host feature and only offered where WSL is
     // DETECTED — refused BEFORE resolve_call, like the timeout cap, so a
-    // refused call consumes nothing (no ledger entry, no convergence, no
-    // spawn).
+    // refused call consumes nothing (no convergence, no spawn).
     if wsl && !crate::wsl::detected() {
         crate::bg::dbg::trace(json!({
             "phase": "refused", "reason": "wsl_unsupported", "cwd": cwd
@@ -321,7 +320,6 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     let log_path = crate::bg::registry::log_path_for(&id)
         .to_string_lossy()
         .into_owned();
-    let session_id = ctx.get_session_id().unwrap_or_default(); // ledger writes at classify time
 
     // Bind to the newest epoch and converge synchronously — the wait is part
     // of the command's total duration (background-task composition unchanged:
@@ -417,7 +415,6 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
         log_path,
         timeout_ms,
         &cfg,
-        &session_id,
         &tcid,
         wsl,
     )
@@ -703,7 +700,6 @@ fn run_foreground(
     log_path: String,
     timeout_ms: u64,
     cfg: &Config,
-    session_id: &str,
     tcid: &str,
     wsl: bool,
 ) -> ToolResult {
@@ -830,7 +826,7 @@ fn run_foreground(
         match event {
             Ok(ForegroundEvent::Exit(e)) => {
                 lifecycle::finish_foreground_job(reg, &job, e.clone());
-                outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
+                outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl));
                 break;
             }
             Ok(ForegroundEvent::Pause(reason)) => {
@@ -839,7 +835,7 @@ fn run_foreground(
                 // manufacturing a background completion notification.
                 if let Some(e) = handle.try_wait() {
                     lifecycle::finish_foreground_job(reg, &job, e.clone());
-                    outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
+                    outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl));
                     break;
                 }
                 lifecycle::promote_to_background(reg, tcid, &job, true);
@@ -901,7 +897,6 @@ fn finish_foreground(
     rc: &ResolvedCall,
     e: &crate::bg::Exit,
     log_path: &str,
-    session_id: &str,
     _cfg: &Config,
     wsl: bool,
 ) -> Result<String, String> {
@@ -934,12 +929,10 @@ fn finish_foreground(
                 rc.mode
             ));
         }
-        // Real denial: record it (arms the denial-first gate) + annotate.
+        // Real denial: annotate it. The hint tells the model an escalation
+        // is available — and it may ask for one on ANY call, at any time.
         if crate::classify::denial(Some(code), &output, crate::classify::DENIAL_SIGNATURES) {
             crate::bg::dbg::trace(json!({"phase": "denial", "code": code, "log": log_path}));
-            if !session_id.is_empty() {
-                crate::escalate::ledger::record(session_id, crate::escalate::ledger::Kind::Command);
-            }
             output.push('\n');
             output.push_str(&crate::escalate::denial_marker(rc.mode));
             output.push('\n');

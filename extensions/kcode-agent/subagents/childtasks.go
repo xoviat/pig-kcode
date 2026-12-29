@@ -1,24 +1,24 @@
 package pi_subagents
 
-// A child's background tasks, from the parent's side: the session's status snapshot over kcode-shell's status bus,
-// the `bg-tasks` answer the child gives over the parent link, and the wait that gates the completion notification —
-// the parent only tells the model a subagent is done once the child has settled AND its background tasks are all
-// completed (rpc.go waits this out before the child is stopped).
+// A child's background tasks, from the parent's side: the session's status snapshot, carried over the Package's
+// link (link/), the `bg-tasks` answer the child gives over that same link, and the wait that gates the completion
+// notification — the parent only tells the model a subagent is done once the child has settled AND its background
+// tasks are all completed (rpc.go waits this out before the child is stopped).
 //
-// The snapshot runs in every session this extension loads in, parent and child alike: kcode-shell publishes this
+// The snapshot runs in every session this extension loads in, parent and child alike: kcode-shell pushes this
 // session's task status on `kcode-shell:status` (busy flips, the initial status, answers to a request), and a child
-// answers the parent's `bg-tasks` query from its own. The bus is fire-and-forget, so binding subscribes first and
-// then asks for the current status — whichever session_start runs first, one answer lands.
+// answers the parent's `bg-tasks` query from its own. Both directions are link events, so binding subscribes first
+// and then asks for the current status — whichever session_start runs first, one answer lands.
 
 import (
 	"sync"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	"github.com/xoviat/pig-kcode/link"
 )
 
 const (
-	// bgStatusChannel is where kcode-shell publishes this session's task status.
+	// bgStatusChannel is where kcode-shell pushes this session's task status.
 	bgStatusChannel = "kcode-shell:status"
 	// bgStatusRequest asks kcode-shell for the current status; it answers on bgStatusChannel.
 	bgStatusRequest = "kcode-shell:status.request"
@@ -43,7 +43,7 @@ var (
 // listeners would deliver every flip twice). A bus the host refuses leaves the snapshot unset rather than failing
 // the session — a session whose status can never be heard reports no tasks, which is the truth for a session
 // without kcode-shell.
-func bindBackgroundStatus(ctx sdk.Context) {
+func bindBackgroundStatus() {
 	bgStatusMu.Lock()
 	prev := bgStatusOff
 	bgStatusOff = nil
@@ -51,31 +51,28 @@ func bindBackgroundStatus(ctx sdk.Context) {
 	if prev != nil {
 		prev()
 	}
-	off, err := ctx.Events().On(bgStatusChannel, func(_ sdk.Context, data any) error {
+	off := link.On(bgStatusChannel, func(data any) {
 		m, ok := data.(map[string]any)
 		if !ok {
-			return nil
+			return
 		}
 		if ev, _ := m["event"].(string); ev != "status" {
-			return nil
+			return
 		}
 		running, ok := m["running"].(float64)
 		if !ok {
-			return nil
+			return
 		}
 		bgStatusMu.Lock()
 		bgStatusRunning = int(running)
 		bgStatusMu.Unlock()
-		return nil
 	})
-	if err == nil {
-		bgStatusMu.Lock()
-		bgStatusOff = off
-		bgStatusMu.Unlock()
-	}
+	bgStatusMu.Lock()
+	bgStatusOff = off
+	bgStatusMu.Unlock()
 	// Ask for the current status: the subscription must be in place before the request, so the answer cannot be
 	// missed — the same subscribe-then-ask the pig-pwr hold uses.
-	_ = ctx.Events().Emit(bgStatusRequest, map[string]any{})
+	_ = link.Emit(bgStatusRequest, map[string]any{})
 }
 
 // releaseBackgroundStatus unsubscribes the session's listener and forgets its snapshot.
@@ -134,7 +131,7 @@ func waitForChildBackgroundTasks(sessionID string, done <-chan struct{}) {
 			return
 		default:
 		}
-		data, err := sendToChild(sessionID, map[string]any{"op": "bg-tasks"})
+		data, err := link.SendToChild(sessionID, map[string]any{"op": "bg-tasks"})
 		if err != nil {
 			return // no link to that child: it is gone, or never registered — nothing left to wait for
 		}

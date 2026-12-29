@@ -1,6 +1,6 @@
 //go:build unix
 
-package pi_subagents
+package link
 
 import (
 	"fmt"

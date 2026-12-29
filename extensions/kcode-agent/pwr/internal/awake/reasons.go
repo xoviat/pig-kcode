@@ -14,7 +14,7 @@ const (
 	// ReasonRun is an active agent run: agent_start → agent_settled.
 	ReasonRun Reason = iota
 	// ReasonTasks is kcode-shell reporting at least one running task
-	// (background or foreground), over its status event bus.
+	// (background or foreground), over its status events.
 	ReasonTasks
 )
 

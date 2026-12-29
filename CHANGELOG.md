@@ -27,10 +27,11 @@ reduced to the sandbox's modes, and a slimmer subagents part:
 - **The shell's link is gone.** `core/src/link` and `policy::inherit`
   (parent/child policy mirroring, the ask relay, the local dialog) are
   deleted with them; the shell takes its mode from the agent extension over
-  the event bus (`sandbox.json` remains its default until the first answer
-  and the config for its other settings) and its escalation asks ride the
-  bus to the agent's prompt, failing closed on a missed answer. `/permissions`
-  (the rename of `/sandbox`) still overrides the mode per session.
+  the Package's link (`sandbox.json` remains its default until the first
+  answer and the config for its other settings) and its escalation asks ride
+  the link to the agent's prompt, failing closed on a missed answer.
+  `/permissions` (the rename of `/sandbox`) still overrides the mode per
+  session.
 - **Permission prompts time out, denying by default.** A prompt nobody
   answers gives up after `promptTimeoutSeconds` in `sandbox.json` (default
   120s, capped at 240s so it always answers before the shell's own 300s ask
@@ -66,6 +67,22 @@ reduced to the sandbox's modes, and a slimmer subagents part:
 - **The license is consolidated.** Every xoviat project in the Package —
   pig-kcode, pig-pwr, pig-whoami and pig-bg-tasks — is one author's and is
   credited once; Pigpen's ported portions keep their credit.
+- **The event bus between the two extensions is replaced by the Package's
+  persistent link.** kcode-shell (the client — `uds_windows` over winsock
+  AF_UNIX on Windows, std's UnixStream elsewhere) dials this session's
+  kcode-agent server at the link path both halves derive from the session
+  id alone; the subagent children dial the same server, and every peer
+  keeps one connection open for the session. The mode, the escalation asks
+  and their verdicts, and the task status all ride it as link events,
+  replacing `agent:permission*` and `kcode-shell:status*` over
+  `pi.events` — the link itself moved out of `subagents/` into its own
+  `link` package (path, server, child dialer, data-carrying op replies, and
+  the event tunnel the Go half dispatches).
+- **The model can ask for a greater privilege level at any time.** The
+  denial-first gate is gone: `sandbox_permissions` on a shell command
+  always reaches the approval dialog — no prior denial required — and the
+  ledger module, its record/forget plumbing and the "fields were ignored"
+  feedback are deleted with it.
 - **The two host-dependent tests skip in a sandbox.** The Windows registry
   FFI test probes an `HKCU` create first, and the tree-kill test probes
   `tasklist` first: a host that denies registry writes or hides its process

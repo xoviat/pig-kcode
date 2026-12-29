@@ -22,7 +22,7 @@
 //!   pass-through;
 //! - [`bg`] — job registry, lifecycle and tree-kill handles, output,
 //!   notifications, UI surface;
-//! - [`escalate`] — denial-first escalation ladder and ledger;
+//! - [`escalate`] — the escalation ladder and its model-visible markers;
 //! - [`classify`] — exit/output classification (denials, runner failures);
 //! - [`wsl`] — the `run_in_wsl=true` bash jobs: Windows-side job construction
 //!   (path translation, payload, bootstrap) and the in-WSL runner bin.

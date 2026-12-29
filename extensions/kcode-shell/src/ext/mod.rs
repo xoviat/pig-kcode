@@ -7,6 +7,7 @@
 pub mod bash;
 pub mod commands;
 pub mod events;
+pub mod link;
 pub mod permission;
 pub mod port;
 pub mod resolve;
@@ -181,10 +182,11 @@ pub fn build() -> Extension {
         crate::runner::request::set_helpers_dir(&helpers);
         // The agent extension owns permissions: the mode every spawn runs
         // under and every escalation prompt belong to it, and they travel
-        // over the event bus (permission.rs). Subscribe first, then ask for
-        // the current mode - the agent publishes at its own session_start,
-        // so however the two starts interleaved, exactly one answer lands.
-        crate::ext::permission::install(ctx);
+        // over the Package's link (permission.rs over ext/link.rs). Ask for
+        // the current mode until an answer lands — the agent publishes at
+        // its own session_start and the connect races neither, so however
+        // the starts and the dial interleaved, exactly one answer lands.
+        crate::ext::permission::install();
         // CONVERGENCE: synchronous now — initial epoch = startup policy state
         // (there is no background thread to spawn; only bash binds, and the
         // bind is a `stat` inside the call's duration).
@@ -196,12 +198,17 @@ pub fn build() -> Extension {
             extras: cfg.extra_writable_dirs,
         });
         crate::bg::lifecycle::render_status_pill(reg);
-        // ── The status event bus (send + receive endpoints) ──────────
-        // How another extension observes this session's task busy state:
-        // we emit flips, the session-start status and any requested status
-        // on `kcode-shell:status`, and we listen on
-        // `kcode-shell:status.request` for a request to emit one.
+        // ── The status events over the Package's link ───────────────
+        // How the agent half observes this session's task busy state: we
+        // push flips, the session-start status and any requested status on
+        // `kcode-shell:status`, and we listen on
+        // `kcode-shell:status.request` for a request to push one.
         events::install(ctx);
+        // The link itself: dial this session's kcode-agent and reconnect
+        // for the session's life (the client is idempotent per session
+        // start). Started AFTER the emitter is armed so the connect's own
+        // status lands instead of racing an unarmed publish.
+        crate::ext::link::start(ctx.get_session_id().unwrap_or_default());
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this
         // line is the last thing it wrote and bounds the death window.
@@ -229,19 +236,19 @@ pub fn build() -> Extension {
         for j in running {
             crate::bg::lifecycle::terminate_job_silently(reg, &j, "session_shutdown");
         }
-        if let Ok(id) = ctx.get_session_id() {
-            if !id.is_empty() {
-                crate::escalate::ledger::forget(&id);
-            }
-        }
-        // The permission bridge goes down with the session: its endpoints
-        // are released, the published mode is forgotten, and every ask still
-        // waiting fails closed through its disconnected channel.
+        // The permission bridge goes down with the session: its
+        // subscriptions are released, the published mode is forgotten, and
+        // every ask still waiting fails closed through its disconnected
+        // channel.
         crate::ext::permission::uninstall();
-        // The bus goes down with the session, AFTER the kill loop above so
-        // the final flips (busy → not busy) are still emitted to whoever
-        // is listening.
+        // The emitter goes down AFTER the kill loop above so the final
+        // flips (busy → not busy) are still pushed to whoever is listening,
+        // and AFTER the permission side so nothing writes to a closed
+        // connection.
         events::uninstall();
+        // The link closes last: every subscription above is already
+        // released, so nothing else writes to it.
+        crate::ext::link::stop();
         crate::bg::dbg::trace(serde_json::json!({
             "phase": "ext_session_shutdown_done",
             "session": ctx.get_session_id().unwrap_or_default(),

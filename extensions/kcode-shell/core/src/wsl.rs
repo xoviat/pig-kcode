@@ -793,6 +793,12 @@ unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
 exec "$BIN" "$PAYLOAD"
 "#;
 
+/// Hex-encode bytes (lowercase); was `link::hex_encode`, kept here for the
+/// payload digest after the parent/child link was removed.
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,10 +1268,4 @@ mod tests {
         assert!(err.starts_with("REFUSED"), "{err}");
         assert!(err.contains("Windows Subsystem for Linux"), "{err}");
     }
-}
-
-/// Hex-encode bytes (lowercase); was `link::hex_encode`, kept here for the
-/// payload digest after the parent/child link was removed.
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

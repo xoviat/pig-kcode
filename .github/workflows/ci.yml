@@ -78,6 +78,8 @@ jobs:
           test -f "$stage/Cargo.toml"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -90,6 +92,14 @@ jobs:
 
       - name: build (extension)
         run: cargo build --manifest-path extensions/kcode-shell/Cargo.toml --all-targets
+
+      # Clippy gates both crates on both legs: -D warnings makes every lint
+      # a failure, so a new lint breaks the build instead of shipping.
+      - name: clippy (core)
+        run: cargo clippy --manifest-path extensions/kcode-shell/core/Cargo.toml --all-targets -- -D warnings
+
+      - name: clippy (extension)
+        run: cargo clippy --manifest-path extensions/kcode-shell/Cargo.toml --all-targets -- -D warnings
 
       # The runner ships Git for Windows 2.56.x — the newest *stable*
       # release — so install the release candidate this extension is TESTED

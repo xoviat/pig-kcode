@@ -4,7 +4,7 @@ package permissions
 // modes the Package's shell extension enforces around every spawn. This
 // extension owns them: it reads the configured mode from
 // <config-home>/agent/sandbox.json (the file the shell reads its runner
-// settings from), publishes it on the event bus, and puts the shell's
+// settings from), publishes it over the Package's link, and puts the shell's
 // escalation prompts in front of the user — the prompts originate here, in
 // the session that has the UI.
 

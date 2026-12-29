@@ -1,31 +1,39 @@
 //! The permission bridge to the **agent extension** — the Package's other
 //! half owns the permission mode and the prompts.
 //!
-//! Two directions over `pi.events`, both fire-and-forget (an `emit` returns
-//! no value, so every answer is another event):
+//! Two directions over the Package's persistent link ([`crate::ext::link`],
+//! the client dialing this session's agent server), one connection kept for
+//! the whole session:
 //!
-//! - **mode**: we subscribe `agent:permission` FIRST, then emit
-//!   `agent:permission.request`. The agent answers on `agent:permission`
-//!   (`cause:"request"`), and also publishes at its own `session_start`
-//!   (`cause:"session-start"`) — so however the two session_starts
-//!   interleaved, exactly one answer lands. Until it does (or if the agent
-//!   extension is not loaded at all) this session's own `sandbox.json`
-//!   default applies, exactly as before.
+//! - **mode**: we subscribe `agent:permission` FIRST, then ask for the
+//!   current mode (`agent:permission.request`) — every half second for up
+//!   to half a minute, until an answer lands. The agent answers on
+//!   `agent:permission` (`cause:"request"`), and also publishes at its own
+//!   `session_start` (`cause:"session-start"`) — so however the two
+//!   session_starts and the connect interleaved, exactly one answer lands.
+//!   Until it does (or if the agent extension is not loaded at all) this
+//!   session's own `sandbox.json` default applies, exactly as before.
 //! - **asks**: an escalation emits `agent:permission.ask` with an id and
 //!   blocks on `agent:permission.answer` for the same id. The prompt itself
 //!   originates in the agent extension, where the UI is; no answer by the
 //!   deadline fails closed (`escalate::approve` turns the error into
 //!   "nothing was executed").
+//!
+//! Everything here was written against `pi.events` and only the transport
+//! moved: the channels, the payloads, the ids and the fail-closed rules are
+//! unchanged.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use pig_sdk::{Context, Subscription};
+use pig_sdk::Context;
 use serde_json::{json, Value};
 
 use crate::escalate::Decision;
+use crate::ext::link;
 use crate::policy::Mode;
 
 /// The mode the agent extension publishes here (agent → shell).
@@ -42,12 +50,26 @@ pub const ANSWER_CHANNEL: &str = "agent:permission.answer";
 /// went away mid-ask) denies instead of hanging the call forever.
 const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long the mode request keeps asking (the pig-pwr hold's wait window,
+/// for the same reason): an agent that never answers means no agent, and
+/// the config default is the answer for that session.
+const MODE_REQUEST_WINDOW: Duration = Duration::from_secs(30);
+/// The pause between mode requests while waiting for the first answer.
+const MODE_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The mode the agent extension last published (`None` = not yet).
 static MODE: Mutex<Option<Mode>> = Mutex::new(None);
 /// In-flight asks: id → the verdict channel of the caller blocked on it.
 static WAITERS: Mutex<Option<HashMap<String, mpsc::Sender<Decision>>>> = Mutex::new(None);
-/// The endpoints this extension bound for the newest session.
-static SUBS: Mutex<Option<Vec<Subscription>>> = Mutex::new(None);
+/// The link subscriptions this extension bound for the newest session.
+static SUBS: Mutex<Option<LinkSubs>> = Mutex::new(None);
+
+type LinkSubs = Vec<Box<dyn FnOnce() + Send>>;
+/// The mode-request retry's generation: a new install (or an uninstall)
+/// supersedes the previous retry thread.
+static MODE_REQ_GEN: AtomicU64 = AtomicU64::new(0);
+/// A mode request past its window gives up (checked between retries).
+static MODE_REQUEST_GIVE_UP: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -68,15 +90,14 @@ pub fn effective(config_default: Mode) -> Mode {
     )
 }
 
-/// Wire both endpoints for this session and ask for the current mode:
-/// subscribe first, then request — the agent subscribes and publishes in
-/// its own `session_start`, so either interleaving lands exactly one
-/// answer. A previous session's endpoints are released first, so a reload
-/// never answers twice.
-pub fn install(ctx: &Context) {
+/// Wire both endpoints for this session and start asking for the current
+/// mode: subscribe first, then request — the agent answers on whichever
+/// path lands first. A previous session's subscriptions are released
+/// first, so a reload never answers twice.
+pub fn install() {
     uninstall();
-    let mut subs = Vec::new();
-    match ctx.events().on(MODE_CHANNEL, |_c, data: &Value| {
+    let mut subs: LinkSubs = Vec::new();
+    subs.push(link::on(MODE_CHANNEL, |data| {
         if let Some(parsed) = data
             .get("mode")
             .and_then(Value::as_str)
@@ -84,37 +105,47 @@ pub fn install(ctx: &Context) {
         {
             *lock(&MODE) = Some(parsed);
         }
-        Ok(())
-    }) {
-        Ok(sub) => subs.push(sub),
-        Err(e) => trace_on_failed(MODE_CHANNEL, &e),
-    }
-    match ctx.events().on(ANSWER_CHANNEL, |_c, data: &Value| {
+    }));
+    subs.push(link::on(ANSWER_CHANNEL, |data| {
         answer(data);
-        Ok(())
-    }) {
-        Ok(sub) => subs.push(sub),
-        Err(e) => trace_on_failed(ANSWER_CHANNEL, &e),
-    }
-    if !subs.is_empty() {
-        *lock(&SUBS) = Some(subs);
-    }
-    if let Err(e) = ctx.events().emit(MODE_REQUEST_CHANNEL, json!({})) {
-        trace_emit_failed(MODE_REQUEST_CHANNEL, &e);
-    }
+    }));
+    *lock(&SUBS) = Some(subs);
+
+    // Ask until an answer lands: the connection may still be dialing and
+    // the agent's handlers may still be binding, so one request is not
+    // enough — the retry covers every interleaving, and a shell without
+    // the agent stops at the window with its config default.
+    MODE_REQUEST_GIVE_UP.store(false, Ordering::SeqCst);
+    let my = MODE_REQ_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + MODE_REQUEST_WINDOW;
+        while MODE_REQ_GEN.load(Ordering::SeqCst) == my
+            && !MODE_REQUEST_GIVE_UP.load(Ordering::SeqCst)
+            && bus_mode().is_none()
+            && Instant::now() < deadline
+        {
+            // A failure here is "not connected yet": the next round asks
+            // again, and a success without an answer is retried the same
+            // way (the answer overwrites with the same value).
+            let _ = link::emit(MODE_REQUEST_CHANNEL, json!({}));
+            std::thread::sleep(MODE_REQUEST_INTERVAL);
+        }
+    });
 }
 
-/// Release the endpoints and forget the published mode — the next session
-/// starts from its own config default and re-requests.
+/// Release the subscriptions and forget the published mode — the next
+/// session starts from its own config default and re-asks.
 pub fn uninstall() {
-    *lock(&SUBS) = None;
+    MODE_REQ_GEN.fetch_add(1, Ordering::SeqCst); // supersede the retry thread
+    MODE_REQUEST_GIVE_UP.store(true, Ordering::SeqCst);
+    *lock(&SUBS) = None; // dropping the closures unsubscribes them
     *lock(&MODE) = None;
     if let Some(waiters) = lock(&WAITERS).take() {
         drop(waiters); // every blocked ask sees a disconnected channel and fails closed
     }
 }
 
-/// One escalation ask over the bus: emit it, then block for the verdict.
+/// One escalation ask over the link: emit it, then block for the verdict.
 /// Any transport problem or a missed deadline is an error — `approve`
 /// turns it into "nothing was executed".
 pub fn ask(
@@ -130,7 +161,7 @@ pub fn ask(
         let mut waiters = lock(&WAITERS);
         waiters.get_or_insert_with(HashMap::new).insert(id.clone(), tx);
     }
-    let emit = ctx.events().emit(
+    let emit = link::emit(
         ASK_CHANNEL,
         json!({
             "id": id,
@@ -208,19 +239,13 @@ fn next_ask_id() -> String {
     format!("ask-{:x}-{:08x}", std::process::id(), rand)
 }
 
-// The bus never fails the caller: a subscription or emission error is
-// traced (like every other bus failure in this extension) and the session
-// carries on — the mode falls back to the config default and an ask fails
-// closed through its own emit path.
-fn trace_on_failed(channel: &str, err: &std::io::Error) {
-    crate::bg::dbg::trace(json!({
-        "phase": "permission_bus_on_failed", "channel": channel, "err": err.to_string()
-    }));
-}
-
+// The link never fails the caller: an emission with no connection is
+// traced (like every other transport failure in this extension) and the
+// session carries on — the mode falls back to the config default and an
+// ask fails closed through its own emit path.
 fn trace_emit_failed(channel: &str, err: &std::io::Error) {
     crate::bg::dbg::trace(json!({
-        "phase": "permission_bus_emit_failed", "channel": channel, "err": err.to_string()
+        "phase": "permission_link_emit_failed", "channel": channel, "err": err.to_string()
     }));
 }
 
@@ -233,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bus_mode_beats_the_config_default() {
+    fn the_agent_mode_beats_the_config_default() {
         set_bus_mode(None);
         assert_eq!(effective(Mode::WorkspaceWrite), Mode::WorkspaceWrite, "no answer yet: the config default");
         set_bus_mode(Some(Mode::Readonly));
@@ -268,5 +293,4 @@ mod tests {
         answer(&json!({"allow": true}));
         answer(&json!({"id": "gone", "allow": true}));
     }
-
 }

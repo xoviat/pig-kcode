@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// fakeBus is the event bus a test drives by hand: listeners it pushes to,
+// fakeBus is the bus a test drives by hand: listeners it pushes to,
 // a record of every emit, and a hook that answers a request the way
 // kcode-shell does — from inside the emit, as its emitter thread does.
 type fakeBus struct {

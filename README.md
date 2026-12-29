@@ -11,7 +11,7 @@ repositories — and the Rust `kcode-shell` extension for background jobs
 |---|---|---|
 | [`pwr/`](extensions/kcode-agent/pwr) | Keeps the computer awake while a Pig run is active (or the shell extension still has a task running), and releases the moment Pig goes idle | [xoviat/pig-pwr](https://github.com/xoviat/pig-pwr) 0.3.0 |
 | [`whoami/`](extensions/kcode-agent/whoami) | Keeps only the active tier's `# Model policy` section in the appended system prompt and appends an `# Model identity` section for the running model | [xoviat/pig-whoami](https://github.com/xoviat/pig-whoami) |
-| [`permissions/`](extensions/kcode-agent/permissions) | Owns the Package's permission model: the three sandbox modes read from `sandbox.json`, published to `kcode-shell` over the event bus, and the escalation prompts, which originate here (see [permissions](#permissions)) | The Package's own; it replaced Pigpen's `pi-permission-system` port (0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3), whose rule engine is gone |
+| [`permissions/`](extensions/kcode-agent/permissions) | Owns the Package's permission model: the three sandbox modes read from `sandbox.json`, published to `kcode-shell` over the Package's link, and the escalation prompts, which originate here (see [permissions](#permissions)) | The Package's own; it replaced Pigpen's `pi-permission-system` port (0.1.1, a Go port of `@gotgenes/pi-permission-system` 39.0.3), whose rule engine is gone |
 | [`subagents/`](extensions/kcode-agent/subagents) | Delegate to specialist agents defined in markdown: the `subagent` tool (list/get/status/stop/interrupt/resume/steer — every run a background run through a child `pig --mode rpc` process, in the fleet views) | [Pigpen `components/subagents`](https://github.com/MichaelKinsy/pigpen/tree/main/components/subagents) 0.5.0, a Go port of Nico Bailon's `pi-subagents` |
 
 Each part keeps its own Go package, tests and identity; `extension.go` is the
@@ -83,7 +83,7 @@ Settings, from the effective settings object under the top-level `pig-pwr` key:
 
 Missing or wrongly typed values keep the defaults, so a bad setting cannot
 break a session. The full behavior contract (hold reasons, the kcode-shell
-status-bus busy-watch, the release grace) is documented in the
+status busy-watch, the release grace) is documented in the
 [pig-pwr README](https://github.com/xoviat/pig-pwr#readme), whose history this
 repository carries.
 
@@ -135,15 +135,17 @@ runner settings from): `read-only`, `workspace-write` or
 missing field or an invalid value falls back fail-safe, exactly as the
 shell's own config validation did.
 
-- **The mode travels on the event bus.** This extension publishes it on
-  `agent:permission` at session start and answers
-  `agent:permission.request`; the shell subscribes *then* asks, so however
-  the two session_starts interleaved, exactly one answer lands. The shell's
-  `/permissions` command still overrides the mode per session, on top.
-- **The prompts originate here.** When the shell's sandbox denies a command
-  whose call asks for a wider mode, the shell emits `agent:permission.ask`
-  (an id plus the byte-stable dialog title) and blocks on
-  `agent:permission.answer`. This part shows the dialog — *Approve* or
+- **The mode travels on the Package's link** (`link/`: one AF_UNIX server
+  per session in this extension; kcode-shell is the persistent client, and
+  the subagent children dial the same server). This extension publishes on
+  `agent:permission` and answers `agent:permission.request`; the shell asks
+  until an answer lands, so however the session_starts and the connect
+  interleaved, exactly one answer arrives. The shell's `/permissions`
+  command still overrides the mode per session, on top.
+- **The prompts originate here.** When the model asks for a wider mode on
+  a shell command — any time, on any call — the shell emits
+  `agent:permission.ask` over the link (an id plus the byte-stable dialog
+  title) and blocks on `agent:permission.answer`. This part shows the dialog — *Approve* or
   *Deny* with an optional reason — in the session that has the UI and
   answers with the verdict. **The prompt itself times out**: after
   `promptTimeoutSeconds` in `sandbox.json` (default 120s, capped at 240s so
@@ -199,8 +201,8 @@ and every run is a background run:
   write/read-only wording follows the same effective set;
 - **background tasks** — a completion notice is delivered only once the
   child has settled **and** its background tasks are all done: the parent
-  queries the child over the parent link (`bg-tasks` op, answered from the
-  child's `kcode-shell:status` snapshot) and waits — polling once a second,
+  queries the child over the Package's link (`bg-tasks` op, answered from
+  the child's `kcode-shell:status` snapshot) and waits — polling once a second,
   bounded at 10 minutes — for the count to reach zero. The child's system
   prompt carries the matching contract (kill every background task before
   you complete), so the wait is normally over on the first query; a child
@@ -216,9 +218,10 @@ Thirteen agents ship with the package (the original's `scout`, `worker`,
 child; otherwise the pig running this extension, then a `pig` beside this
 program, then `PATH`. A child may itself delegate only to depth 2
 (`PI_SUBAGENT_MAX_DEPTH`), at most 4 children run at once, and a cancelled
-call (Escape) stops its child. The parent link between a session and its
-children stays for coordination; the event bridge that used to ride it is
-gone.
+call (Escape) stops its child. The Package's link (shared with kcode-shell:
+one server per session, every peer on one persistent connection) stays
+between a session, its children and its shell; the event bridge that used
+to ride it is gone.
 
 ## kcode-shell
 
@@ -234,17 +237,18 @@ and PowerShell jobs for PiG with an optional
 - **Three permission modes**: `read-only`, `workspace-write`, and an explicit
   `danger-full-access` escape hatch. Confined jobs run in the mxc
   ProcessContainer (Windows), Bubblewrap (Linux) or Seatbelt (macOS). The
-  mode comes from the agent extension over the event bus
+  mode comes from the agent extension over the Package's link
   (`agent:permission`, with `sandbox.json` as its default until the first
   answer), `/permissions` overrides it per session, and an escalation ask rides
   `agent:permission.ask` to the agent extension's prompt (see
-  [permissions](#permissions)) — the shell has no dialog and no link of its
-  own any more, and an unanswered ask fails closed.
+  [permissions](#permissions)) — the shell keeps one persistent connection
+  to this session's kcode-agent (its AF_UNIX transport is `uds_windows` on
+  Windows) and an unanswered ask fails closed.
 - **Background-job lifecycle**: timeout or manual backgrounding
   (`run_in_background`, `Ctrl+Shift+B`), completion notifications, hung-task
-  reminders, output logs and whole-tree termination — plus a `pi.events`
-  status channel, which is exactly what the pig-pwr part of this Package
-  subscribes to for its awake-hold.
+  reminders, output logs and whole-tree termination — plus a status channel
+  pushed over the same link, which is exactly what the pig-pwr part of this
+  Package listens to for its awake-hold.
 - Event-driven supervision (exit, output, cancellation, status instead of
   polling loops) and oversized payloads spliced into temporary script files
   at the platform argument limits.
@@ -309,9 +313,12 @@ extensions/kcode-agent/          # the Go extension (identity: kcode-agent)
     taskwatch.go                  #   kcode-shell status subscription + reader
     internal/awake/               #   platform backends + keeper goroutine
     internal/diag/                #   diagnostics -> extension log, never stderr
-    internal/bgtasks/             #   the kcode-shell status-bus client
+    internal/bgtasks/             #   the kcode-shell status client (link events)
   whoami/                         # pig-whoami: policy tier + model identity
-  permissions/                    # the permission model: modes, bus, prompts
+  permissions/                    # the permission model: modes, prompts (link events)
+  link/                           # the Package's persistent link: one AF_UNIX
+                                  #   server per session; the subagent children
+                                  #   AND kcode-shell dial it, one connection each
   subagents/                      # pi-subagents: agents, rpc children
     builtin/                      #   the thirteen shipped agents (markdown)
     tooldefs.json                 #   the subagent tool's action schemas

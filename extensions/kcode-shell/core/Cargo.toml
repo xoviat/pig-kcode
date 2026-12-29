@@ -19,14 +19,12 @@ dunce = "1"
 # E9 pin: exact version, no ranges (already in the tree via mxc-sdk).
 sha2 = "=0.11.1"
 
-# Windows-only: job-object tree kills + CREATE_NO_WINDOW, plus the AF_UNIX
-# link transport (uds_windows). Everything else (incl. mxc-sdk) builds on any
+# Windows-only: job-object tree kills + CREATE_NO_WINDOW. Everything else
+# (incl. mxc-sdk) builds on any
 # platform: on Unix the confined path goes through mxc's native backend
 # (Bubblewrap on Linux, Seatbelt on macOS) and the bare path kills the whole
 # process group via libc.
 [target.'cfg(windows)'.dependencies]
-# E9 pin: exact version, no ranges.
-uds_windows = "=1.2.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
