@@ -259,14 +259,14 @@ func TestDeadlineEndsTheRunWithTheTimeoutText(t *testing.T) {
 	blockingRunner(t)
 	run := fleet.beginRun("single", "scout", "t", "/work")
 	run.setLaunchOptions(150, 0, "")
-	_, st, err := runAgent(nil, "/work", &AgentConfig{Name: "scout"}, "t", "", nil, run)
+	_, st, err := runAgent(nil, "/work", &AgentConfig{Name: "scout"}, "t", "", run)
 	if err == nil || err.Error() != "Subagent timed out after 150ms." {
 		t.Errorf("error: %v", err)
 	}
 	eq(t, st.state, stateFailed, "the step failed")
 	eq(t, run.state(), stateFailed, "the run failed")
 	eq(t, run.didTimeout(), true, "the deadline fired")
-	// a run with no deadline of its own (a chain's step, or a resume the call gave no timeout) arms nothing
+	// a run explicitly created without a deadline arms nothing
 	plain := fleet.beginRun("single", "scout", "t", "/work")
 	plain.setLaunchOptions(0, 0, "")
 	plain.armDeadline()
@@ -283,7 +283,7 @@ func TestAsyncDeadlineCheckpointSteersTheRunningChild(t *testing.T) {
 	run.setLaunchOptions(2_000, 1_000, "") // the steer is due 1s after launch, the deadline 2s after
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := runAgent(nil, "/work", &AgentConfig{Name: "scout"}, "t", "", nil, run)
+		_, _, err := runAgent(nil, "/work", &AgentConfig{Name: "scout"}, "t", "", run)
 		result <- err
 	}()
 	waitState(t, run, stateRunning)
@@ -322,7 +322,7 @@ func TestDeadlineTimersStopWhenTheRunSettles(t *testing.T) {
 	answerRunner(t, "all good")
 	run := fleet.beginRun("single", "scout", "t", "/work")
 	run.setLaunchOptions(60_000, 30_000, "")
-	startAsyncRunOn(run, "/work", &AgentConfig{Name: "scout"}, "t", "", nil)
+	startAsyncRunOn(run, "/work", &AgentConfig{Name: "scout"}, "t", "")
 	waitState(t, run, stateComplete)
 	// the step settles before runAgent returns, and its defer stops the timers a moment later
 	deadline := time.Now().Add(2 * time.Second)
@@ -335,7 +335,7 @@ func TestDeadlineTimersStopWhenTheRunSettles(t *testing.T) {
 	blockingRunner(t)
 	late := fleet.beginRun("single", "scout", "t", "/work")
 	late.setLaunchOptions(120, 0, "")
-	startAsyncRunOn(late, "/work", &AgentConfig{Name: "scout"}, "t", "", nil)
+	startAsyncRunOn(late, "/work", &AgentConfig{Name: "scout"}, "t", "")
 	waitState(t, late, stateFailed)
 	got := waitNotices(t, notices, 2)
 	if !strings.Contains(got[1].content, "Background task failed: **scout**\n\nSubagent timed out after 120ms.") {

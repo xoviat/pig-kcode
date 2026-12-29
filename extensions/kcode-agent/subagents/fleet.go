@@ -53,7 +53,7 @@ type stepRecord struct {
 	output       string // the answer it gave back (live while it runs), remembered for the transcript view
 	err          string
 	exit         int
-	session      string // the child's session file, when it has one (pane children do)
+	session      string // the child's session file, when it has one
 	sessionDir   string // where the child's session file lands when it is pinned (hidden children and continuations)
 	sessionID    string
 	// the completion notification this turn delivers when its run settles (notify.go); empty for a turn a tool call
@@ -114,7 +114,9 @@ type runRecord struct {
 // launch. It runs before startAsyncRunOn spawns the launch goroutine.
 func (r *runRecord) setParentTools(tools []string) {
 	r.ctrlMu.Lock()
-	r.parentTools = tools
+	// Preserve a known empty set as non-nil: it means no tools, not "the
+	// parent tool set could not be read".
+	r.parentTools = append([]string{}, tools...)
 	r.ctrlMu.Unlock()
 }
 
@@ -163,7 +165,7 @@ func (r *runRecord) setSteerer(steerer childSteerer) {
 	r.steerer = steerer
 }
 
-// steerChannel is the running child's steer channel, or nil when no child is running (a pane child, a settled run).
+// steerChannel is the running child's steer channel, or nil when no child is running.
 func (r *runRecord) steerChannel() childSteerer {
 	r.ctrlMu.Lock()
 	defer r.ctrlMu.Unlock()
@@ -190,7 +192,7 @@ func (r *runRecord) isLive() bool {
 }
 
 // resumable is whether the run's session may be continued (the original: a stopped run is not resumable). A run
-// without a pinned session dir/id — a pane child, an in-memory run — has nothing to resume.
+// without a pinned session dir/id — an in-memory run — has nothing to resume.
 func (r *runRecord) resumable() bool {
 	_, dir, id := r.getLaunch()
 	return !r.isLive() && r.state() != stateStopped && dir != "" && id != ""
@@ -1103,8 +1105,8 @@ func statusRunText(r *runRecord) string {
 	} else {
 		lines = append(lines, fmt.Sprintf(`Transcript: subagent({ action: "status", id: "%s", index: 0, view: "transcript" })`, r.id))
 	}
-	// resume continues the launch's pinned session (its guard reads the launch's dir/id, not a step's file): a pane
-	// child's session lives on the step and resume refuses it, so the hint offers only what the action accepts
+	// Resume continues the launch's pinned session; the hint offers only
+	// what the action accepts.
 	_, dir, id := r.getLaunch()
 	if dir != "" && id != "" {
 		if len(r.steps) == 1 {

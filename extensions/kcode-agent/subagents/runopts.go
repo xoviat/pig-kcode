@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -203,10 +204,21 @@ var readOnlyOutputTools = map[string]bool{
 // tools the parent agent has), else the agent definition's own, else nil —
 // unknown, so pig's default set applies (no --tools flag).
 func effectiveTools(a *AgentConfig, parentTools []string) []string {
-	if len(parentTools) > 0 {
+	if parentTools != nil {
 		return parentTools
 	}
 	return a.Tools
+}
+
+// hasBackgroundTaskCapability reports whether this child can start jobs whose
+// completion the parent must await. An unknown effective tool set is treated
+// as capable; an explicitly shell-free set skips the gate entirely.
+func hasBackgroundTaskCapability(a *AgentConfig, parentTools []string) bool {
+	tools := effectiveTools(a, parentTools)
+	if tools == nil {
+		return true
+	}
+	return slices.Contains(tools, "bash") || slices.Contains(tools, "powershell")
 }
 
 // hasOutputWriteCapability is the original's: unknown tools (none declared
@@ -438,7 +450,7 @@ func (r *runRecord) getForkID() string {
 }
 
 // armDeadline starts the run's deadline timer and, with a checkpoint lead, the checkpoint steer that precedes it.
-// One run arms once; a run with no deadline (a chain's step, or a resume whose call passed no timeout) arms nothing.
+// One run arms once; a run explicitly created without a deadline arms nothing.
 func (r *runRecord) armDeadline() {
 	r.ctrlMu.Lock()
 	if r.deadlineArmed || r.timeoutMs <= 0 {

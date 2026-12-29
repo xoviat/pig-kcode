@@ -9,8 +9,7 @@
 //	agent_start       add the run as a hold reason
 //	agent_settled     drop it (runs settle on abort and error too)
 //	status busy=true  add kcode-shell' busy state as a hold reason
-//	status busy=false drop it; a status that never answers a probe drops
-//	                  it too
+//	status busy=false drop it; a shell disconnect drops it too
 //	session_shutdown  stop the subscription, clear every reason, join the
 //	                  owner goroutine
 //

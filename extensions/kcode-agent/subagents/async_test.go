@@ -473,11 +473,11 @@ func TestResumeArmsTheCallDeadline(t *testing.T) {
 	eq(t, []any{next.deadlineArmed, next.timeoutMs}, []any{true, 45_000}, "the alias is the deadline")
 	waitState(t, next, stateComplete)
 
-	// no deadline params → no deadline: the original's resume path applies no launch timeout
+	// no deadline params → the same finite default as a launch, never an unbounded child
 	_, err = actions["resume"].run(sdkContext(), map[string]any{"id": sources[2].id, "message": "bare"})
 	eq(t, err, nil, "resume without a deadline")
 	next = resumedOf(t, sources[2])
-	eq(t, []any{next.deadlineArmed, next.timeoutMs}, []any{false, 0}, "no default deadline")
+	eq(t, []any{next.deadlineArmed, next.timeoutMs}, []any{true, defaultRunTimeoutMs}, "the default deadline")
 	waitState(t, next, stateComplete)
 
 	// task stands in for message (the original's message ?? task)

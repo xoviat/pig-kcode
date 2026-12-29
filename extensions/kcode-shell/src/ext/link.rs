@@ -23,8 +23,8 @@
 //!
 //! Failure is what the old bus was: a shell whose agent is not there (or
 //! not up yet) cannot emit and never receives — the mode falls back to
-//! this session's `sandbox.json` default, an ask fails closed through its
-//! own path, and the pig-pwr hold keeps asking until a status arrives.
+//! this session's `sandbox.json` default and an ask fails closed through
+//! its own path. An outbound event reconnects on demand; nothing polls.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -43,6 +43,9 @@ use uds_windows::UnixStream;
 
 /// One frame's read budget (the engine's link used the same bound).
 const MAX_LINE_BYTES: usize = 256 * 1024;
+/// Bound connection establishment and every socket write. A peer that stops
+/// reading must never wedge a shell tool or its status emitter.
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The Go link's `linkSocketSalt`, byte-identical: both ends hash
 /// `salt + session_id`, so the derivation cannot drift.
@@ -51,17 +54,25 @@ const SALT: &str = "pi-subagents:parent-link:v1\0";
 /// The Go link's `minLinkHashHex`: a shrink may land on `p` + 8 hex chars.
 const MIN_HASHED_HEX: usize = 8;
 
-/// Pause between dial attempts while the agent's listener is not (yet) up.
-const DIAL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// The connection generation: bumped by [`start`] and [`stop`], so a pump
-/// thread from a previous session knows it is superseded and its socket is
-/// not the one to clear or use.
+/// The connection generation: bumped by [`start`] and [`stop`], so a reader
+/// from a previous session knows it is superseded and its socket is not the
+/// one to clear or use.
 static GEN: AtomicU64 = AtomicU64::new(0);
 
-/// The live connection (the writer side; the pump keeps a clone for
-/// reading, so a blocking read never holds the lock a push needs).
-static STREAM: Mutex<Option<Stream>> = Mutex::new(None);
+/// The live connection (the writer side; its reader uses a clone, so a
+/// blocking read never holds the lock a push needs).
+static STREAM: Mutex<Option<Connection>> = Mutex::new(None);
+/// The current generation and session, used for event-driven reconnects when
+/// an outbound event finds the link down.
+static SESSION: Mutex<Option<(u64, String)>> = Mutex::new(None);
+/// Serializes connection establishment without holding the writer lock.
+static CONNECT: Mutex<()> = Mutex::new(());
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+struct Connection {
+    id: u64,
+    stream: Stream,
+}
 
 /// The event handlers this end registered: channel → (id, handler).
 static HANDLERS: Mutex<Option<Handlers>> = Mutex::new(None);
@@ -73,25 +84,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Start the client for this session's agent: a pump thread that connects,
-/// says hello with this session's id and the shell role, then reads events
-/// until the connection dies — and reconnects, for as long as this
-/// generation is the current one. Idempotent per generation: calling it
-/// again supersedes the previous pump (and its socket).
+/// Start the client for this session's agent. Connection loss is not polled:
+/// the next outbound event reconnects on demand.
 pub fn start(session_id: String) {
     let my = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     drop_current();
+    *lock(&SESSION) = None;
     if session_id.is_empty() {
         crate::bg::dbg::trace(json!({"phase": "link_start_without_session"}));
         return;
     }
-    std::thread::spawn(move || pump(session_id, my));
+    *lock(&SESSION) = Some((my, session_id));
+    std::thread::spawn(move || {
+        if let Err(err) = ensure_connected() {
+            crate::bg::dbg::trace(json!({"phase": "link_connect_failed", "err": err.to_string()}));
+        }
+    });
 }
 
-/// Close the connection and supersede the pump: every later emit fails
+/// Close the connection and supersede its reader: every later emit fails
 /// until a new [`start`], and the reader loop leaves on its next line.
 pub fn stop() {
     GEN.fetch_add(1, Ordering::SeqCst);
+    *lock(&SESSION) = None;
     drop_current();
 }
 
@@ -99,7 +114,7 @@ pub fn stop() {
 fn drop_current() {
     let mut g = lock(&STREAM);
     if let Some(s) = g.take() {
-        let _ = s.shutdown();
+        let _ = s.stream.shutdown();
     }
 }
 
@@ -128,18 +143,19 @@ pub fn on(
     })
 }
 
-/// Push one event to the agent. It fails when no connection is up — the
-/// callers treat that exactly as they treated a bus emit with no listener:
-/// the pig-pwr hold keeps asking, the permission publish is retried until
-/// an answer lands, and an ask fails closed.
+/// Push one event to the agent, connecting on demand. If the write fails,
+/// the event is not replayed (an approval request must never be duplicated);
+/// the next event establishes a fresh connection.
 pub fn emit(channel: &str, data: Value) -> io::Result<()> {
+    ensure_connected()?;
     let line = json!({"event": {"channel": channel, "data": data}}).to_string();
     let mut g = lock(&STREAM);
     match g.as_mut() {
-        Some(stream) => {
-            let result = stream.write_line(&line);
+        Some(connection) => {
+            let result = connection.stream.write_line(&line);
             if result.is_err() {
-                *g = None; // a broken socket is gone: the pump's read loop clears it too
+                let _ = connection.stream.shutdown();
+                *g = None;
             }
             result
         }
@@ -150,50 +166,61 @@ pub fn emit(channel: &str, data: Value) -> io::Result<()> {
     }
 }
 
-/// The pump: dial, hello, read — reconnecting until this generation is
-/// superseded. A path that cannot be derived (or a directory that fails
-/// the Go dialer's check) is permanent for the session: traced once, no
-/// retry loop.
-fn pump(session_id: String, my: u64) {
-    let path = match path(&session_id) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::bg::dbg::trace(json!({"phase": "link_path_failed", "err": e}));
-            return;
-        }
-    };
-    if let Err(e) = check_dial_dir(path.parent().unwrap_or(Path::new(""))) {
-        crate::bg::dbg::trace(json!({"phase": "link_dir_refused", "err": e}));
-        return;
+pub fn is_connected() -> bool {
+    lock(&STREAM).is_some()
+}
+
+/// Connect once on startup or on demand from an outbound event. A failed
+/// attempt returns to the caller; no background thread retries it.
+fn ensure_connected() -> io::Result<()> {
+    if is_connected() {
+        return Ok(());
     }
+    let _connect = lock(&CONNECT);
+    if is_connected() {
+        return Ok(());
+    }
+    let Some((my, session_id)) = lock(&SESSION).clone() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the agent link is not started",
+        ));
+    };
+    if GEN.load(Ordering::SeqCst) != my {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the agent link was superseded",
+        ));
+    }
+    let path = path(&session_id).map_err(io::Error::other)?;
+    check_dial_dir(path.parent().unwrap_or(Path::new(""))).map_err(io::Error::other)?;
+    let (main, reader) = connect(&path, &session_id)?;
+    let id = NEXT_CONNECTION.fetch_add(1, Ordering::SeqCst);
+    if GEN.load(Ordering::SeqCst) != my {
+        let _ = main.shutdown();
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the agent link was superseded",
+        ));
+    }
+    *lock(&STREAM) = Some(Connection { id, stream: main });
+    std::thread::spawn(move || read_connection(reader, my, id));
+    // Connection establishment is the event that restores both snapshots.
+    crate::ext::events::publish_on_connect();
+    crate::ext::permission::request_mode();
+    Ok(())
+}
+
+fn read_connection(mut reader: Stream, my: u64, id: u64) {
     while GEN.load(Ordering::SeqCst) == my {
-        if let Ok((main, mut reader)) = connect(&path, &session_id) {
-            {
-                if GEN.load(Ordering::SeqCst) != my {
-                    let _ = main.shutdown();
-                    return;
-                }
-                *lock(&STREAM) = Some(main);
-                // The agent is reachable now: publish the status we owe it
-                // (the session-start emission may have raced the connect).
-                crate::ext::events::publish_on_connect();
-                loop {
-                    if GEN.load(Ordering::SeqCst) != my {
-                        break;
-                    }
-                    match reader.read_line() {
-                        Ok(line) => dispatch(&line),
-                        Err(_) => break, // the agent went away (or we were superseded): reconnect
-                    }
-                }
-                if GEN.load(Ordering::SeqCst) == my {
-                    *lock(&STREAM) = None;
-                }
-            }
+        match reader.read_line() {
+            Ok(line) => dispatch(&line),
+            Err(_) => break,
         }
-        // The agent's listener may still be starting: a short pause
-        // between dial rounds (a refused connect is instant).
-        std::thread::sleep(DIAL_INTERVAL);
+    }
+    let mut current = lock(&STREAM);
+    if current.as_ref().is_some_and(|held| held.id == id) {
+        *current = None;
     }
 }
 
@@ -201,10 +228,24 @@ fn pump(session_id: String, my: u64) {
 /// shell role, which is what makes the server's Emit target this
 /// connection.
 fn connect(path: &Path, session_id: &str) -> io::Result<(Stream, Stream)> {
-    let mut main = Stream::connect(path)?;
-    main.write_line(
-        &json!({"hello": {"session": session_id, "role": "shell"}}).to_string(),
-    )?;
+    // UnixStream has no connect_timeout. Keep the attempt off the caller's
+    // thread and drop a late stream if the deadline wins.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let address = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(Stream::connect(&address));
+    });
+    let mut main = match rx.recv_timeout(IO_TIMEOUT) {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the agent link did not connect within 3s",
+            ));
+        }
+    };
+    main.inner.set_write_timeout(Some(IO_TIMEOUT))?;
+    main.write_line(&json!({"hello": {"session": session_id, "role": "shell"}}).to_string())?;
     let reader = main.try_clone()?;
     Ok((main, reader))
 }
@@ -303,7 +344,8 @@ fn link_dir() -> PathBuf {
 /// The platform's usable AF_UNIX socket pathname (the Go link's
 /// `linkPathLimit`): 103 on macOS, 107 on Linux and Windows.
 fn path_limit() -> usize {
-    if cfg!(target_os = "macos") {  // Go says "darwin"; Rust says "macos" — same platform, the 103-byte sun_path
+    if cfg!(target_os = "macos") {
+        // Go says "darwin"; Rust says "macos" — same platform, the 103-byte sun_path
         103
     } else {
         107
@@ -325,12 +367,16 @@ fn check_dial_dir(dir: &Path) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let perm = meta.mode() & 0o777;
         if perm & 0o077 != 0 {
-            return Err(format!("parent link directory has unsafe mode {perm:04o} (want 0700)"));
+            return Err(format!(
+                "parent link directory has unsafe mode {perm:04o} (want 0700)"
+            ));
         }
         let uid = meta.uid();
         let me = unsafe { libc::getuid() };
         if uid != me {
-            return Err(format!("parent link directory is owned by uid {uid}, want {me}"));
+            return Err(format!(
+                "parent link directory is owned by uid {uid}, want {me}"
+            ));
         }
         Ok(())
     }
@@ -357,7 +403,7 @@ impl Stream {
         })
     }
 
-    /// Clone the socket for the pump's reader: the writer stays in
+    /// Clone the socket for the reader: the writer stays in
     /// `STREAM`, the pending-frame buffer belongs to whoever reads.
     fn try_clone(&self) -> io::Result<Stream> {
         self.inner.try_clone().map(|inner| Stream {
@@ -391,7 +437,10 @@ impl Stream {
                 break;
             }
             if buf.len() > MAX_LINE_BYTES {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "link frame too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "link frame too large",
+                ));
             }
             let n = self.inner.read(&mut chunk)?;
             if n == 0 {
@@ -431,7 +480,11 @@ mod tests {
         let hash = sha_hex(&format!("{SALT}{sid}"));
         // Go: name := "p" + hash[:16] + ".sock", under the same directory.
         let want = dir.join(format!("p{}.sock", &hash[..16]));
-        assert_eq!(path(sid).expect("derives"), want, "the Go link and this port must agree");
+        assert_eq!(
+            path(sid).expect("derives"),
+            want,
+            "the Go link and this port must agree"
+        );
         // A different session id is a different socket.
         assert_ne!(path(&format!("{sid}-b")).expect("derives"), want);
         // No session id, no path — the same refusal the Go side gives.

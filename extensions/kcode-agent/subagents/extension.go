@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -80,9 +79,6 @@ func Register(e *sdk.Extension) {
 	e.MessageRenderer(subagentNotifyType, notifyRenderer)
 
 	e.OnEvent(sdk.EventSessionStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// The original asks git for the repository root while it starts (recovery of its worktrees); the port probes the
-		// same way and has no worktrees to recover.
-		_, _ = ctx.Exec("git", []string{"-C", ctx.Cwd(), "rev-parse", "--show-toplevel"})
 		_ = ctx.SetWidget(asyncWidget, nil)
 		// the async agents view: the registry's runs as the `subagent-async` widget rows, live while children run
 		dir := ""
@@ -103,9 +99,11 @@ func Register(e *sdk.Extension) {
 			go link.ServeAsChild(parent, parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
 				switch op {
 				case "bg-tasks":
-					// this session's background tasks (kcode-shell's status snapshot): the parent waits them
-					// out over the link before it delivers the completion notification (childtasks.go).
 					return map[string]any{"running": backgroundTaskCount()}, nil
+				case "bg-tasks-wait":
+					// One operation waits on this session's shell status events;
+					// the parent does not poll for completion.
+					return waitForBackgroundTasks(childTasksWait), nil
 				default:
 					return nil, fmt.Errorf("unknown link operation %q", op)
 				}
@@ -307,7 +305,7 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	// Every run is a background run: the child detaches, the call returns the
 	// async receipt, and the completion arrives as a notification that wakes
 	// this session (async.go). A foreground run is not supported.
-	startAsyncRunOn(run, cwd, a, task, model, paneHostFor(ctx, defaults))
+	startAsyncRunOn(run, cwd, a, task, model)
 	details := map[string]any{"mode": "single", "results": []any{}, "asyncId": run.id}
 	if includeProgress {
 		details["progress"] = []any{detachedProgressRecord(a, task, model)}
@@ -326,17 +324,4 @@ func includeProgressParam(params map[string]any) (bool, string) {
 		return b, ""
 	}
 	return false, "includeProgress must be a boolean when provided."
-}
-
-// paneHostFor is the pane runner for this session, or nil when children run hidden (the settings, the terminal's
-// environment, the platform). An in-memory parent session has no directory, so the runner uses a temporary one.
-func paneHostFor(ctx sdk.Context, s subagentSettings) paneRunner {
-	if !panesEnabled(s, os.Getenv, runtime.GOOS) {
-		return nil
-	}
-	dir := ""
-	if f, err := ctx.GetSessionFile(); err == nil && f != nil {
-		dir, _ = ctx.SessionManager().GetSessionDir()
-	}
-	return &paneHost{socket: os.Getenv("HC_TERMINAL_SOCKET"), parent: os.Getenv("HC_TERMINAL_ID"), sessionDir: dir, notify: ctx.Notify}
 }

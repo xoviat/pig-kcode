@@ -58,7 +58,7 @@ func waitForRunsToSettle() {
 // detached run to finish before reading the requests it recorded.
 var WaitForRunsToSettle = waitForRunsToSettle
 
-// ToolParamNames are the parameters of the subagent tool's schema (the original's), and OriginalCommands its commands.
+// ToolParamNames are the implemented parameters of the subagent tool's schema.
 func ToolParamNames() []string {
 	props, _ := toolDefs()[subagentName].Parameters["properties"].(map[string]any)
 	var names []string
@@ -86,16 +86,3 @@ var (
 	ParentSessionIDForTest    = parentSessionIDFor
 	SetParentSessionIDForTest = setParentSessionID
 )
-
-// StartPaneFake is a scripted herdr-core whose parent terminal is "t1"; it returns its socket and a counter of the calls
-// it got for a method.
-func StartPaneFake(t *testing.T, answer string) (string, func(method string) int) {
-	s, calls, _ := StartPaneFakeParams(t, answer)
-	return s, calls
-}
-
-// StartPaneFakeParams is StartPaneFake that also returns the params of every call to a method.
-func StartPaneFakeParams(t *testing.T, answer string) (string, func(method string) int, func(method string) []map[string]any) {
-	r := newPaneRig(t, bothLabels, []string{"idle/0", "working/0", "blocked/1", "blocked/1", "working/1", "done/2"}, answer)
-	return r.fake.socket, func(m string) int { return len(r.fake.calls(m)) }, r.fake.calls
-}

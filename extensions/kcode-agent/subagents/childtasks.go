@@ -1,14 +1,10 @@
 package pi_subagents
 
-// A child's background tasks, from the parent's side: the session's status snapshot, carried over the Package's
-// link (link/), the `bg-tasks` answer the child gives over that same link, and the wait that gates the completion
-// notification — the parent only tells the model a subagent is done once the child has settled AND its background
-// tasks are all completed (rpc.go waits this out before the child is stopped).
-//
-// The snapshot runs in every session this extension loads in, parent and child alike: kcode-shell pushes this
-// session's task status on `kcode-shell:status` (busy flips, the initial status, answers to a request), and a child
-// answers the parent's `bg-tasks` query from its own. Both directions are link events, so binding subscribes first
-// and then asks for the current status — whichever session_start runs first, one answer lands.
+// A child's background tasks, observed through the Package's link. The
+// parent's completion gate is one long-lived operation: the child subscribes
+// to its shell's status events and replies when the running count reaches
+// zero. There is no status polling loop. Both ends retain deadlines, and
+// cancelling the run closes the operation connection to wake the wait.
 
 import (
 	"sync"
@@ -18,38 +14,44 @@ import (
 )
 
 const (
-	// bgStatusChannel is where kcode-shell pushes this session's task status.
-	bgStatusChannel = "kcode-shell:status"
-	// bgStatusRequest asks kcode-shell for the current status; it answers on bgStatusChannel.
-	bgStatusRequest = "kcode-shell:status.request"
+	bgStatusChannel          = "kcode-shell:status"
+	bgStatusRequest          = "kcode-shell:status.request"
+	childTasksTransportLimit = 3 * time.Second
 )
 
-// The poll cadence and the bound on the wait. The child's own system prompt tells it to kill its background tasks
-// before it completes (run.go's childCompletionContract), so the wait is normally over on the first query; the cap
-// keeps a task nobody ever kills from holding the parent's notification forever.
-var (
-	childTasksPoll = time.Second
-	childTasksWait = 10 * time.Minute
-)
+// childTasksWait bounds the event-driven completion gate. The operation's
+// network deadline includes a small amount of transport headroom.
+var childTasksWait = 10 * time.Minute
 
 var (
-	bgStatusMu      sync.Mutex
-	bgStatusOff     func() // this session's subscription, released at shutdown
-	bgStatusRunning = -1   // this session's running task count; -1: nothing heard yet
+	bgStatusMu            sync.Mutex
+	bgStatusOff           func()
+	bgStatusDisconnectOff func()
+	bgStatusRunning       = -1 // -1 means subscribed but no shell status has arrived
+	bgStatusActive        bool
+	bgStatusChanged       = make(chan struct{})
 )
 
-// bindBackgroundStatus subscribes this session to kcode-shell's status and asks for the current one, releasing a
-// previous subscription first (session_start can run again in one process without a shutdown between, and two
-// listeners would deliver every flip twice). A bus the host refuses leaves the snapshot unset rather than failing
-// the session — a session whose status can never be heard reports no tasks, which is the truth for a session
-// without kcode-shell.
+// signalBackgroundStatusLocked broadcasts one status transition by closing
+// the current generation's channel. Waiters never need to wake periodically.
+func signalBackgroundStatusLocked() {
+	close(bgStatusChanged)
+	bgStatusChanged = make(chan struct{})
+}
+
 func bindBackgroundStatus() {
 	bgStatusMu.Lock()
-	prev := bgStatusOff
-	bgStatusOff = nil
+	prev, prevDisconnect := bgStatusOff, bgStatusDisconnectOff
+	bgStatusOff, bgStatusDisconnectOff = nil, nil
+	bgStatusRunning = -1
+	bgStatusActive = true
+	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 	if prev != nil {
 		prev()
+	}
+	if prevDisconnect != nil {
+		prevDisconnect()
 	}
 	off := link.On(bgStatusChannel, func(data any) {
 		m, ok := data.(map[string]any)
@@ -60,88 +62,96 @@ func bindBackgroundStatus() {
 			return
 		}
 		running, ok := m["running"].(float64)
-		if !ok {
+		if !ok || running < 0 {
 			return
 		}
 		bgStatusMu.Lock()
 		bgStatusRunning = int(running)
+		bgStatusActive = true
+		signalBackgroundStatusLocked()
 		bgStatusMu.Unlock()
 	})
+	disconnect := link.On(link.ShellDisconnectedChannel, func(any) {
+		markBackgroundDisconnected()
+	})
 	bgStatusMu.Lock()
-	bgStatusOff = off
+	bgStatusOff, bgStatusDisconnectOff = off, disconnect
 	bgStatusMu.Unlock()
-	// Ask for the current status: the subscription must be in place before the request, so the answer cannot be
-	// missed — the same subscribe-then-ask the pig-pwr hold uses.
+	// Subscribe first, then make one snapshot request. Later updates are
+	// pushed by kcode-shell as task state changes.
 	_ = link.Emit(bgStatusRequest, map[string]any{})
 }
 
-// releaseBackgroundStatus unsubscribes the session's listener and forgets its snapshot.
+func markBackgroundDisconnected() {
+	bgStatusMu.Lock()
+	bgStatusRunning = -1
+	bgStatusActive = false
+	signalBackgroundStatusLocked()
+	bgStatusMu.Unlock()
+}
+
 func releaseBackgroundStatus() {
 	bgStatusMu.Lock()
-	off := bgStatusOff
-	bgStatusOff = nil
-	bgStatusRunning = -1
+	off, disconnect := bgStatusOff, bgStatusDisconnectOff
+	bgStatusOff, bgStatusDisconnectOff = nil, nil
+	bgStatusRunning = 0
+	bgStatusActive = false
+	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 	if off != nil {
 		off()
 	}
+	if disconnect != nil {
+		disconnect()
+	}
 }
 
-// backgroundTaskCount is this session's running background-task count: 0 when nothing was ever heard — a session
-// without kcode-shell has no background tasks, and a status that has not arrived yet has none running either (the
-// seed request fills it in long before any query can arrive).
+// backgroundTaskCount returns -1 while the shell's first status is still
+// unknown. Unknown is deliberately not zero: a fast child must not turn a
+// missing status into permission to report completion.
 func backgroundTaskCount() int {
 	bgStatusMu.Lock()
 	defer bgStatusMu.Unlock()
-	if bgStatusRunning < 0 {
-		return 0
-	}
 	return bgStatusRunning
 }
 
-// childTaskCount reads the running count out of a `bg-tasks` reply: anything that does not name one counts as no
-// tasks, so a reply the parent cannot parse never holds the notification.
-func childTaskCount(data any) int {
-	m, ok := data.(map[string]any)
-	if !ok {
-		return 0
-	}
-	switch v := m["running"].(type) {
-	case float64: // encoding/json's number
-		return int(v)
-	case int: // a hand-written reply (the link's own tests)
-		return v
-	default: // missing, null, or some other shape
-		return 0
+// waitForBackgroundTasks serves the child's side of the completion gate. It
+// requests one fresh snapshot, then sleeps on status events until no tasks
+// remain, the session shuts down, or the timeout expires.
+func waitForBackgroundTasks(timeout time.Duration) map[string]any {
+	_ = link.Emit(bgStatusRequest, map[string]any{})
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		bgStatusMu.Lock()
+		running, active, changed := bgStatusRunning, bgStatusActive, bgStatusChanged
+		bgStatusMu.Unlock()
+		if !active || running == 0 {
+			return map[string]any{"running": max(running, 0), "known": running >= 0}
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return map[string]any{"running": max(running, 0), "known": running >= 0, "timedOut": true}
+		}
 	}
 }
 
-// waitForChildBackgroundTasks holds the caller until the named child reports no running background tasks. It returns
-// at once when the child cannot be reached (it is gone — a dead child's tasks died with it and are not its to
-// finish), when done closes (the run was stopped), or when the cap passes; a session that never pinned a child has
-// nothing to query.
+// waitForChildBackgroundTasks sends one wait operation and returns on its
+// reply, cancellation, or deadline. An unreachable child is already unable
+// to report work; RPC shutdown then terminates the child and its job tree.
 func waitForChildBackgroundTasks(sessionID string, done <-chan struct{}) {
 	if sessionID == "" {
 		return
 	}
-	deadline := time.Now().Add(childTasksWait)
-	for time.Now().Before(deadline) {
-		select {
-		case <-done:
-			return
-		default:
-		}
-		data, err := link.SendToChild(sessionID, map[string]any{"op": "bg-tasks"})
-		if err != nil {
-			return // no link to that child: it is gone, or never registered — nothing left to wait for
-		}
-		if childTaskCount(data) == 0 {
-			return
-		}
-		select {
-		case <-time.After(childTasksPoll):
-		case <-done:
-			return
-		}
+	answered := make(chan error, 1)
+	go func() {
+		_, err := link.SendToChildWithTimeout(sessionID, map[string]any{"op": "bg-tasks-wait"}, childTasksWait+childTasksTransportLimit)
+		answered <- err
+	}()
+	select {
+	case <-answered:
+	case <-done:
+		link.CancelChild(sessionID)
 	}
 }

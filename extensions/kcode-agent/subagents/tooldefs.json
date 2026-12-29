@@ -1,734 +1,109 @@
 {
- "subagent": {
-  "description": "Delegate one child with {agent, task?}; omit action for execution, or name a management/control action (list, get, status, stop, interrupt, resume, steer). Every run is a background run: the call returns `Async: <agent> [<id>]` at once and the completion arrives as a notification that wakes this session — return control; no sleep, no poll, no waiting merely for a wake.\n\nModel: a run spawns one of two tiers. model:\"reasoning\" spawns the reasoning model configured in the pig-whoami config (reasoningModel); model:\"default\" — the default — spawns pig's own default model. No other model can be named. thinking (off/minimal/low/medium/high/xhigh/max) overrides the agent's thinking for this run.\n\nSAFETY-CRITICAL SUBAGENT GUIDANCE:\n• Direct parent execution is the default. Invoke subagents only when delegation is authorized by the operator's current request or applicable user/project instructions; task size, complexity, risk, tool-call count, or recipe fit do not independently authorize delegation.\n• First call {action:\"list\",capabilities:true}: executable, non-disabled agents only.\n• Child launch, prompt runtime, extension load or child tooling failure is an infrastructure blocker. Stop; report the exact failure and the run's status and cwd; never silently switch to an interactive shell or a foreground/external mode.\n• Consume results at dependency barriers; an async completion wakes this session natively.\n• Ordinary child subagents are not orchestrators; keep one writer per cwd and isolate concurrent writers. Use fresh-context read-only reviewers when independent review was requested, then parent synthesis/fixes. Oracle/advisor unknowns use supervisor dialogue; one-shot only when requested.\n• Bind durable output in the agent's `output` frontmatter, not task filename prose; return the actual output path, evidence and residual risks.\n• Resume only resumable runs: inspect with {action:\"status\",id}; a follow-up resumes with {action:\"resume\",id,message} and reuses the persisted child model — resume does not accept a model override.\n• Inspect the detached run's asyncId/asyncDir with {action:\"status\"}; control it with interrupt/stop/resume/steer.",
-  "parameters": {
-   "properties": {
-    "acceptance": {
-     "anyOf": [
-      {
-       "enum": [
-        "auto",
-        "attested",
-        "checked"
-       ],
-       "type": "string"
-      },
-      {
-       "deprecated": true,
-       "enum": [
-        "reviewed"
-       ],
-       "type": "string"
-      },
-      {
-       "pattern": "^\\s*\\{",
-       "type": "string"
-      },
-      {
-       "type": "boolean"
-      },
-      {
-       "additionalProperties": true,
-       "type": "object"
-      }
-     ],
-     "description": "Evidence policy; omit for read-only/review. false disables; true invalid. Prefer object; see guide tool-reference for levels, evidence and review.required."
-    },
-    "action": {
-     "description": "Management/control only; omit for execution. validate accepts either script input. Discover actions with guide topic tool-reference.",
-     "minLength": 1,
-     "type": "string"
-    },
-    "additional": {
-     "description": "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap.",
-     "minimum": 1,
-     "type": "integer"
-    },
-    "agent": {
-     "description": "One-child agent or management target.",
-     "type": "string"
-    },
-    "agentContract": {
-     "additionalProperties": false,
-     "description": "Compatibility behavior. Omit for the default behavior.",
-     "properties": {
-      "version": {
-       "maximum": 1,
-       "minimum": 1,
-       "type": "integer"
-      }
-     },
-     "required": [
-      "version"
-     ],
-     "type": "object"
-    },
-    "agentScope": {
-     "description": "user/project/both (default); project wins collisions.",
-     "type": "string"
-    },
-    "args": {
-     "additionalProperties": true,
-     "description": "Bounded plain-JSON args for named, inline, or file-backed workflows; raw-script args are exposed deeply frozen and persisted, so do not include secrets.",
-     "maxProperties": 16,
-     "type": "object"
-    },
-    "artifacts": {
-     "description": "Debug artifacts; default true.",
-     "type": "boolean"
-    },
-    "at": {
-     "description": "schedule.create: delay (+10m) or zoned ISO timestamp.",
-     "type": "string"
-    },
-    "baseRef": {
-     "type": "string"
-    },
-    "capabilities": {
-     "description": "list: compact capability rows/details without system prompts.",
-     "type": "boolean"
-    },
-    "catchUp": {
-     "description": "Missed schedule occurrences; default latest.",
-     "enum": [
-      "none",
-      "latest"
-     ],
-     "type": "string"
-    },
-    "chatProgress": {
-     "description": "auto: live card only for watched foreground in same Git repository. live-card requires same-repo async:false; async: omit or auto/off.",
-     "enum": [
-      "auto",
-      "off",
-      "live-card"
-     ],
-     "type": "string"
-    },
-    "checkpointBeforeDeadlineMs": {
-     "description": "Single-agent runs only: the runner requests that the child checkpoint and stop this many ms before the run deadline (best-effort; the deadline kill still applies).",
-     "maximum": 2147483647,
-     "minimum": 1,
-     "type": "integer"
-    },
-    "childId": {
-     "description": "Child-scoped stop identity.",
-     "maxLength": 256,
-     "minLength": 1,
-     "type": "string"
-    },
-    "config": {
-     "anyOf": [
-      {
-       "additionalProperties": true,
-       "type": "object"
-      },
-      {
-       "type": "string"
-      }
-     ],
-     "description": "create/update agent config; object or JSON string."
-    },
-    "context": {
-     "description": "fresh/fork overrides every child; profile requires agent's declared defaultContext, ignoring config. Omitted: defaultSubagentContext wins over each agent defaultContext; implicit fork needs persisted parent + leaf, else fresh. forkContext may prune forks before spawn.",
-     "enum": [
-      "fresh",
-      "fork",
-      "profile"
-     ],
-     "type": "string"
-    },
-    "control": {
-     "properties": {
-      "activeNoticeAfterMs": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "activeNoticeAfterTokens": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "activeNoticeAfterTurns": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "enabled": {
-       "type": "boolean"
-      },
-      "failedToolAttemptsBeforeAttention": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "needsAttentionAfterMs": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "notifyChannels": {
-       "items": {
-        "enum": [
-         "event",
-         "async",
-         "intercom"
-        ],
-        "type": "string"
-       },
-       "type": "array"
-      },
-      "notifyOn": {
-       "items": {
-        "enum": [
-         "active_long_running",
-         "needs_attention"
-        ],
-        "type": "string"
-       },
-       "type": "array"
-      }
-     },
-     "type": "object"
-    },
-    "cwd": {
-     "description": "Execution/project-pane directory.",
-     "type": "string"
-    },
-    "dir": {
-     "description": "Async directory for status/control.",
-     "type": "string"
-    },
-    "every": {
-     "description": "schedule.create interval, e.g. 30m/6h/2d/2w.",
-     "type": "string"
-    },
-    "extensionBindings": {
-     "additionalProperties": true,
-     "description": "Child-only plain JSON; package.name/1; depth 16, 256 props, 16 KiB.",
-     "maxProperties": 16,
-     "type": "object"
-    },
-    "fast": {
-     "description": "Native OpenAI-Codex priority tier; default false, may cost more/quota.",
-     "type": "boolean"
-    },
-    "focus": {
-     "description": "Focus inspector.open/project.open pane.",
-     "type": "boolean"
-    },
-    "gate": {
-     "anyOf": [
-      {
-       "minLength": 1,
-       "type": "string"
-      },
-      {
-       "additionalProperties": false,
-       "properties": {
-        "command": {
-         "minLength": 1,
-         "type": "string"
+  "subagent": {
+    "description": "Delegate one child with {agent, task}; omit action for execution, or use list, get, status, stop, interrupt, resume, or steer. Every run is asynchronous: the call returns Async: <agent> [<id>] and completion wakes this session. Return control; do not sleep or poll for completion.\n\nFirst use {action:\"list\",capabilities:true} to inspect executable agents. The child inherits exactly the parent's active tools, including an empty set. model is default or reasoning; thinking overrides the agent's level. Children may use shell tools subject to the same sandbox modes, and every escalation prompt is routed through the agent hierarchy to the root UI.\n\nUse status for a one-shot result, steer for guidance to a running child, interrupt to pause, resume for a new turn on a resumable session, and stop to terminate. Only single-child execution is supported; workflows, scripted fan-out, and foreground calls are not available.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "Management/control action; omit to launch one child.",
+          "enum": ["list", "get", "status", "stop", "interrupt", "resume", "steer"],
+          "type": "string"
         },
-        "output": {
-         "enum": [
-          "json"
-         ],
-         "type": "string"
+        "agent": {
+          "description": "Agent name for launch or get.",
+          "minLength": 1,
+          "type": "string"
         },
-        "schema": {
-         "type": "object"
+        "agentScope": {
+          "description": "Agent discovery scope; project wins name collisions in both.",
+          "enum": ["user", "project", "both"],
+          "type": "string"
+        },
+        "capabilities": {
+          "description": "For list: include tools, model, and thinking.",
+          "type": "boolean"
+        },
+        "checkpointBeforeDeadlineMs": {
+          "description": "Best-effort checkpoint steer this long before the run deadline.",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "context": {
+          "description": "Start fresh or continue a branched copy of the parent transcript.",
+          "enum": ["fresh", "fork"],
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Child working directory; relative paths resolve from this session.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Run ID for status and control.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "includeProgress": {
+          "description": "Include the detached launch progress record or status detail.",
+          "type": "boolean"
+        },
+        "index": {
+          "description": "Zero-based child/turn index for transcript status.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lines": {
+          "description": "Transcript tail length.",
+          "default": 80,
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maxRuntimeMs": {
+          "description": "Alias for timeoutMs; both must agree when supplied.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "message": {
+          "description": "Guidance for steer or resume.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "Steer delivery: join the running turn or queue a follow-up.",
+          "enum": ["steer", "follow_up", "auto"],
+          "type": "string"
+        },
+        "model": {
+          "description": "Launch model tier. Resume reuses the persisted model and rejects this option.",
+          "enum": ["default", "reasoning"],
+          "type": "string"
+        },
+        "runId": {
+          "description": "Alias for id.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "task": {
+          "description": "Task for launch; alias for message on resume.",
+          "type": "string"
+        },
+        "thinking": {
+          "description": "Thinking level for this launch.",
+          "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          "type": "string"
         },
         "timeoutMs": {
-         "minimum": 1,
-         "type": "integer"
-        }
-       },
-       "required": [
-        "command"
-       ],
-       "type": "object"
-      }
-     ],
-     "description": "Host gate command run after the child finishes: a string, or { command, output: \"json\", schema?, timeoutMs? } whose passing stdout becomes structuredOutput (not with outputSchema). Cannot be combined with acceptance; an explicit acceptance of false is treated as omitted."
-    },
-    "globalConcurrencyLimit": {
-     "minimum": 1,
-     "type": "integer"
-    },
-    "handoffPath": {
-     "description": "Existing manifest for worktree/lane actions.",
-     "type": "string"
-    },
-    "id": {
-     "description": "Run id/prefix for status/control.",
-     "type": "string"
-    },
-    "includeProgress": {
-     "description": "Full result progress; default false.",
-     "type": "boolean"
-    },
-    "index": {
-     "description": "Zero-based child/transcript index.",
-     "minimum": 0,
-     "type": "integer"
-    },
-    "isolation": {
-     "description": "Shared cwd or managed git worktrees.",
-     "enum": [
-      "none",
-      "worktree"
-     ],
-     "type": "string"
-    },
-    "lane": {
-     "additionalProperties": false,
-     "description": "Display/triage only; sourceRef is opaque, never resolved by status.",
-     "properties": {
-      "claims": {
-       "items": {
-        "maxLength": 160,
-        "minLength": 1,
-        "type": "string"
-       },
-       "maxItems": 20,
-       "type": "array"
-      },
-      "key": {
-       "maxLength": 128,
-       "minLength": 1,
-       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
-       "type": "string"
-      },
-      "mode": {
-       "enum": [
-        "mutation",
-        "review",
-        "scout",
-        "gate"
-       ],
-       "type": "string"
-      },
-      "outputPaths": {
-       "items": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-       },
-       "maxItems": 10,
-       "type": "array"
-      },
-      "sourceRef": {
-       "maxLength": 128,
-       "minLength": 1,
-       "type": "string"
-      },
-      "version": {
-       "maximum": 1,
-       "minimum": 1,
-       "type": "integer"
-      }
-     },
-     "required": [
-      "version",
-      "key"
-     ],
-     "type": "object"
-    },
-    "laneId": {
-     "description": "Exact manifest run id for lane actions.",
-     "maxLength": 128,
-     "minLength": 1,
-     "type": "string"
-    },
-    "lines": {
-     "description": "Transcript tail lines; default 80.",
-     "maximum": 500,
-     "minimum": 1,
-     "type": "integer"
-    },
-    "machine": {
-     "description": "Herdr saved machine id or label; runs an external CLI agent there. cwd then means the directory on that machine.",
-     "maxLength": 128,
-     "minLength": 1,
-     "type": "string"
-    },
-    "maxRuntimeMs": {
-     "description": "Alias timeoutMs (same defaults).",
-     "minimum": 1,
-     "type": "integer"
-    },
-    "maxSubagentSpawnsPerRun": {
-     "minimum": 1,
-     "type": "integer"
-    },
-    "merge": {
-     "additionalProperties": true,
-     "description": "lane.recordMerge evidence; read guide tool-reference.",
-     "type": "object"
-    },
-    "message": {
-     "description": "resume/steer guidance or project.open prompt.",
-     "type": "string"
-    },
-    "mission": {
-     "anyOf": [
-      {
-       "additionalProperties": true,
-       "type": "object"
-      },
-      {
-       "type": "boolean"
-      }
-     ],
-     "description": "false disables; true invalid. Object: exactly one non-empty title or summary; objective/labels optional; goal only true, requires budget.tokens."
-    },
-    "missionId": {
-     "type": "string"
-    },
-    "missionScope": {
-     "description": "project (default) or global pointer index.",
-     "type": "string"
-    },
-    "missionStatus": {
-     "type": "string"
-    },
-    "missionUpdate": {
-     "additionalProperties": true,
-     "description": "Mission patch; read guide missions.",
-     "type": "object"
-    },
-    "mode": {
-     "description": "steer delivery mode; worktree.cleanup supports plan only, no apply/removal.",
-     "enum": [
-      "steer",
-      "follow_up",
-      "auto",
-      "plan",
-      "apply"
-     ],
-     "type": "string"
-    },
-    "model": {
-     "description": "Model tier for this child: \"reasoning\" spawns the reasoning model configured in the pig-whoami config (<config-root>/agent/extensions/pig-whoami/config.json, reasoningModel), \"default\" — the default — spawns pig's own default model. No other model can be named.",
-     "type": "string"
-    },
-    "name": {
-     "description": "schedule.create name.",
-     "type": "string"
-    },
-    "on": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "integer"
-      }
-     ],
-     "description": "Reserved calendar selector."
-    },
-    "outputSchema": {
-     "anyOf": [
-      {
-       "additionalProperties": true,
-       "type": "object"
-      },
-      {
-       "type": "boolean"
-      }
-     ],
-     "description": "Structured output schema override; false disables an agent default."
-    },
-    "overlap": {
-     "enum": [
-      "skip"
-     ],
-     "type": "string"
-    },
-    "planId": {
-     "description": "Reserved; cleanup is plan-only.",
-     "type": "string"
-    },
-    "preflight": {
-     "additionalProperties": false,
-     "description": "workflowScriptPath only; display-only hints; coverage warns.",
-     "properties": {
-      "coverage": {
-       "enum": [
-        "complete",
-        "partial"
-       ],
-       "type": "string"
-      },
-      "lanes": {
-       "items": {
-        "additionalProperties": false,
-        "properties": {
-         "claims": {
-          "items": {
-           "maxLength": 256,
-           "type": "string"
-          },
-          "maxItems": 16,
-          "type": "array"
-         },
-         "decision": {
-          "maxLength": 256,
-          "type": "string"
-         },
-         "expectedOutput": {
-          "maxLength": 256,
-          "type": "string"
-         },
-         "independence": {
-          "maxLength": 256,
-          "type": "string"
-         },
-         "key": {
-          "maxLength": 128,
-          "minLength": 1,
-          "type": "string"
-         },
-         "mode": {
-          "enum": [
-           "mutation",
-           "review",
-           "scout",
-           "gate"
-          ],
-          "type": "string"
-         }
+          "description": "Wall-clock run deadline. Launches and resumes default to 30 minutes.",
+          "minimum": 1,
+          "type": "integer"
         },
-        "required": [
-         "key"
-        ],
-        "type": "object"
-       },
-       "maxItems": 64,
-       "type": "array"
-      },
-      "version": {
-       "maximum": 1,
-       "minimum": 1,
-       "type": "integer"
-      }
-     },
-     "required": [
-      "version",
-      "lanes"
-     ],
-     "type": "object"
-    },
-    "quiet": {
-     "type": "boolean"
-    },
-    "repo": {
-     "description": "worktree.cleanup repo; default cwd.",
-     "type": "string"
-    },
-    "runId": {
-     "description": "Target run ID; prefer id.",
-     "type": "string"
-    },
-    "runMode": {
-     "description": "Attached run mode.",
-     "type": "string"
-    },
-    "runStatus": {
-     "description": "Attached run status.",
-     "type": "string"
-    },
-    "scope": {
-     "description": "watchdog.configure scope; default session, persistent only if explicit.",
-     "enum": [
-      "session",
-      "user",
-      "project"
-     ],
-     "type": "string"
-    },
-    "sessionDir": {
-     "description": "Session log directory; default temp, independent of share.",
-     "type": "string"
-    },
-    "sessionOnly": {
-     "type": "boolean"
-    },
-    "share": {
-     "description": "Upload session to GitHub Gist; default false.",
-     "type": "boolean"
-    },
-    "skill": {
-     "anyOf": [
-      {
-       "items": {
-        "type": "string"
-       },
-       "type": "array"
-      },
-      {
-       "type": "boolean"
-      },
-      {
-       "type": "string"
-      }
-     ],
-     "description": "Skills: names/CSV/array; false disables, true uses default."
-    },
-    "steeringRecovery": {
-     "description": "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership.",
-     "type": "boolean"
-    },
-    "summary": {
-     "description": "Mission close summary.",
-     "type": "string"
-    },
-    "supersession": {
-     "additionalProperties": true,
-     "description": "lane.recordSupersession evidence; read guide tool-reference.",
-     "type": "object"
-    },
-    "target": {
-     "description": "Watchdog target.",
-     "enum": [
-      "main",
-      "children",
-      "child"
-     ],
-     "type": "string"
-    },
-    "task": {
-     "description": "One-child task; requires agent.",
-     "type": "string"
-    },
-    "thinking": {
-     "description": "Child thinking level for this run: off/minimal/low/medium/high/xhigh/max; overrides the agent's own thinking.",
-     "enum": [
-      "off",
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max"
-     ],
-     "type": "string"
-    },
-    "timeoutMs": {
-     "description": "Foreground and single async runs use config timeoutMs, else 30m; async composites have no default parent deadline. Alias maxRuntimeMs; must agree.",
-     "minimum": 1,
-     "type": "integer"
-    },
-    "timezone": {
-     "type": "string"
-    },
-    "toolBudget": {
-     "additionalProperties": false,
-     "description": "soft <= hard; after hard block read/grep/find/ls or '*' for all.",
-     "properties": {
-      "block": {
-       "anyOf": [
-        {
-         "items": {
-          "minLength": 1,
+        "view": {
+          "description": "Status view: fleet overview or a transcript tail.",
+          "enum": ["fleet", "transcript"],
           "type": "string"
-         },
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "enum": [
-          "*"
-         ],
-         "type": "string"
         }
-       ]
       },
-      "hard": {
-       "minimum": 1,
-       "type": "integer"
-      },
-      "soft": {
-       "minimum": 1,
-       "type": "integer"
-      }
-     },
-     "required": [
-      "hard"
-     ],
-     "type": "object"
-    },
-    "toolTimeoutMs": {
-     "description": "Per-tool deadline (ms); fast builtins default 5m.",
-     "minimum": 1,
-     "type": "integer"
-    },
-    "topic": {
-     "type": "string"
-    },
-    "usageBudget": {
-     "additionalProperties": false,
-     "description": "tokens or costUsd; soft <= hard. Root-only reported usage; blocks launches. Running children are not stopped.",
-     "minProperties": 1,
-     "properties": {
-      "costUsd": {
-       "additionalProperties": false,
-       "properties": {
-        "hard": {
-         "exclusiveMinimum": 0,
-         "type": "number"
-        },
-        "soft": {
-         "exclusiveMinimum": 0,
-         "type": "number"
-        }
-       },
-       "required": [
-        "hard"
-       ],
-       "type": "object"
-      },
-      "tokens": {
-       "additionalProperties": false,
-       "properties": {
-        "hard": {
-         "exclusiveMinimum": 0,
-         "type": "number"
-        },
-        "soft": {
-         "exclusiveMinimum": 0,
-         "type": "number"
-        }
-       },
-       "required": [
-        "hard"
-       ],
-       "type": "object"
-      }
-     },
-     "type": "object"
-    },
-    "view": {
-     "description": "status view: fleet overview or transcript tail with id/dir and optional index.",
-     "enum": [
-      "fleet",
-      "transcript"
-     ],
-     "type": "string"
-    },
-    "workflow": {
-     "description": "Extension-owned workflow resource.",
-     "minLength": 1,
-     "type": "string"
-    },
-    "workflowScriptPath": {
-     "description": "Raw script file; host reads from request cwd before sandbox. Mutually exclusive with workflow.",
-     "minLength": 1,
-     "type": "string"
-    },
-    "worktree": {
-     "description": "Isolate each workflow child in a managed git worktree; child worktree:false overrides default.",
-     "type": "boolean"
+      "type": "object"
     }
-   },
-   "type": "object"
   }
- }
 }

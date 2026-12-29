@@ -301,3 +301,47 @@ func TestOpCarriesTheChildsAnswer(t *testing.T) {
 		t.Errorf("the child's answer: got %v running, want 2 (%v)", running, data)
 	}
 }
+
+func TestRequestConnectionDoesNotReplaceChildOperations(t *testing.T) {
+	t.Cleanup(Stop)
+	if err := Start("link-two-directions"); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := Path("link-two-directions")
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"hello":{"session":"child-1"}}` + "\n"))
+	time.Sleep(20 * time.Millisecond)
+
+	off := OnOperation("parent-request", func(child string, request map[string]any) (any, error) {
+		return map[string]any{"child": child}, nil
+	})
+	defer off()
+	data, err := RequestParent("link-two-directions", "child-1", "parent-request", nil, time.Second)
+	if err != nil {
+		t.Fatalf("parent request: %v", err)
+	}
+	if data.(map[string]any)["child"] != "child-1" {
+		t.Fatalf("parent request answer: %v", data)
+	}
+
+	go func() {
+		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		out, _ := json.Marshal(map[string]any{"id": req["id"], "ok": true, "data": "still connected"})
+		_, _ = conn.Write(append(out, '\n'))
+	}()
+	answer, err := SendToChild("child-1", map[string]any{"op": "bg-tasks"})
+	if err != nil || answer != "still connected" {
+		t.Fatalf("normal child operation after parent request = (%v, %v)", answer, err)
+	}
+}

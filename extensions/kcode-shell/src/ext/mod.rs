@@ -67,7 +67,11 @@ pub fn build() -> Extension {
     ext.register_tool(tasks::bg_stop_definition());
 
     // ── Commands / completions ───────────────────────────────────────
-    ext.command("permissions", commands::SANDBOX_DESC, commands::sandbox_handler);
+    ext.command(
+        "permissions",
+        commands::SANDBOX_DESC,
+        commands::sandbox_handler,
+    );
     ext.command_argument_completions("permissions", commands::sandbox_completions);
     ext.command("bg", commands::BG_DESC, commands::bg_handler);
     ext.command(
@@ -182,10 +186,9 @@ pub fn build() -> Extension {
         crate::runner::request::set_helpers_dir(&helpers);
         // The agent extension owns permissions: the mode every spawn runs
         // under and every escalation prompt belong to it, and they travel
-        // over the Package's link (permission.rs over ext/link.rs). Ask for
-        // the current mode until an answer lands — the agent publishes at
-        // its own session_start and the connect races neither, so however
-        // the starts and the dial interleaved, exactly one answer lands.
+        // over the Package's link (permission.rs over ext/link.rs). The
+        // link's connection event requests one snapshot, and the agent
+        // publishes subsequent mode changes.
         crate::ext::permission::install();
         // CONVERGENCE: synchronous now — initial epoch = startup policy state
         // (there is no background thread to spawn; only bash binds, and the
@@ -204,10 +207,9 @@ pub fn build() -> Extension {
         // `kcode-shell:status`, and we listen on
         // `kcode-shell:status.request` for a request to push one.
         events::install(ctx);
-        // The link itself: dial this session's kcode-agent and reconnect
-        // for the session's life (the client is idempotent per session
-        // start). Started AFTER the emitter is armed so the connect's own
-        // status lands instead of racing an unarmed publish.
+        // The link itself: connect to this session's kcode-agent. Later
+        // outbound events reconnect on demand. Started AFTER the emitter
+        // is armed so the connect's own status lands.
         crate::ext::link::start(ctx.get_session_id().unwrap_or_default());
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this

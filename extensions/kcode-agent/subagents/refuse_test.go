@@ -33,32 +33,20 @@ func TestRefusalMessage(t *testing.T) {
 	eq(t, sub.Refusal("x"), refusalHead+"x"+refusalTail, "the exact text")
 }
 
-// every parameter of the original's schema that a run does not honor is refused, one test case each. The ones the
-// port honors (agent, task, agentScope, cwd, model, thinking, includeProgress, action, timeoutMs, maxRuntimeMs,
-// checkpointBeforeDeadlineMs and context) are checked by their own tests instead: their values are validated, not
-// refused.
-func TestEveryUnportedParameterIsRefused(t *testing.T) {
-	honored := map[string]bool{
-		"agent": true, "task": true, "agentScope": true, "cwd": true, "model": true, "thinking": true, "includeProgress": true,
-		"action": true, "timeoutMs": true, "maxRuntimeMs": true, "checkpointBeforeDeadlineMs": true, "context": true,
-	}
-	special := map[string]bool{"workflow": true, "workflowScript": true, "workflowScriptPath": true}
+// The public schema exposes only implemented options. Direct callers that
+// bypass schema validation still receive an explicit refusal and launch nothing.
+func TestUnportedParametersAreRefused(t *testing.T) {
 	names := sub.ToolParamNames()
 	sort.Strings(names)
+	want := []string{"action", "agent", "agentScope", "capabilities", "checkpointBeforeDeadlineMs", "context", "cwd", "id", "includeProgress", "index", "lines", "maxRuntimeMs", "message", "mode", "model", "runId", "task", "thinking", "timeoutMs", "view"}
+	eq(t, strings.Join(names, ","), strings.Join(want, ","), "implemented-only schema")
+
 	h, calls := refusedHost(t)
-	checked := 0
-	for _, name := range names {
-		if honored[name] || special[name] {
-			continue
-		}
-		checked++
+	for _, name := range []string{"acceptance", "async", "maxOutput", "output", "outputMode", "worktree"} {
 		t.Run(name, func(t *testing.T) {
 			_, failure := h.Tool("subagent", map[string]any{"agent": "helper", "task": "t", name: "x"})
 			wantRefusal(t, failure, "the `"+name+"` option")
 		})
-	}
-	if checked < 40 {
-		t.Errorf("only %d parameters checked", checked)
 	}
 	eq(t, len(*calls), 0, "no child started")
 }

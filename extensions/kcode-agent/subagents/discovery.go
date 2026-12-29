@@ -124,13 +124,12 @@ func projectRootResolution(root string) string {
 // subagentSettings are the `subagents` settings that change an agent's definition at launch:
 // `defaultExtensions` and `defaultSubagentOnlyExtensions` (nil when unset), `defaultThinking` ("" when
 // unset), and the `thinking` of `agentOverrides.<name>`, keyed by agent name: a string, or false to clear
-// what the definition sets; and `herdrPanes` (nil when unset), which runs subagents in Herdr Desktop panes.
-// The model has no setting: a child runs one of the two model tiers (model.go), configured in pig-whoami.
+// what the definition sets. The model has no setting: a child runs one of the two model tiers (model.go),
+// configured in pig-whoami.
 type subagentSettings struct {
 	extensions, subagentOnly []string
 	defaultThinking          string
 	thinking                 map[string]any
-	herdrPanes               *bool
 }
 
 // readSubagentSettings is the original's readSubagentSettings for the fields above: a missing file sets nothing; an
@@ -189,20 +188,6 @@ func readSubagentSettings(path string) (subagentSettings, error) {
 			return d, fmt.Errorf("Subagent settings in '%s' have invalid '%s'; expected a non-empty string.", path, f.key)
 		}
 		*f.dst = jsTrim(str)
-	}
-	for _, f := range []struct {
-		key string
-		dst **bool
-	}{{"herdrPanes", &d.herdrPanes}} {
-		raw, ok := s.get(f.key)
-		if !ok {
-			continue
-		}
-		b, isBool := raw.(bool)
-		if !isBool {
-			return d, fmt.Errorf("Subagent settings in '%s' have invalid '%s'; expected true or false.", path, f.key)
-		}
-		*f.dst = &b
 	}
 	// The original ignores an agentOverrides that is not an object, and reads every field of each entry; only
 	// thinking is ported — the child's model is one of two tiers (model.go), so no override can name one.
@@ -268,9 +253,6 @@ func subagentSettingsFor(cwd string, scope AgentScope) (subagentSettings, error)
 		}
 		if d.defaultThinking == "" {
 			d.defaultThinking = set.defaultThinking
-		}
-		if d.herdrPanes == nil {
-			d.herdrPanes = set.herdrPanes
 		}
 		d.thinking = underlay(d.thinking, set.thinking)
 	}

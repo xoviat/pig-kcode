@@ -58,17 +58,16 @@ func continuationRequest(base childRequest, message string) childRequest {
 // guidance: "ordinary async subagent runs do not need a wait call because their completion is delivered natively").
 func startAsyncRun(cwd string, a *AgentConfig, task, model string) *runRecord {
 	run := fleet.beginRun("single", a.Name, task, cwd)
-	startAsyncRunOn(run, cwd, a, task, model, nil)
+	startAsyncRunOn(run, cwd, a, task, model)
 	return run
 }
 
 // startAsyncRunOn launches the caller's own run (the tool call resolves the run's deadline, checkpoint lead and
-// output file before it exists, so the call registers the run itself). panes is the Herdr pane runner when the
-// settings run subagents in panes — a pane shows the detached child's TUI live — or nil for a hidden child.
-func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string, panes paneRunner) {
+// output file before it exists, so the call registers the run itself).
+func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string) {
 	run.setTurnNotice("Background task")
 	go func() {
-		_, _, _ = runAgent(nil, cwd, a, task, model, panes, run) // its drain runs queued steer turns and settles the run
+		_, _, _ = runAgent(nil, cwd, a, task, model, run) // its drain runs queued steer turns and settles the run
 		fleet.changed()
 	}()
 }
@@ -183,13 +182,13 @@ func drainSteers(run *runRecord) {
 		st.setNotice("Detached foreground task", " (steer reply)")
 		base, dir, id := run.getLaunch()
 		if dir == "" || id == "" {
-			// no pinned session (a pane child, an in-memory run): a follow-up turn would be a fresh contextless child
+			// no pinned session (an in-memory run): a follow-up turn would be a fresh contextless child
 			// with none of the run's context — say so instead of launching one
 			st.finish(stateFailed, "", "this run has no child session file to continue, so its queued message cannot run as a follow-up turn", "", 0)
 			fleet.changed()
 			continue
 		}
-		runStep(run.currentDone(), run, st, continuationRequest(base, msg), nil)
+		runStep(run.currentDone(), run, st, continuationRequest(base, msg))
 	}
 }
 
@@ -219,8 +218,8 @@ func steeringReceipt(message, receipt string) string {
 }
 
 // resumeRun starts a follow-up run on the stopped one's session (the original's resume: a new run id per pass).
-// The call's deadline options arm as at launch, but with no default: the original's resume path resolves no launch
-// timeout (it returns before resolveSingleAgentLaunchTimeout), so a resumed run without `timeoutMs` runs unbounded.
+// The call's deadline options arm as at launch, including the same finite
+// default. A revived child must never become an unbounded process.
 // The revived run keeps the old run's output file — the original's foregroundContract?.output ??
 // recoveryDescriptor?.outputPath — so its answer persists where the original run's did. cwd is the effective cwd the
 // resume action resolved: the old run's recorded one, or the call's when it recorded none (the original's
@@ -242,7 +241,7 @@ func resumeRun(old *runRecord, message string, timeoutMs, checkpointMs int, cwd 
 	st := run.addStep(old.name, message, old.lastThinking())
 	go func() {
 		defer run.stopDeadline() // a settled resumed run keeps no timer, as a launched run does not
-		_, _ = runStep(run.currentDone(), run, st, req, nil)
+		_, _ = runStep(run.currentDone(), run, st, req)
 		drainSteers(run)
 	}()
 	return run
@@ -342,7 +341,7 @@ func init() {
 		if jsTrim(message) == "" {
 			return nil, sdk.NewToolError("action='resume' requires message.")
 		}
-		timeoutMs := 0 // no default: the original's resume path applies no launch timeout
+		timeoutMs := defaultRunTimeoutMs
 		if has(params, "timeoutMs") || has(params, "maxRuntimeMs") {
 			var msg string
 			timeoutMs, msg = runTimeoutParam(params)
@@ -370,7 +369,7 @@ func init() {
 		_, dir, id := run.getLaunch()
 		if dir == "" || id == "" {
 			// Bin is always set (it is the binary we launch); the session dir/id is what a continuation needs, and
-			// pane children and in-memory runs carry none
+			// in-memory runs carry none
 			return nil, sdk.NewToolError(fmt.Sprintf("Run '%s' has no child session file to resume.", run.id))
 		}
 		// The effective cwd (the original's effectiveCwd = target.cwd ?? requestCwd): the run's recorded cwd wins and is

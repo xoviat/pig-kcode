@@ -1,6 +1,7 @@
 package pi_subagents
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -33,19 +34,18 @@ const (
 
 // childRequest is one child process: the program, its arguments, what it reads on stdin, where it runs and its whole
 // environment. OnOutput (optional) is called with the answer so far when the child produces output: the fleet views
-// show it live and as activity. OnSession (optional) is called when the child's session file is pinned (a pane child
-// pins its own). OnSteerer (optional) is called with the child's steer channel while it runs: a steer joins the
-// child's running turn through it, and it is cleared when the child ends.
+// show it live and as activity. OnSteerer (optional) is called with the child's steer channel while it runs: a steer
+// joins the child's running turn through it, and it is cleared when the child ends.
 type childRequest struct {
-	Bin       string
-	Args      []string
-	Stdin     string
-	Cwd       string
-	Env       []string
-	SessionID string // the pinned child session id, when the launch pins one: the parent link's bg-tasks query names it
-	OnOutput  func(stdout string)
-	OnSession func(dir, id string)
-	OnSteerer func(steerer childSteerer)
+	Bin             string
+	Args            []string
+	Stdin           string
+	Cwd             string
+	Env             []string
+	SessionID       string // the pinned child session id: the parent link's bg-tasks query names it
+	BackgroundTasks bool   // whether the child's effective tools can start kcode-shell jobs
+	OnOutput        func(stdout string)
+	OnSteerer       func(steerer childSteerer)
 }
 
 // childResult is what a child gave back: its answer (stdout, bounded), the end of its stderr, its exit code and, when it
@@ -81,7 +81,7 @@ type headWriter struct {
 func (w *headWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	w.total += len(p)
-	w.lines += strings.Count(string(p), "\n")
+	w.lines += bytes.Count(p, []byte{'\n'})
 	if room := w.max - len(w.head); room > 0 {
 		if room > len(p) {
 			room = len(p)
@@ -213,7 +213,7 @@ func buildChildArgs(a *AgentConfig, model string, parentTools []string) []string
 			args = append(args, "--thinking", "off")
 		}
 	}
-	if tools := effectiveTools(a, parentTools); len(tools) > 0 {
+	if tools := effectiveTools(a, parentTools); tools != nil {
 		args = append(args, "--tools", strings.Join(tools, ","))
 	}
 	// The completion contract rides the system prompt: the agent's own text
@@ -371,7 +371,7 @@ func (e *childExit) Error() string {
 // runAgent runs one child. With a parent run (one a caller registered) the child is that run's next step;
 // without one it is its own single run. The registry feeds the fleet inspector and the async agents view, and the run's
 // control channel stops, interrupts and steers the child (async.go).
-func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, panes paneRunner, parents ...*runRecord) (string, *stepRecord, error) {
+func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, parents ...*runRecord) (string, *stepRecord, error) {
 	var run *runRecord
 	if len(parents) > 0 && parents[0] != nil {
 		run = parents[0]
@@ -387,38 +387,37 @@ func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model stri
 	// instruction (runopts.go), as the original keeps its authoredTask apart from the effective prompt.
 	req := childRequest{Bin: pigBinary(), Args: buildChildArgs(a, model, parentTools),
 		Stdin: childPrompt(injectSingleOutputInstruction(task, run.outputFile(), cwd, a, parentTools)), Cwd: cwd,
-		Env: childEnv(os.Environ(), depth, a.Name)}
+		Env: childEnv(os.Environ(), depth, a.Name), BackgroundTasks: hasBackgroundTaskCapability(a, parentTools)}
 	dir, id := "", ""
-	if panes == nil {
-		// a pane child pins its own session; a hidden child pins one here, so steer and resume can continue it
-		if dir = childSessionDirFor(); dir != "" {
-			var args []string
-			args, id = sessionArgs(dir)
-			if fid := run.getForkID(); fid != "" {
-				// `context: "fork"`: the launch continues the branch forkParentSession created in dir (fork.go)
-				id = fid
-				args = []string{"--session-dir", dir, "--session-id", id}
-			}
-			req.Args = append(req.Args, args...)
-			req.SessionID = id // the parent link's bg-tasks query names this child (childtasks.go)
+	// Pin the child's session so steering, resume, and background-task
+	// verification all address the same child.
+	if dir = childSessionDirFor(); dir != "" {
+		var args []string
+		args, id = sessionArgs(dir)
+		if fid := run.getForkID(); fid != "" {
+			// `context: "fork"`: the launch continues the branch forkParentSession created in dir (fork.go)
+			id = fid
+			args = []string{"--session-dir", dir, "--session-id", id}
 		}
+		req.Args = append(req.Args, args...)
+		req.SessionID = id // the parent link's bg-tasks query names this child (childtasks.go)
 	}
 	run.setLaunch(req, dir, id)
 	merged, stop := eitherDone(done, run.currentDone())
 	defer stop()
 	run.beginSteerPump() // this goroutine owns the run's turns
-	out, err := runStep(merged, run, st, req, panes)
+	out, err := runStep(merged, run, st, req)
 	drainSteers(run) // queued steer messages run as further turns; the run settles there
 	return out, st, err
 }
 
 // runStep holds a child slot for one step and records its outcome.
-func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequest, panes paneRunner) (string, error) {
-	req.OnOutput, req.OnSession = st.touchLive, st.pinSession
+func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequest) (string, error) {
+	req.OnOutput = st.touchLive
 	req.OnSteerer = run.setSteerer // a steer joins this child's running turn while it runs, and only then
 	defer run.setSteerer(nil)      // the channel dies with the child, so a later steer cannot reach a dead one
 	if _, dir, id := run.getLaunch(); dir != "" {
-		st.pinSession(dir, id) // hidden children pin here; a pane child pins through OnSession
+		st.pinSession(dir, id)
 	}
 	select {
 	case childSlots <- struct{}{}:
@@ -437,13 +436,7 @@ func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequ
 	defer fleet.changed()
 	outputPath := run.outputFile()
 	snapshot := captureOutputSnapshot(outputPath) // a file the child writes itself is read back, not overwritten
-	var res childResult
-	var err error
-	if panes != nil {
-		res, err = panes.run(done, req, st.agent)
-	} else {
-		res, err = runChild(done, req)
-	}
+	res, err := runChild(done, req)
 	session := res.Session
 	if session == "" && run.sessionID != "" {
 		session = sessionFile(run.sessionDir, run.sessionID)

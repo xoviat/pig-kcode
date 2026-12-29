@@ -404,19 +404,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     }
 
     run_foreground(
-        ctx,
-        reg,
-        &port,
-        slot,
-        spec,
-        rc,
-        id,
-        command,
-        log_path,
-        timeout_ms,
-        &cfg,
-        &tcid,
-        wsl,
+        ctx, reg, &port, slot, spec, rc, id, command, log_path, timeout_ms, &cfg, &tcid, wsl,
     )
 }
 

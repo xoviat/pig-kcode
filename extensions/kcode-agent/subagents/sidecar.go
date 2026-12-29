@@ -52,6 +52,8 @@ type sidecarRun struct {
 	EndedAt     *time.Time    `json:"endedAt,omitempty"`
 	ResumedFrom string        `json:"resumedFrom,omitempty"`
 	TurnNotice  string        `json:"turnNotice,omitempty"`
+	OutputPath  string        `json:"outputPath,omitempty"`
+	AnswerMode  string        `json:"answerMode,omitempty"`
 	SessionDir  string        `json:"sessionDir,omitempty"`
 	SessionID   string        `json:"sessionId,omitempty"`
 	Child       sidecarChild  `json:"child"`
@@ -154,6 +156,8 @@ func (f *fleetState) sidecarLocked(liveToPaused bool, now time.Time) sidecarFile
 			EndedAt:     timePtr(r.endedAt),
 			ResumedFrom: r.resumedFrom,
 			TurnNotice:  r.turnNotice,
+			OutputPath:  r.outputPath,
+			AnswerMode:  r.answerMode,
 			SessionDir:  r.sessionDir,
 			SessionID:   r.sessionID,
 			Child: sidecarChild{
@@ -280,6 +284,24 @@ func (f *fleetState) restore(dir, sessionID string) bool {
 	return len(runs) > 0
 }
 
+// backgroundTasksFromArgs recovers the child's effective shell capability
+// from its authoritative launch arguments. This also makes sidecars written
+// before BackgroundTasks existed safe to resume.
+func backgroundTasksFromArgs(args []string) bool {
+	for i, arg := range args {
+		if arg != "--tools" || i+1 >= len(args) {
+			continue
+		}
+		for _, tool := range strings.Split(args[i+1], ",") {
+			if tool == "bash" || tool == "powershell" {
+				return true
+			}
+		}
+		return false
+	}
+	return true // no pinned tool set means Pig's defaults, which may include a shell
+}
+
 // runFromSidecar rebuilds one run: a fresh control channel (nothing restored is live), the recorded child request
 // with its environment rebuilt (never written) and its binary re-resolved when the recorded one is gone, and every
 // queued or running step paused — it did not complete, so it may not claim to be going. A record without a child
@@ -293,15 +315,20 @@ func runFromSidecar(sr sidecarRun, now time.Time) *runRecord {
 		mode = "single"
 	}
 	r := &runRecord{
-		id:          sr.ID,
-		mode:        mode,
-		name:        sr.Name,
-		task:        sr.Task,
-		cwd:         sr.Cwd,
-		startedAt:   timeVal(sr.StartedAt),
-		endedAt:     timeVal(sr.EndedAt),
-		done:        make(chan struct{}),
-		childReq:    childRequest{Bin: sr.Child.Bin, Args: sr.Child.Args, Stdin: sr.Child.Stdin, Cwd: sr.Child.Cwd},
+		id:        sr.ID,
+		mode:      mode,
+		name:      sr.Name,
+		task:      sr.Task,
+		cwd:       sr.Cwd,
+		startedAt: timeVal(sr.StartedAt),
+		endedAt:   timeVal(sr.EndedAt),
+		done:      make(chan struct{}),
+		childReq: childRequest{
+			Bin: sr.Child.Bin, Args: sr.Child.Args, Stdin: sr.Child.Stdin, Cwd: sr.Child.Cwd,
+			BackgroundTasks: backgroundTasksFromArgs(sr.Child.Args),
+		},
+		outputPath:  sr.OutputPath,
+		answerMode:  sr.AnswerMode,
 		sessionDir:  sr.SessionDir,
 		sessionID:   sr.SessionID,
 		resumedFrom: sr.ResumedFrom,

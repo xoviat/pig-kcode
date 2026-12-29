@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -12,15 +11,6 @@ import (
 
 	sub "github.com/xoviat/pig-kcode/subagents"
 )
-
-// skipPanesOnWindows skips a test that asserts a child ran in a Herdr pane: panesEnabled never enables panes on Windows
-// (the README says so), so such a test cannot pass there however the fake herdr-core behaves.
-func skipPanesOnWindows(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("Herdr panes are never enabled on Windows")
-	}
-}
 
 // The running addition through the host boundary (review rev-port-popular-5): the tool and the command with a fake
 // child runner (export_test.go).
@@ -198,62 +188,6 @@ func TestModelTiersThroughTheTool(t *testing.T) {
 	if !strings.Contains(string(raw), `Model: reasoning`) {
 		t.Errorf("get shows the tier: %s", raw)
 	}
-}
-
-func TestSubagentToolPanes(t *testing.T) {
-	skipPanesOnWindows(t)
-	socket, fakeCalls := sub.StartPaneFake(t, "answer")
-	t.Setenv("HC_TERMINAL_SOCKET", socket)
-	t.Setenv("HC_TERMINAL_ID", "t1")
-	hidden := fakeChildren(t, nil)
-	cwd := tmp(t)
-	home := withTempHome(t)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd})
-
-	raw, failure := h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
-	eq(t, failure, "", "failure")
-	sub.WaitForRunsToSettle()
-	eq(t, []any{fakeCalls("terminal.run"), len(*hidden), strings.Contains(string(raw), "Async: scout [run-")}, []any{0, 1, true}, "setting off: the hidden runner")
-
-	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"herdrPanes": true}}`)
-	raw, failure = h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
-	eq(t, failure, "", "failure")
-	sub.WaitForRunsToSettle()
-	eq(t, []any{fakeCalls("terminal.run"), len(*hidden), strings.Contains(string(raw), "Async: scout [run-")}, []any{1, 1, true}, "setting on: a pane")
-}
-func TestPaneChildGetsTheParentSessionDir(t *testing.T) {
-	skipPanesOnWindows(t)
-	socket, _, params := sub.StartPaneFakeParams(t, "answer")
-	t.Setenv("HC_TERMINAL_SOCKET", socket)
-	t.Setenv("HC_TERMINAL_ID", "t1")
-	cwd := tmp(t)
-	sessions := tmp(t)
-	home := withTempHome(t)
-	writeFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"subagents": {"herdrPanes": true}}`)
-	writeFile(t, filepath.Join(cwd, ".pi", "agents", "scout.md"), agentMD("scout", "Scouts", "You scout."))
-	h := StartHost(t, NewTestExtension(), HostOptions{Cwd: cwd, OnCallValue: func(method string, args map[string]any) (any, string) {
-		switch method {
-		case "getSessionFile":
-			return map[string]any{"sessionFile": filepath.Join(sessions, "1_parent.jsonl")}, ""
-		case "sessionRead":
-			if args["method"] == "getSessionDir" {
-				return sessions, ""
-			}
-		}
-		return map[string]any{}, ""
-	}})
-	_, failure := h.Tool("subagent", map[string]any{"agent": "scout", "task": "t"})
-	eq(t, failure, "", "failure")
-	sub.WaitForRunsToSettle()
-	argv := params("terminal.run")[0]["argv"].([]any)
-	i := -1
-	for j, a := range argv {
-		if a == "--session-dir" {
-			i = j
-		}
-	}
-	eq(t, i >= 0 && argv[i+1] == sessions, true, "--session-dir is the parent's session directory")
 }
 
 // `includeProgress` is honored: the launch's result carries the run's progress record — always the detached one now,

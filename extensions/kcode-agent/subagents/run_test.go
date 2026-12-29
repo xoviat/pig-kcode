@@ -28,6 +28,7 @@ func TestChildMirrorsTheParentTools(t *testing.T) {
 	eq(t, buildChildArgs(a, "", []string{"bash", "read", "subagent"}), []string{"--tools", "bash,read,subagent", "--append-system-prompt", childCompletionContract}, "the parent's tools win")
 	eq(t, buildChildArgs(a, "", nil), []string{"--tools", "read", "--append-system-prompt", childCompletionContract}, "the definition applies when the session's tools are unknown")
 	eq(t, buildChildArgs(&AgentConfig{Name: "bare"}, "", nil), []string{"--append-system-prompt", childCompletionContract}, "no tools known: the contract still rides")
+	eq(t, buildChildArgs(a, "", []string{}), []string{"--tools", "", "--append-system-prompt", childCompletionContract}, "a known empty parent set disables every tool")
 }
 
 // The run record carries the captured tools from the launch (extension.go)
@@ -38,7 +39,8 @@ func TestTheRunCarriesTheParentTools(t *testing.T) {
 	run.setParentTools([]string{"bash", "read"})
 	eq(t, run.getParentTools(), []string{"bash", "read"}, "set before the launch, read by it")
 	run.setParentTools(nil)
-	eq(t, run.getParentTools(), []string(nil), "an unreadable set falls back to the definition")
+	eq(t, run.getParentTools(), []string{}, "a captured empty set stays explicitly empty")
+	eq(t, (&runRecord{}).getParentTools(), []string(nil), "an uncaptured set falls back to the definition")
 }
 func fakeRunner(t *testing.T, outputs map[string]string, failOn string) (calls *[][]string) {
 	t.Helper()
@@ -62,11 +64,11 @@ func fakeRunner(t *testing.T, outputs map[string]string, failOn string) (calls *
 }
 func TestRunAgentReportsExit(t *testing.T) {
 	fakeRunner(t, map[string]string{"hi": "hello"}, "")
-	out, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "hi", "", nil)
+	out, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "hi", "")
 	if err != nil || out != "hello" {
 		t.Errorf("out %q err %v", out, err)
 	}
 	fakeRunner(t, nil, "bad")
-	_, _, err = runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "bad", "", nil)
+	_, _, err = runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "bad", "")
 	hasMatch(t, err, "exited with code 3")
 }

@@ -51,10 +51,12 @@ func TestSidecarRoundTrip(t *testing.T) {
 	bin := os.Args[0] // an existing program: the restore keeps the recorded one
 	run := fleet.beginRun("single", "delegate", "do it", "C:/work")
 	run.setTurnNotice("Background task")
+	run.setLaunchOptions(30_000, 0, "C:/work/answer.md")
+	run.setOutputMode("file-only")
 	st := run.addStep("delegate", "do it", "high")
 	st.begin()
 	run.setLaunch(childRequest{Bin: bin, Args: []string{"--print", "--session-dir", dir, "--session-id", "child-1"},
-		Stdin: "Task: do it", Cwd: "C:/work"}, dir, "child-1")
+		Stdin: "Task: do it", Cwd: "C:/work", BackgroundTasks: true}, dir, "child-1")
 	st.pinSession(dir, "child-1")
 	st.finish(stateComplete, "the answer", "", filepath.Join(dir, "child-1.jsonl"), 0)
 
@@ -82,6 +84,9 @@ func TestSidecarRoundTrip(t *testing.T) {
 	eq(t, r.steps[0].output, "the answer", "output")
 	eq(t, r.steps[0].session, filepath.Join(dir, "child-1.jsonl"), "child session")
 	eq(t, r.turnNotice, "Background task", "turn notice")
+	eq(t, r.outputFile(), "C:/work/answer.md", "resumed output path")
+	eq(t, r.outputMode(), "file-only", "resumed output mode")
+	eq(t, r.childReq.BackgroundTasks, true, "background-task completion capability")
 	eq(t, r.childReq.Bin, bin, "the recorded program still exists, so it is kept")
 	eq(t, r.childReq.Stdin, "Task: do it", "stdin")
 	eq(t, len(r.childReq.Args), 5, "arguments")
@@ -98,6 +103,23 @@ func TestSidecarRoundTrip(t *testing.T) {
 
 	// ids continue past the restored ones: the transcript's run-7 must not be reused
 	eq(t, fleet.beginRun("single", "delegate", "again", "C:/work").id, "run-2", "next id")
+}
+
+func TestBackgroundTaskCapabilityRestoresFromLaunchArgs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, true},
+		{[]string{"--tools", "read,grep"}, false},
+		{[]string{"--tools", ""}, false},
+		{[]string{"--tools", "read,bash"}, true},
+		{[]string{"--tools", "powershell"}, true},
+	} {
+		if got := backgroundTasksFromArgs(c.args); got != c.want {
+			t.Errorf("backgroundTasksFromArgs(%v) = %v, want %v", c.args, got, c.want)
+		}
+	}
 }
 
 func TestSessionShutdownRecordsGoingRunsPaused(t *testing.T) {

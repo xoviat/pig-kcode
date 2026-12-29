@@ -259,7 +259,7 @@ func TestRunLifecycleIsTracked(t *testing.T) {
 		}
 		return childResult{Stdout: "hello"}, nil
 	}
-	out, _, err := runAgent(nil, "/work", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "t", "", nil)
+	out, _, err := runAgent(nil, "/work", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "t", "")
 	eq(t, err, nil, "run")
 	eq(t, out, "hello", "answer")
 	runs := fleet.snapshot()
@@ -277,7 +277,7 @@ func TestRunLifecycleIsTracked(t *testing.T) {
 	runChild = func(done <-chan struct{}, req childRequest) (childResult, error) {
 		return childResult{Exit: 2, Stderr: "boom"}, nil
 	}
-	_, _, err = runAgent(nil, "/work", &AgentConfig{Name: "a"}, "t", "", nil)
+	_, _, err = runAgent(nil, "/work", &AgentConfig{Name: "a"}, "t", "")
 	if err == nil {
 		t.Error("a failing child must fail")
 	}
@@ -286,7 +286,7 @@ func TestRunLifecycleIsTracked(t *testing.T) {
 	runChild = func(done <-chan struct{}, req childRequest) (childResult, error) {
 		return childResult{}, errCancelled
 	}
-	_, _, err = runAgent(nil, "/work", &AgentConfig{Name: "a"}, "t", "", nil)
+	_, _, err = runAgent(nil, "/work", &AgentConfig{Name: "a"}, "t", "")
 	if err == nil {
 		t.Error("a cancelled child must be cancelled")
 	}

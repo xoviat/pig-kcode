@@ -9,11 +9,13 @@ package pi_subagents
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Pi-in-Go/PiG/coding/rpcclient"
 )
@@ -107,10 +109,27 @@ type rpcSteerer struct {
 	client *rpcclient.RpcClient
 }
 
+// steerAckTimeout bounds the parent's control call. An unresponsive child is
+// stopped before steerMessage queues a follow-up, so a late acknowledgement
+// cannot deliver the same message twice.
+const steerAckTimeout = 3 * time.Second
+
+var rpcStopTimeout = 2 * time.Second
+
 // Steer queues the message into the child's running turn (its `steer` command).
 func (s rpcSteerer) Steer(message string) error {
-	_, err := s.client.Steer(message, nil)
-	return err
+	answered := make(chan error, 1)
+	go func() {
+		_, err := s.client.Steer(message, nil)
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		return err
+	case <-time.After(steerAckTimeout):
+		stopRPCClient(s.client)
+		return errors.New("the child did not acknowledge steering within 3s")
+	}
 }
 
 // rpcStderr is the child's stderr as the old runner reported it: the last stderrTail bytes, trimmed.
@@ -120,6 +139,20 @@ func rpcStderr(parts ...string) string {
 		_, _ = w.Write([]byte(part))
 	}
 	return strings.TrimSpace(w.String())
+}
+
+// stopRPCClient bounds even the RPC client's kill-and-reap path. A broken OS
+// process or driver must not turn stop/interrupt/steer into a stuck command.
+func stopRPCClient(client interface{ Stop() }) {
+	stopped := make(chan struct{})
+	go func() {
+		client.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(rpcStopTimeout):
+	}
 }
 
 // rpcChild runs one child to the end of its run, or until done closes: then the child is stopped, as the old runner
@@ -184,19 +217,18 @@ func rpcChild(done <-chan struct{}, req childRequest) (childResult, error) {
 		if a.err != nil {
 			// print mode: a prompt the session rejects (no model, no credentials, an input handler that failed)
 			// printed the error and exited 1.
-			client.Stop()
+			stopRPCClient(client)
 			return childResult{Stderr: rpcStderr(client.GetStderr(), a.err.Error()), Exit: 1}, nil
 		}
 		if a.disposition == rpcclient.PromptDispositionHandled {
 			// an extension command or an input handler consumed the prompt: print mode ran no model, printed
 			// nothing and exited successfully.
-			client.Stop()
+			stopRPCClient(client)
 			return childResult{Stderr: rpcStderr(client.GetStderr())}, nil
 		}
 	case <-ended:
 		return rpcDeadResult(client, req, snapshot()), nil
 	case <-done:
-		client.Stop()
 		return rpcCancelledResult(client, req, snapshot()), errCancelled
 	}
 
@@ -209,7 +241,6 @@ func rpcChild(done <-chan struct{}, req childRequest) (childResult, error) {
 			return rpcDeadResult(client, req, snapshot()), nil
 		}
 	case <-done:
-		client.Stop()
 		return rpcCancelledResult(client, req, snapshot()), errCancelled
 	}
 
@@ -217,10 +248,12 @@ func rpcChild(done <-chan struct{}, req childRequest) (childResult, error) {
 	// model — wait its background tasks out over the parent link (childtasks.go). The child's own system prompt
 	// tells it to kill them before it completes, so this is the parent's verification: the notice only lands once
 	// the child has settled AND every background task is done.
-	waitForChildBackgroundTasks(req.SessionID, done)
+	if req.BackgroundTasks {
+		waitForChildBackgroundTasks(req.SessionID, done)
+	}
 
 	// The run settled: take its outcome, then stop the child — print mode disposed its runtime and exited here.
-	client.Stop()
+	stopRPCClient(client)
 	return rpcSettledResult(client, req, snapshot()), nil
 }
 
@@ -247,14 +280,14 @@ func rpcDeadResult(client *rpcclient.RpcClient, req childRequest, last rpcAssist
 	if _, err := client.GetState(); err != nil { // before Stop: the client reports the exit only while it owns the process
 		code = rpcExitCode(err)
 	}
-	client.Stop()
+	stopRPCClient(client)
 	return childResult{Stdout: rpcAnswer(req, last), Stderr: rpcStderr(client.GetStderr()), Exit: code}
 }
 
 // rpcCancelledResult is a cancelled call's result: the answer so far, as stdout was when a cancelled child stopped
 // writing it.
 func rpcCancelledResult(client *rpcclient.RpcClient, req childRequest, last rpcAssistant) childResult {
-	client.Stop()
+	stopRPCClient(client)
 	return childResult{Stdout: rpcAnswer(req, last), Stderr: rpcStderr(client.GetStderr())}
 }
 

@@ -129,6 +129,9 @@ func TestResumeCwdWhenTheRunRecordedNone(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the revived child never ran")
 	}
+	// TempDir cleanup runs before SetRunChild's cleanup. Settle the detached
+	// run now so no child can recreate files while those directories are removed.
+	sub.WaitForRunsToSettle()
 	mu.Lock()
 	last := got[len(got)-1]
 	started := len(got)

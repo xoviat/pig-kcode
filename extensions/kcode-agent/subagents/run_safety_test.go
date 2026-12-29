@@ -142,7 +142,7 @@ func TestTaskTravelsOnStdin(t *testing.T) {
 	// original prompts its children with ("Task: ...").
 	calls := fakeChildren(t, nil)
 	for _, task := range []string{"--version", "- fix the list", "@notes.txt", strings.Repeat("x", 300*1024)} {
-		if _, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, task, "", nil); err != nil {
+		if _, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, task, ""); err != nil {
 			t.Fatal(err)
 		}
 		req := (*calls)[len(*calls)-1]
@@ -223,7 +223,7 @@ func TestAtMostFourChildrenAtOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "t", "", nil); err != nil {
+			if _, _, err := runAgent(nil, ".", &AgentConfig{Name: "a", SystemPromptMode: "replace"}, "t", ""); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -245,13 +245,13 @@ func TestCancelWhileWaitingForASlot(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); _, _, _ = runAgent(nil, ".", &AgentConfig{Name: "a"}, "t", "", nil) }()
+		go func() { defer wg.Done(); _, _, _ = runAgent(nil, ".", &AgentConfig{Name: "a"}, "t", "") }()
 		<-started
 	}
 	done := make(chan struct{})
 	close(done)
 	errc := make(chan error, 1)
-	go func() { _, _, err := runAgent(done, ".", &AgentConfig{Name: "w"}, "t", "", nil); errc <- err }()
+	go func() { _, _, err := runAgent(done, ".", &AgentConfig{Name: "w"}, "t", ""); errc <- err }()
 	select {
 	case err := <-errc:
 		hasMatch(t, err, "w was cancelled")
@@ -346,7 +346,7 @@ func TestRunAgentReportsStderrOnFailure(t *testing.T) {
 	runChild = func(done <-chan struct{}, req childRequest) (childResult, error) {
 		return childResult{Stdout: "half an answer", Stderr: "Error: no model", Exit: 1}, nil
 	}
-	_, _, err := runAgent(nil, ".", &AgentConfig{Name: "a"}, "t", "", nil)
+	_, _, err := runAgent(nil, ".", &AgentConfig{Name: "a"}, "t", "")
 	hasMatch(t, err, "a exited with code 1: Error: no model")
 }
 

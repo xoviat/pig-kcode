@@ -8,6 +8,7 @@ package permissions
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -68,10 +69,16 @@ func timeoutSeconds(d time.Duration) string {
 	return d.String()
 }
 
+// dialogMu ensures the root UI never displays overlapping permission
+// dialogs. Waiting for the mutex is covered by permissionPrompt's timeout.
+var dialogMu sync.Mutex
+
 // promptDialog is the dialog itself: every non-answer — a session without a
 // UI, an escape, a dialog error — denies: an approval channel that cannot
 // ask must not let a wider mode through.
 func promptDialog(ctx sdk.Context, title string) (bool, string) {
+	dialogMu.Lock()
+	defer dialogMu.Unlock()
 	if !ctx.HasUI() {
 		return false, ""
 	}

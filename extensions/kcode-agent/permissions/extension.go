@@ -7,7 +7,10 @@ package permissions
 // is opened once and stays open.
 
 import (
+	"fmt"
+	"os"
 	"sync"
+	"time"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
@@ -29,6 +32,13 @@ const (
 	askChannel = "agent:permission.ask"
 	// answerChannel (agent → shell): the verdict for one ask.
 	answerChannel = "agent:permission.answer"
+
+	// parentAskOperation carries a child's ask to its parent agent. A
+	// delegated child forwards recursively until the root session's UI answers.
+	parentAskOperation = "agent:permission.parent-ask"
+	// parentAskTimeout leaves transport headroom between the root prompt's
+	// 240-second cap and the shell's 300-second fail-closed deadline.
+	parentAskTimeout = maxPromptTimeout + 10*time.Second
 )
 
 // The link subscriptions this session bound, unsubscribed at session_shutdown.
@@ -75,6 +85,10 @@ func bindLink(ctx sdk.Context) {
 	bound = append(bound, link.On(askChannel, func(data any) {
 		handleAsk(ctx, data)
 	}))
+	bound = append(bound, link.OnOperation(parentAskOperation, func(_ string, request map[string]any) (any, error) {
+		allow, reason := answerAsk(ctx, request)
+		return map[string]any{"allow": allow, "reason": reason}, nil
+	}))
 	offMu.Lock()
 	old := offs
 	offs = bound
@@ -95,22 +109,51 @@ func releaseLink() {
 	}
 }
 
-// handleAsk is the shell's escalation ask: prompt here (prompt.go), where the UI is, and push the verdict back over
-// the link. The id travels both ways so the shell matches the verdict to its waiting ask; an ask with no id cannot
-// be answered and the shell fails closed on its own deadline.
+// handleAsk answers the local shell off the link reader goroutine. A prompt
+// may wait for a person; it must not stall status, mode, or control events.
 func handleAsk(ctx sdk.Context, data any) {
 	raw, _ := data.(map[string]any)
 	id, _ := raw["id"].(string)
 	if id == "" {
 		return
 	}
+	go func() {
+		allow, reason := answerAsk(ctx, raw)
+		_ = link.Emit(answerChannel, map[string]any{
+			"id": id, "allow": allow, "reason": reason,
+		})
+	}()
+}
+
+// answerAsk routes every delegated child's prompt through the agent
+// extension hierarchy. Only the root session displays the dialog; a missing
+// parent, malformed response, or timeout denies and executes nothing.
+func answerAsk(ctx sdk.Context, raw map[string]any) (bool, string) {
+	if parent := os.Getenv("PIG_PARENT_SESSION"); parent != "" {
+		own, err := ctx.SessionManager().GetSessionID()
+		if err != nil || own == "" {
+			return false, "the child has no session id for parent permission routing"
+		}
+		return forwardPermissionAsk(parent, own, raw)
+	}
 	title, _ := raw["title"].(string)
 	if title == "" {
 		summary, _ := raw["summary"].(string)
 		title = "Sandbox escalation: allow this command?\n\n" + summary
 	}
-	allow, reason := permissionPrompt(ctx, title)
-	_ = link.Emit(answerChannel, map[string]any{
-		"id": id, "allow": allow, "reason": reason,
-	})
+	return permissionPrompt(ctx, title)
+}
+
+func forwardPermissionAsk(parent, own string, raw map[string]any) (bool, string) {
+	data, err := link.RequestParent(parent, own, parentAskOperation, raw, parentAskTimeout)
+	if err != nil {
+		return false, fmt.Sprintf("parent permission prompt failed: %v", err)
+	}
+	answer, _ := data.(map[string]any)
+	allow, ok := answer["allow"].(bool)
+	if !ok {
+		return false, "parent permission prompt returned a malformed verdict"
+	}
+	reason, _ := answer["reason"].(string)
+	return allow, reason
 }

@@ -5,14 +5,12 @@
 //! the client dialing this session's agent server), one connection kept for
 //! the whole session:
 //!
-//! - **mode**: we subscribe `agent:permission` FIRST, then ask for the
-//!   current mode (`agent:permission.request`) — every half second for up
-//!   to half a minute, until an answer lands. The agent answers on
-//!   `agent:permission` (`cause:"request"`), and also publishes at its own
-//!   `session_start` (`cause:"session-start"`) — so however the two
-//!   session_starts and the connect interleaved, exactly one answer lands.
-//!   Until it does (or if the agent extension is not loaded at all) this
-//!   session's own `sandbox.json` default applies, exactly as before.
+//! - **mode**: we subscribe `agent:permission` FIRST. Connection
+//!   establishment makes one `agent:permission.request`, and reinstalling
+//!   the handlers on a live link does the same. The agent answers on
+//!   `agent:permission` (`cause:"request"`) and also publishes at its own
+//!   `session_start`. Until an answer arrives (or if the agent extension is
+//!   absent) this session's own `sandbox.json` default applies.
 //! - **asks**: an escalation emits `agent:permission.ask` with an id and
 //!   blocks on `agent:permission.answer` for the same id. The prompt itself
 //!   originates in the agent extension, where the UI is; no answer by the
@@ -24,7 +22,6 @@
 //! unchanged.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -50,13 +47,6 @@ pub const ANSWER_CHANNEL: &str = "agent:permission.answer";
 /// went away mid-ask) denies instead of hanging the call forever.
 const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the mode request keeps asking (the pig-pwr hold's wait window,
-/// for the same reason): an agent that never answers means no agent, and
-/// the config default is the answer for that session.
-const MODE_REQUEST_WINDOW: Duration = Duration::from_secs(30);
-/// The pause between mode requests while waiting for the first answer.
-const MODE_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
-
 /// The mode the agent extension last published (`None` = not yet).
 static MODE: Mutex<Option<Mode>> = Mutex::new(None);
 /// In-flight asks: id → the verdict channel of the caller blocked on it.
@@ -65,11 +55,6 @@ static WAITERS: Mutex<Option<HashMap<String, mpsc::Sender<Decision>>>> = Mutex::
 static SUBS: Mutex<Option<LinkSubs>> = Mutex::new(None);
 
 type LinkSubs = Vec<Box<dyn FnOnce() + Send>>;
-/// The mode-request retry's generation: a new install (or an uninstall)
-/// supersedes the previous retry thread.
-static MODE_REQ_GEN: AtomicU64 = AtomicU64::new(0);
-/// A mode request past its window gives up (checked between retries).
-static MODE_REQUEST_GIVE_UP: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -111,38 +96,27 @@ pub fn install() {
     }));
     *lock(&SUBS) = Some(subs);
 
-    // Ask until an answer lands: the connection may still be dialing and
-    // the agent's handlers may still be binding, so one request is not
-    // enough — the retry covers every interleaving, and a shell without
-    // the agent stops at the window with its config default.
-    MODE_REQUEST_GIVE_UP.store(false, Ordering::SeqCst);
-    let my = MODE_REQ_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + MODE_REQUEST_WINDOW;
-        while MODE_REQ_GEN.load(Ordering::SeqCst) == my
-            && !MODE_REQUEST_GIVE_UP.load(Ordering::SeqCst)
-            && bus_mode().is_none()
-            && Instant::now() < deadline
-        {
-            // A failure here is "not connected yet": the next round asks
-            // again, and a success without an answer is retried the same
-            // way (the answer overwrites with the same value).
-            let _ = link::emit(MODE_REQUEST_CHANNEL, json!({}));
-            std::thread::sleep(MODE_REQUEST_INTERVAL);
-        }
-    });
+    // Reinstalling on a live link refreshes the snapshot. Initial and
+    // reconnect discovery is driven by link connection events instead.
+    if link::is_connected() {
+        request_mode();
+    }
 }
 
 /// Release the subscriptions and forget the published mode — the next
 /// session starts from its own config default and re-asks.
 pub fn uninstall() {
-    MODE_REQ_GEN.fetch_add(1, Ordering::SeqCst); // supersede the retry thread
-    MODE_REQUEST_GIVE_UP.store(true, Ordering::SeqCst);
     *lock(&SUBS) = None; // dropping the closures unsubscribes them
     *lock(&MODE) = None;
     if let Some(waiters) = lock(&WAITERS).take() {
         drop(waiters); // every blocked ask sees a disconnected channel and fails closed
     }
+}
+
+/// Request the current mode once. The agent answers with an event; failure
+/// leaves the config default in force and is not retried by a polling loop.
+pub fn request_mode() {
+    let _ = link::emit(MODE_REQUEST_CHANNEL, json!({}));
 }
 
 /// One escalation ask over the link: emit it, then block for the verdict.
@@ -159,7 +133,9 @@ pub fn ask(
     let (tx, rx) = mpsc::channel();
     {
         let mut waiters = lock(&WAITERS);
-        waiters.get_or_insert_with(HashMap::new).insert(id.clone(), tx);
+        waiters
+            .get_or_insert_with(HashMap::new)
+            .insert(id.clone(), tx);
     }
     let emit = link::emit(
         ASK_CHANNEL,
@@ -260,9 +236,17 @@ mod tests {
     #[test]
     fn the_agent_mode_beats_the_config_default() {
         set_bus_mode(None);
-        assert_eq!(effective(Mode::WorkspaceWrite), Mode::WorkspaceWrite, "no answer yet: the config default");
+        assert_eq!(
+            effective(Mode::WorkspaceWrite),
+            Mode::WorkspaceWrite,
+            "no answer yet: the config default"
+        );
         set_bus_mode(Some(Mode::Readonly));
-        assert_eq!(effective(Mode::WorkspaceWrite), Mode::Readonly, "the agent's mode wins");
+        assert_eq!(
+            effective(Mode::WorkspaceWrite),
+            Mode::Readonly,
+            "the agent's mode wins"
+        );
         set_bus_mode(None);
     }
 
@@ -271,18 +255,25 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         {
             let mut waiters = lock(&WAITERS);
-            waiters.get_or_insert_with(HashMap::new).insert("ask-1".into(), tx);
+            waiters
+                .get_or_insert_with(HashMap::new)
+                .insert("ask-1".into(), tx);
         }
         answer(&json!({"id": "ask-1", "allow": true, "reason": ""}));
         let d = rx.try_recv().expect("the verdict");
         assert_eq!(d.choice, "Approve");
         assert!(d.reason.is_empty());
-        assert!(lock(&WAITERS).as_ref().map(|w| w.is_empty()).unwrap_or(true));
+        assert!(lock(&WAITERS)
+            .as_ref()
+            .map(|w| w.is_empty())
+            .unwrap_or(true));
 
         let (tx, rx) = mpsc::channel();
         {
             let mut waiters = lock(&WAITERS);
-            waiters.get_or_insert_with(HashMap::new).insert("ask-2".into(), tx);
+            waiters
+                .get_or_insert_with(HashMap::new)
+                .insert("ask-2".into(), tx);
         }
         answer(&json!({"id": "ask-2", "allow": false, "reason": "nope"}));
         let d = rx.try_recv().expect("the verdict");

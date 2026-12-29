@@ -39,6 +39,11 @@ import (
 // linkAckTimeout is how long a request waits for the child's reply (the original waits 3s for its runner's ack).
 const linkAckTimeout = 3 * time.Second
 
+// ShellDisconnectedChannel is a local, event-driven notification emitted when
+// the shell's persistent connection closes. It lets status subscribers release
+// busy holds without liveness polling.
+const ShellDisconnectedChannel = "link:shell.disconnected"
+
 // Path is the agreed location of a session's link: an AF_UNIX socket under the temp directory (Go's "unix" network
 // is OS-native on Unix and on Windows 10+), named by a salted hash of the session id so the path fits the
 // platform's sun_path limit however long the id is. A name built from the id does not: $TMPDIR (49 bytes) plus a
@@ -82,20 +87,22 @@ func linkPathLimit() int {
 
 // linkConn is one connected peer: its socket and its reader, one request at a time.
 type linkConn struct {
-	mu   sync.Mutex
-	conn net.Conn
-	rd   *bufio.Reader
-	next int
+	mu      sync.Mutex
+	conn    net.Conn
+	rd      *bufio.Reader
+	session string
+	next    int
 }
 
 // parentLink is a session's end of the link: the listener, the children it delegates, and the shell peer every Emit
 // targets.
 type parentLink struct {
-	mu    sync.Mutex
-	ln    net.Listener
-	path  string
-	conns map[string]*linkConn // by the child's own session id
-	shell *linkConn            // the kcode-shell peer (role "shell"), nil while none is connected
+	mu       sync.Mutex
+	ln       net.Listener
+	path     string
+	conns    map[string]*linkConn   // parent→child operation connections, by child session id
+	requests map[*linkConn]struct{} // independent child→parent request connections
+	shell    *linkConn              // the kcode-shell peer (role "shell")
 }
 
 // listenParentLink starts the session's link at the agreed path.
@@ -113,7 +120,7 @@ func listenParentLink(sessionID string) (*parentLink, error) {
 		return nil, fmt.Errorf("the parent link cannot listen at %s: %w", path, err)
 	}
 	_ = os.Chmod(path, 0o600) // the link is this user's
-	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}}
+	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}, requests: map[*linkConn]struct{}{}}
 	go l.accept(ln)
 	return l, nil
 }
@@ -122,14 +129,18 @@ func (l *parentLink) close() {
 	l.mu.Lock()
 	ln := l.ln
 	conns := l.conns
+	requests := l.requests
 	shell := l.shell
-	l.ln, l.conns, l.shell = nil, map[string]*linkConn{}, nil
+	l.ln, l.conns, l.requests, l.shell = nil, map[string]*linkConn{}, map[*linkConn]struct{}{}, nil
 	l.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
 	}
 	os.Remove(l.path)
 	for _, c := range conns {
+		_ = c.conn.Close()
+	}
+	for c := range requests {
 		_ = c.conn.Close()
 	}
 	if shell != nil {
@@ -176,9 +187,11 @@ func (l *parentLink) first(conn net.Conn) {
 		return
 	}
 	c := l.hello(conn, rd, open.Hello.Session, open.Hello.Role)
-	// Only the shell is served for unsolicited lines (its events): a child's connection carries the server's own
-	// request/reply traffic, whose reply op() reads — a second reader on the same stream would steal those replies.
-	if open.Hello.Role == "shell" {
+	// A shell connection carries events. A request connection carries
+	// child→parent operations (including permission forwarding). The normal
+	// child connection carries replies to parent→child operations, so a second
+	// reader on that stream would steal replies from op().
+	if open.Hello.Role == "shell" || open.Hello.Role == "request" {
 		l.serve(c)
 	}
 }
@@ -186,8 +199,15 @@ func (l *parentLink) first(conn net.Conn) {
 // hello registers the connection, replacing an earlier one for the same peer (a reconnect replaces its own). The
 // shell's role parks the connection as the Emit target instead of among the children.
 func (l *parentLink) hello(conn net.Conn, rd *bufio.Reader, session, role string) *linkConn {
-	c := &linkConn{conn: conn, rd: rd}
+	c := &linkConn{conn: conn, rd: rd, session: session}
 	l.mu.Lock()
+	if role == "request" {
+		// A permission request names the same child as its normal operation
+		// connection, but must never replace or close that connection.
+		l.requests[c] = struct{}{}
+		l.mu.Unlock()
+		return c
+	}
 	if role == "shell" {
 		old := l.shell
 		l.shell = c
@@ -205,9 +225,10 @@ func (l *parentLink) hello(conn net.Conn, rd *bufio.Reader, session, role string
 	return c
 }
 
-// serve is one peer's read loop: an event dispatches to the channel's On handlers, an operation is answered (nothing
-// registers server-side operations today — the children answer, they never ask, and the shell speaks events), and a
-// line that is neither ends the connection.
+// serve is one peer's read loop: an event dispatches to the channel's On
+// handlers, and an operation dispatches to its registered server handler.
+// Each connection has its own goroutine, so a prompt on a child request
+// connection cannot block shell status traffic.
 func (l *parentLink) serve(c *linkConn) {
 	for {
 		line, err := c.rd.ReadBytes('\n')
@@ -215,26 +236,31 @@ func (l *parentLink) serve(c *linkConn) {
 			l.forget(c)
 			return
 		}
-		var msg struct {
-			ID    *float64 `json:"id"`
-			Op    string   `json:"op"`
-			Event *struct {
-				Channel string `json:"channel"`
-				Data    any    `json:"data"`
-			} `json:"event"`
-		}
+		var msg map[string]any
 		if json.Unmarshal(line, &msg) != nil {
 			l.forget(c)
 			return
 		}
-		switch {
-		case msg.Event != nil && msg.Event.Channel != "":
-			dispatch(msg.Event.Channel, msg.Event.Data)
-		case msg.Op != "" && msg.ID != nil:
-			reply := map[string]any{"id": *msg.ID, "ok": false, "error": fmt.Sprintf("unknown link operation %q", msg.Op)}
+		if event, _ := msg["event"].(map[string]any); event != nil {
+			channel, _ := event["channel"].(string)
+			if channel != "" {
+				dispatch(channel, event["data"])
+				continue
+			}
+		}
+		op, _ := msg["op"].(string)
+		id, hasID := msg["id"].(float64)
+		if op != "" && hasID {
+			data, err := dispatchOperation(c.session, op, msg)
+			reply := map[string]any{"id": id, "ok": err == nil}
+			if err != nil {
+				reply["error"] = err.Error()
+			} else if data != nil {
+				reply["data"] = data
+			}
 			out, _ := json.Marshal(reply)
 			c.mu.Lock()
-			_ = c.conn.SetDeadline(time.Now().Add(linkAckTimeout))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(linkAckTimeout))
 			_, _ = c.conn.Write(append(out, '\n'))
 			c.mu.Unlock()
 		}
@@ -245,7 +271,8 @@ func (l *parentLink) serve(c *linkConn) {
 // it is still the one in that slot (a reconnect already replaced it).
 func (l *parentLink) forget(c *linkConn) {
 	l.mu.Lock()
-	if l.shell == c {
+	shellDisconnected := l.shell == c
+	if shellDisconnected {
 		l.shell = nil
 	}
 	for session, held := range l.conns {
@@ -253,8 +280,12 @@ func (l *parentLink) forget(c *linkConn) {
 			delete(l.conns, session)
 		}
 	}
+	delete(l.requests, c)
 	l.mu.Unlock()
 	_ = c.conn.Close()
+	if shellDisconnected {
+		dispatch(ShellDisconnectedChannel, map[string]any{"session": c.session})
+	}
 }
 
 // op sends one operation to the named child and waits for its reply: the reply's `data` (nil when the operation
@@ -263,7 +294,7 @@ func (l *parentLink) forget(c *linkConn) {
 // its own answer off — so the connection is closed and forgotten, and the child is "no link to that child" until a
 // later hello replaces it. A refusal (a well-formed {"ok":false}) is an answer, not a failure: the channel is still
 // in step and stays.
-func (l *parentLink) op(session string, request map[string]any) (any, error) {
+func (l *parentLink) op(session string, request map[string]any, timeout time.Duration) (any, error) {
 	l.mu.Lock()
 	c := l.conns[session]
 	l.mu.Unlock()
@@ -278,7 +309,7 @@ func (l *parentLink) op(session string, request map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = c.conn.SetDeadline(time.Now().Add(linkAckTimeout))
+	_ = c.conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := c.conn.Write(append(line, '\n')); err != nil {
 		l.drop(session, c)
 		return nil, err
@@ -306,6 +337,17 @@ func (l *parentLink) op(session string, request map[string]any) (any, error) {
 	return r.Data, nil
 }
 
+// cancelChild closes a child's operation connection, waking any pending
+// request. It is used when the run waiting on that request is cancelled.
+func (l *parentLink) cancelChild(session string) {
+	l.mu.Lock()
+	c := l.conns[session]
+	l.mu.Unlock()
+	if c != nil {
+		l.drop(session, c)
+	}
+}
+
 // drop closes a connection that can no longer be read in step and forgets it, when it is still the session's: a later
 // hello may already have replaced it, and that one stays. The caller holds c.mu, so a concurrent op on the same child
 // waits and then finds no link — which is the truth, rather than a stream whose replies have shifted by one.
@@ -329,23 +371,19 @@ func ServeAsChild(parentSession, ownSession string, apply func(op string, reques
 	if err := ensureParentLinkDir(filepath.Dir(path), false); err != nil {
 		return // refuse to dial a socket outside a verified per-user 0700 directory
 	}
-	var conn net.Conn
-	for try := 0; try < 5 && conn == nil; try++ {
-		c, err := net.Dial("unix", path)
-		if err == nil {
-			conn = c
-		} else {
-			time.Sleep(250 * time.Millisecond) // the parent's link may still be starting
-		}
-	}
-	if conn == nil {
+	// The parent starts its listener before it launches the child, so a
+	// failed dial is a real transport failure, not a reason to poll.
+	conn, err := net.DialTimeout("unix", path, linkAckTimeout)
+	if err != nil {
 		return
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(linkAckTimeout))
 	hello, _ := json.Marshal(map[string]any{"hello": map[string]any{"session": ownSession}})
 	if _, err := conn.Write(append(hello, '\n')); err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	rd := bufio.NewReader(conn)
 	for {
 		line, err := rd.ReadBytes('\n')
@@ -370,10 +408,126 @@ func ServeAsChild(parentSession, ownSession string, apply func(op string, reques
 			}
 		}
 		out, _ := json.Marshal(reply)
+		_ = conn.SetWriteDeadline(time.Now().Add(linkAckTimeout))
 		if _, err := conn.Write(append(out, '\n')); err != nil {
 			return
 		}
 	}
+}
+
+// RequestParent sends one child→parent operation on a dedicated request
+// connection. Keeping this traffic off the parent's bg-tasks connection lets
+// that connection retain a single reply reader. Permission forwarding uses
+// this path recursively until the session with the UI answers.
+func RequestParent(parentSession, ownSession, op string, request map[string]any, timeout time.Duration) (any, error) {
+	path, err := Path(parentSession)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureParentLinkDir(filepath.Dir(path), false); err != nil {
+		return nil, err
+	}
+	conn, err := net.DialTimeout("unix", path, linkAckTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, err
+	}
+	hello, _ := json.Marshal(map[string]any{"hello": map[string]any{"session": ownSession, "role": "request"}})
+	if _, err := conn.Write(append(hello, '\n')); err != nil {
+		return nil, err
+	}
+	req := make(map[string]any, len(request)+2)
+	for k, v := range request {
+		req[k] = v
+	}
+	req["id"], req["op"] = 1, op
+	line, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(append(line, '\n')); err != nil {
+		return nil, err
+	}
+	reply, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		ID    float64 `json:"id"`
+		OK    bool    `json:"ok"`
+		Error string  `json:"error"`
+		Data  any     `json:"data"`
+	}
+	if err := json.Unmarshal(reply, &r); err != nil {
+		return nil, err
+	}
+	if r.ID != 1 {
+		return nil, errors.New("the parent replied to a different operation")
+	}
+	if !r.OK {
+		if r.Error == "" {
+			r.Error = "the parent refused the operation"
+		}
+		return nil, errors.New(r.Error)
+	}
+	return r.Data, nil
+}
+
+// OperationHandler serves one child→parent operation on this session's link.
+type OperationHandler func(childSession string, request map[string]any) (any, error)
+
+type operationSub struct {
+	id uint64
+	fn OperationHandler
+}
+
+var (
+	opMu       sync.Mutex
+	operations = map[string][]operationSub{}
+	nextOpID   uint64
+)
+
+// OnOperation registers a server-side operation and returns an idempotent
+// unsubscribe function. Multiple handlers for one name run in registration
+// order until one succeeds; normally each operation has exactly one owner.
+func OnOperation(op string, fn OperationHandler) func() {
+	opMu.Lock()
+	nextOpID++
+	id := nextOpID
+	operations[op] = append(operations[op], operationSub{id: id, fn: fn})
+	opMu.Unlock()
+	return func() {
+		opMu.Lock()
+		defer opMu.Unlock()
+		list := operations[op]
+		for i, held := range list {
+			if held.id == id {
+				operations[op] = append(list[:i], list[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func dispatchOperation(childSession, op string, request map[string]any) (any, error) {
+	opMu.Lock()
+	list := append([]operationSub(nil), operations[op]...)
+	opMu.Unlock()
+	if len(list) == 0 {
+		return nil, fmt.Errorf("unknown link operation %q", op)
+	}
+	var last error
+	for _, held := range list {
+		data, err := held.fn(childSession, request)
+		if err == nil {
+			return data, nil
+		}
+		last = err
+	}
+	return nil, last
 }
 
 // server is this process's link: one per session, started at session start by whichever extension gets there first
@@ -465,8 +619,8 @@ func dispatch(channel string, data any) {
 }
 
 // Emit pushes one event to the shell peer. It fails when the server is not listening or the shell is not connected
-// — callers treat that exactly as they treated a bus emit with no listener: the pig-pwr hold keeps asking, the
-// permission publish is retried by the shell's own request, and an ask fails closed.
+// — the shell publishes its snapshots when it connects, and an ask fails
+// closed rather than being replayed onto a second connection.
 func Emit(channel string, data any) error {
 	serverMu.Lock()
 	l := server
@@ -498,6 +652,12 @@ func Emit(channel string, data any) error {
 // SendToChild runs one operation on a child's link and returns the reply's data (nil when the operation answers with
 // none).
 func SendToChild(session string, request map[string]any) (any, error) {
+	return SendToChildWithTimeout(session, request, linkAckTimeout)
+}
+
+// SendToChildWithTimeout is SendToChild with an operation-specific deadline.
+// Long waits still have one request and one reply; the deadline is not a poll.
+func SendToChildWithTimeout(session string, request map[string]any, timeout time.Duration) (any, error) {
 	serverMu.Lock()
 	l, linkErr := server, sessionLinkErr
 	serverMu.Unlock()
@@ -510,5 +670,15 @@ func SendToChild(session string, request map[string]any) (any, error) {
 	if session == "" {
 		return nil, errors.New("the child names no session")
 	}
-	return l.op(session, request)
+	return l.op(session, request, timeout)
+}
+
+// CancelChild wakes a pending operation by closing its child connection.
+func CancelChild(session string) {
+	serverMu.Lock()
+	l := server
+	serverMu.Unlock()
+	if l != nil {
+		l.cancelChild(session)
+	}
 }
