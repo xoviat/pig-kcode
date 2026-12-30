@@ -1,6 +1,6 @@
 //! Long-command payload scripts — ONE definition shared by the host
 //! extension (`src/ext/bash.rs`) and the in-WSL runner
-//! (`bin/pig_wsl_runner.rs`): when a command's payload cannot cross the
+//! (`bin/kcode_wsl_runner.rs`): when a command's payload cannot cross the
 //! platform's single-argument ceiling, it moves into a file and the spawn
 //! becomes `bash <file>` instead of `bash -c <payload>` (or
 //! `powershell … -File <file>` instead of `-Command <payload>`) — one

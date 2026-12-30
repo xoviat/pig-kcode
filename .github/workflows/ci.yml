@@ -127,6 +127,74 @@ jobs:
       - name: test (extension)
         run: cargo test --manifest-path extensions/kcode-shell/Cargo.toml --all-targets
 
+  lock:
+    name: cargo.lock is up to date
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # One shell for every step, like the rust job above.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Regression guard for the double-compile incident (0.5.1): the npm
+      # package ships core's Cargo.toml + Cargo.lock + src/, and the wsl
+      # bootstrap builds them with `cargo build --locked` inside a distro
+      # that has NO `.cargo/config.toml` — the repo-local pig-sdk patch is
+      # invisible there. That release's lock still carried the patch's
+      # stale `[[patch.unused]]` record, so consumer cargo rewrote the lock
+      # mid-job: the runner's content-addressed cache key is hashed from
+      # those bytes, the key moved, and the second job of the version
+      # missed the cache and compiled the runner again (~38 crates). The
+      # shipped lock must therefore be exactly what a consumer's cargo
+      # keeps — checked here, before release, instead of at runtime.
+      # (extensions/kcode-shell's own lock is NOT checkable this way: its
+      # pig-sdk dependency only resolves with the staged SDK patch, which
+      # no plain consumer has; the rust job builds it in-repo instead.)
+      - name: Check core's shipped Cargo.lock the way a consumer's cargo sees it
+        run: |
+          set -euo pipefail
+          crate=extensions/kcode-shell/core
+          tmp="$(mktemp -d)"
+          cp "$crate/Cargo.toml" "$crate/Cargo.lock" "$tmp/"
+          cp -r "$crate/src" "$tmp/src"
+          cp "$crate/Cargo.lock" "$tmp/shipped.lock"
+
+          # 1. The exact flag the bootstrap builds with: refuses a lock that
+          #    does not satisfy its manifest (a dependency added to
+          #    Cargo.toml without regenerating the lock).
+          if ! (cd "$tmp" && cargo metadata --locked --format-version 1 >/dev/null); then
+            echo "::error::extensions/kcode-shell/core/Cargo.lock is out of date for its Cargo.toml (cargo metadata --locked refuses it) — regenerate it and commit the result."
+            exit 1
+          fi
+
+          # 2. Byte-for-byte against the consumer's own regeneration. Only
+          #    the repo-local patch's [[patch.unused]] record is normalized
+          #    away — in-repo cargo re-adds it on every run, consumer cargo
+          #    strips it, and the bootstrap's --locked keeps it stable either
+          #    way. Nothing else may differ: any other delta is a lock a
+          #    consumer's cargo would rewrite, moving the runner's cache key
+          #    between the first and the second job of a version.
+          (cd "$tmp" && cargo metadata --format-version 1 >/dev/null)
+          python3 - "$tmp/shipped.lock" "$tmp/Cargo.lock" <<'PY'
+          import re, sys
+
+          def norm(p):
+              s = open(p).read()
+              s = re.sub(r"(?m)^\[\[patch\.unused\]\][^\n]*\n(?:[^\n]+\n)*", "", s)
+              return s.rstrip() + "\n"
+
+          a, b = norm(sys.argv[1]), norm(sys.argv[2])
+          if a != b:
+              import difflib
+              sys.stdout.writelines(difflib.unified_diff(
+                  a.splitlines(True), b.splitlines(True),
+                  "shipped", "consumer-cargo"))
+              print("::error::extensions/kcode-shell/core/Cargo.lock would be rewritten by a consumer's cargo — the wsl runner would compile twice per version. Regenerate it outside the repo's .cargo/config.toml: copy Cargo.toml + Cargo.lock + src/ to a temp dir, run cargo metadata there, copy the lock back.")
+              sys.exit(1)
+          PY
+
   package:
     name: package (validate + pack)
     timeout-minutes: 15

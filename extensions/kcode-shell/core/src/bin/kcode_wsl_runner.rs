@@ -1,4 +1,4 @@
-//! The plugin's WSL-side runner — `pig-wsl-runner`.
+//! The plugin's WSL-side runner — `kcode-wsl-runner`.
 //!
 //! Built **from source inside the distro** by the job bootstrap (nothing
 //! binary ships with the package), then `exec`'d with the job payload. It is
@@ -15,7 +15,7 @@
 //! the command's, propagated verbatim so `finish_foreground` classifies it
 //! (denial signatures, runner-failure rules) like any other job.
 //!
-//! Usage: `pig-wsl-runner <payload.json>` (the bootstrap passes the path
+//! Usage: `kcode-wsl-runner <payload.json>` (the bootstrap passes the path
 //! and drops `PIG_WSL_PAYLOAD` from the environment).
 
 use std::io::Write;
@@ -34,7 +34,7 @@ fn main() {
     // this answers, so a binary the distro can no longer run (a glibc bump,
     // a half-copied file) falls through to a rebuild instead of dying.
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("pig-wsl-runner {}", env!("CARGO_PKG_VERSION"));
+        println!("kcode-wsl-runner {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let path = match payload_path() {
@@ -56,7 +56,7 @@ fn payload_path() -> Result<String, String> {
         .or_else(|| std::env::var("PIG_WSL_PAYLOAD").ok())
         .filter(|p| !p.is_empty())
         .ok_or_else(|| {
-            "[pig-wsl] payload: no payload path (expected argv[1] or PIG_WSL_PAYLOAD)".to_string()
+            "[kcode-wsl] payload: no payload path (expected argv[1] or PIG_WSL_PAYLOAD)".to_string()
         })
 }
 
@@ -65,37 +65,37 @@ fn payload_path() -> Result<String, String> {
 /// must never degrade into running something broader than asked.
 fn read_payload(path: &str) -> Result<Job, String> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("[pig-wsl] payload: cannot read {path}: {e}"))?;
+        .map_err(|e| format!("[kcode-wsl] payload: cannot read {path}: {e}"))?;
     let _ = std::fs::remove_file(path);
     let v: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("[pig-wsl] payload: invalid JSON: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("[kcode-wsl] payload: invalid JSON: {e}"))?;
     let version = v.get("version").and_then(Value::as_u64);
     if version != Some(PAYLOAD_VERSION) {
         return Err(format!(
-            "[pig-wsl] payload: unsupported version {version:?} (expected {PAYLOAD_VERSION})"
+            "[kcode-wsl] payload: unsupported version {version:?} (expected {PAYLOAD_VERSION})"
         ));
     }
     let mode = v
         .get("mode")
         .and_then(Value::as_str)
-        .ok_or_else(|| "[pig-wsl] payload: mode is missing".to_string())?
+        .ok_or_else(|| "[kcode-wsl] payload: mode is missing".to_string())?
         .to_string();
     let command = v
         .get("command")
         .and_then(Value::as_str)
         .filter(|c| !c.trim().is_empty())
-        .ok_or_else(|| "[pig-wsl] payload: command is missing".to_string())?
+        .ok_or_else(|| "[kcode-wsl] payload: command is missing".to_string())?
         .to_string();
     let cwd = v
         .get("cwd")
         .and_then(Value::as_str)
-        .ok_or_else(|| "[pig-wsl] payload: cwd is missing".to_string())?
+        .ok_or_else(|| "[kcode-wsl] payload: cwd is missing".to_string())?
         .to_string();
     let mut write_roots = Vec::new();
     if let Some(roots) = v.get("write_roots").and_then(Value::as_array) {
         for r in roots {
             let r = r.as_str().ok_or_else(|| {
-                "[pig-wsl] payload: write_roots entries must be strings".to_string()
+                "[kcode-wsl] payload: write_roots entries must be strings".to_string()
             })?;
             write_roots.push(r.to_string());
         }
@@ -126,7 +126,7 @@ struct Job {
 /// code (never panics — a panic inside WSL would read as a bare failure).
 fn run(job: &Job) -> i32 {
     let Some(mode) = policy::parse_mode(&job.mode) else {
-        eprintln!("[pig-wsl] payload: unknown mode {:?}", job.mode);
+        eprintln!("[kcode-wsl] payload: unknown mode {:?}", job.mode);
         return 2;
     };
     let roots = write_roots(mode, &job.write_roots);
@@ -146,7 +146,7 @@ fn run(job: &Job) -> i32 {
     // the bare path layers it over the inherited one, the confined path
     // carries it into the request (mxc clears everything else).
     let log_path = std::env::temp_dir()
-        .join(format!("pig-wsl-{}.log", sanitize(&job.job)))
+        .join(format!("kcode-wsl-{}.log", sanitize(&job.job)))
         .to_string_lossy()
         .into_owned();
     let mut spec = Spec {
@@ -203,7 +203,7 @@ fn run(job: &Job) -> i32 {
     let handle = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("[pig-wsl] spawn failed: {e}");
+            eprintln!("[kcode-wsl] spawn failed: {e}");
             return 3;
         }
     };

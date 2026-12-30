@@ -43,5 +43,5 @@ libc = "0.2"
 # this crate precisely so it shares the one `request`/`proc` definition with
 # the host instead of reimplementing the policy.
 [[bin]]
-name = "pig-wsl-runner"
-path = "src/bin/pig_wsl_runner.rs"
+name = "kcode-wsl-runner"
+path = "src/bin/kcode_wsl_runner.rs"

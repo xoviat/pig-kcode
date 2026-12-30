@@ -4,7 +4,7 @@
 //! socket, no `PIG_EXT_*` plumbing. That boundary exists so the same code can
 //! be compiled and executed somewhere the pig SDK is not available — today
 //! inside WSL, where the `wsl` bash jobs build this crate from source at job
-//! time and run [`bin@pig_wsl_runner`] to apply the very same `ContainerRequest`
+//! time and run [`bin@kcode_wsl_runner`] to apply the very same `ContainerRequest`
 //! through mxc's Bubblewrap backend.
 //!
 //! The extension crate (`kcode-shell`) is the pig-facing surface: the

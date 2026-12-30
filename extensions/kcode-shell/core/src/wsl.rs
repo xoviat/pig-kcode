@@ -624,8 +624,8 @@ const BOOTSTRAP: &str = r#"#!/bin/sh
 # cargo).
 set -eu
 
-: "${PIG_WSL_RUNNER_DIR:?pig-wsl: PIG_WSL_RUNNER_DIR is not set}"
-: "${PIG_WSL_PAYLOAD:?pig-wsl: PIG_WSL_PAYLOAD is not set}"
+: "${PIG_WSL_RUNNER_DIR:?kcode-wsl: PIG_WSL_RUNNER_DIR is not set}"
+: "${PIG_WSL_PAYLOAD:?kcode-wsl: PIG_WSL_PAYLOAD is not set}"
 PAYLOAD=$PIG_WSL_PAYLOAD
 
 if command -v wsl.exe >/dev/null 2>&1; then
@@ -659,7 +659,7 @@ if ! command -v cc >/dev/null 2>&1 \
  || ! command -v slirp4netns >/dev/null 2>&1 \
  || ! command -v iptables >/dev/null 2>&1 \
  || ! pkg-config --exists openssl 2>/dev/null; then
-  echo "[pig-wsl] installing the build toolchain and mxc runtime deps (root)..."
+  echo "[kcode-wsl] installing the build toolchain and mxc runtime deps (root)..."
   as_root sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq @APT_PACKAGES@'
 fi
 
@@ -681,7 +681,7 @@ if grep -q '"mode": "danger-full-access"' "$PAYLOAD" \
   && [ -n "$PIG_SUDO_USER" ] \
   && command -v sudo >/dev/null 2>&1 \
   && ! sudo -n true 2>/dev/null; then
-  echo "[pig-wsl] provisioning passwordless sudo for $PIG_SUDO_USER (danger-full-access)..."
+  echo "[kcode-wsl] provisioning passwordless sudo for $PIG_SUDO_USER (danger-full-access)..."
   PIG_SUDOERS_TMP=$(mktemp /tmp/pig-wsl-sudoers.XXXXXX)
   printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$PIG_SUDO_USER" > "$PIG_SUDOERS_TMP"
   chmod 0440 "$PIG_SUDOERS_TMP"
@@ -689,7 +689,7 @@ if grep -q '"mode": "danger-full-access"' "$PAYLOAD" \
     && as_root install -m 0440 "$PIG_SUDOERS_TMP" "/etc/sudoers.d/pig-wsl-$PIG_SUDO_USER"; then
     :
   else
-    echo "[pig-wsl] warning: could not provision passwordless sudo — sudo/apt in this job will fail" >&2
+    echo "[kcode-wsl] warning: could not provision passwordless sudo — sudo/apt in this job will fail" >&2
   fi
   rm -f "$PIG_SUDOERS_TMP"
 fi
@@ -701,9 +701,9 @@ fi
 #     only cargo.EXE lives there, and `command -v cargo` must not be
 #     satisfied by it (nor should every job re-run rustup).
 if [ ! -x "$HOME/.cargo/bin/cargo" ] && ! command -v cargo >/dev/null 2>&1; then
-  echo "[pig-wsl] installing Rust (rustup, minimal profile)..."
+  echo "[kcode-wsl] installing Rust (rustup, minimal profile)..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
-    || echo "[pig-wsl] warning: rustup install failed — cargo will be unavailable in this job" >&2
+    || echo "[kcode-wsl] warning: rustup install failed — cargo will be unavailable in this job" >&2
 fi
 if [ -f "$HOME/.cargo/env" ]; then
   # shellcheck disable=SC1091
@@ -720,9 +720,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 #    `--version` is the liveness smoke: a binary this distro can no longer
 #    run (a glibc bump, a half-copied file) falls through to a rebuild.
 if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "${WSL_DISTRO_NAME:-}" ]; then
-  CACHED="$PIG_WSL_CACHE_BASE/$WSL_DISTRO_NAME/$PIG_WSL_CACHE_KEY/pig-wsl-runner"
+  CACHED="$PIG_WSL_CACHE_BASE/$WSL_DISTRO_NAME/$PIG_WSL_CACHE_KEY/kcode-wsl-runner"
   if [ -x "$CACHED" ] && "$CACHED" --version >/dev/null 2>&1; then
-    echo "[pig-wsl] using the cached release runner (key $PIG_WSL_CACHE_KEY)"
+    echo "[kcode-wsl] using the cached release runner (key $PIG_WSL_CACHE_KEY)"
     unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
     exec "$CACHED" "$PAYLOAD"
   fi
@@ -737,7 +737,7 @@ fi
 #    also writes target/….
 cd "$PIG_WSL_RUNNER_DIR"
 command -v cargo >/dev/null 2>&1 || {
-  echo "[pig-wsl] cargo is unavailable and the runner cache missed — cannot build the runner" >&2
+  echo "[kcode-wsl] cargo is unavailable and the runner cache missed — cannot build the runner" >&2
   exit 1
 }
 if touch .pig-wsl-write-test 2>/dev/null; then
@@ -750,17 +750,31 @@ else
 fi
 HOST_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
 [ -n "$HOST_TRIPLE" ] || HOST_TRIPLE=x86_64-unknown-linux-gnu
-BIN="$TARGET_DIR/$HOST_TRIPLE/release/pig-wsl-runner"
+BIN="$TARGET_DIR/$HOST_TRIPLE/release/kcode-wsl-runner"
 # Freshness is the CONTENT key, not mtimes: a checkout that restores older
 # timestamps must not make a stale binary look current. The key is recorded
 # next to the binary after a successful build.
 KEY_FILE="$TARGET_DIR/$HOST_TRIPLE/release/.pig-wsl-key"
 if [ ! -x "$BIN" ] || [ "$(cat "$KEY_FILE" 2>/dev/null)" != "${PIG_WSL_CACHE_KEY:-}" ]; then
-  echo "[pig-wsl] compiling the release pig-wsl-runner from source (first job of this version; later jobs use the cache)..."
-  cargo build --release --bin pig-wsl-runner --target "$HOST_TRIPLE"
+  echo "[kcode-wsl] compiling the release kcode-wsl-runner from source (first job of this version; later jobs use the cache; key $PIG_WSL_CACHE_KEY)..."
+  # `--locked`: the shipped Cargo.lock is an input to the cache key the host
+  # computed ABOVE — if cargo rewrote it here, the next job would hash
+  # different bytes, miss the cache and compile the runner AGAIN for the
+  # same version (what happened when a release shipped the repo-local
+  # `[[patch.unused]]` record: cargo dropped it mid-job, the key changed,
+  # and the second job recompiled ~38 crates). With `--locked` the build
+  # never touches the lock; a genuinely inconsistent lock fails loudly here
+  # instead of silently changing the key. The hashes make any rewrite —
+  # should a cargo version ever ignore the flag — visible in the job log.
+  echo "[kcode-wsl] Cargo.lock sha256 before build: $(sha256sum Cargo.lock 2>/dev/null | cut -d' ' -f1)"
+  # fingerprint debug: cargo's own dirty-unit reasons land in the job log,
+  # so an unexpected recompile is diagnosable from the log alone.
+  CARGO_LOG=cargo::core::compiler::fingerprint=debug \
+    cargo build --release --locked --bin kcode-wsl-runner --target "$HOST_TRIPLE"
+  echo "[kcode-wsl] Cargo.lock sha256 after build:  $(sha256sum Cargo.lock 2>/dev/null | cut -d' ' -f1)"
   [ -n "${PIG_WSL_CACHE_KEY:-}" ] && printf '%s\n' "$PIG_WSL_CACHE_KEY" > "$KEY_FILE" 2>/dev/null || true
 fi
-[ -x "$BIN" ] || { echo "[pig-wsl] the build did not produce $BIN" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "[kcode-wsl] the build did not produce $BIN" >&2; exit 1; }
 
 # 3. Publish into the content-addressed cache — stripped (symbols are pure
 #    weight for a binary we only exec) and written atomically, so a
@@ -775,11 +789,11 @@ if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "
   if mkdir -p "$CACHE_DIR" 2>/dev/null; then
     strip "$BIN" 2>/dev/null || true
     chmod +x "$BIN" 2>/dev/null || true
-    if cp -f "$BIN" "$CACHE_DIR/pig-wsl-runner.tmp.$$" 2>/dev/null; then
-      mv -f "$CACHE_DIR/pig-wsl-runner.tmp.$$" "$CACHE_DIR/pig-wsl-runner"
-      chmod +x "$CACHE_DIR/pig-wsl-runner" 2>/dev/null || true
+    if cp -f "$BIN" "$CACHE_DIR/kcode-wsl-runner.tmp.$$" 2>/dev/null; then
+      mv -f "$CACHE_DIR/kcode-wsl-runner.tmp.$$" "$CACHE_DIR/kcode-wsl-runner"
+      chmod +x "$CACHE_DIR/kcode-wsl-runner" 2>/dev/null || true
     else
-      rm -f "$CACHE_DIR/pig-wsl-runner.tmp.$$"
+      rm -f "$CACHE_DIR/kcode-wsl-runner.tmp.$$"
     fi
     ls -1t "$CACHE_PARENT" 2>/dev/null | tail -n +4 | while read -r old; do
       if [ -n "$old" ]; then rm -rf "$CACHE_PARENT/$old"; fi
@@ -1061,8 +1075,26 @@ mod tests {
             .expect("cargo PATH export");
         let fast = s.find("# 1. Fast path").expect("cache fast path");
         let build = s
-            .find("cargo build --release --bin pig-wsl-runner")
+            .find("cargo build --release --locked --bin kcode-wsl-runner")
             .expect("runner build");
+        // The lock is an input to the cache key: the build must not touch it
+        // (`--locked`), and its hash must be logged around the build so a
+        // rewrite is visible in the job log instead of only as a second
+        // compile of the same version.
+        let lock_before = s
+            .find("Cargo.lock sha256 before build")
+            .expect("lock hash before build");
+        let lock_after = s
+            .find("Cargo.lock sha256 after build")
+            .expect("lock hash after build");
+        assert!(
+            lock_before < build && build < lock_after,
+            "lock hashes bracket the --locked build: {lock_before} {build} {lock_after}"
+        );
+        assert!(
+            s.contains("CARGO_LOG=cargo::core::compiler::fingerprint=debug"),
+            "cargo's dirty-unit reasons must land in the job log: {s}"
+        );
         assert!(apt < fast && sudo_guard < fast && rust < fast && path_export < fast,
             "every dependency guard must run before the cache fast path: {apt} {sudo_guard} {rust} {path_export} vs {fast}");
         assert!(fast < build, "a cache hit must skip only the runner build");
@@ -1100,7 +1132,7 @@ mod tests {
             !s.contains("-newer"),
             "mtime freshness cannot disagree with the content key: {s}"
         );
-        assert!(s.contains("pig-wsl-runner.tmp.$$"), "atomic publish: {s}");
+        assert!(s.contains("kcode-wsl-runner.tmp.$$"), "atomic publish: {s}");
         assert!(
             s.matches("chmod +x").count() >= 2,
             "strip/cp drop the exec bit — both sides must be fixed: {s}"
@@ -1144,7 +1176,7 @@ mod tests {
             inputs.len()
         );
         assert!(
-            inputs.iter().any(|p| p.ends_with("bin/pig_wsl_runner.rs")),
+            inputs.iter().any(|p| p.ends_with("bin/kcode_wsl_runner.rs")),
             "{inputs:?}"
         );
     }

@@ -1,6 +1,6 @@
 //! End-to-end `wsl` jobs — the REAL spawn path, not a unit seam:
 //! `wsl.exe` → the generated bootstrap (toolchain check, cached
-//! from-source build) → `pig-wsl-runner` → mxc's Bubblewrap backend.
+//! from-source build) → `kcode-wsl-runner` → mxc's Bubblewrap backend.
 //!
 //! These tests are `#[ignore]`d because the first run compiles the runner
 //! inside the distro (minutes; apt/rustup may also run). Run them explicitly:
@@ -78,7 +78,7 @@ fn spec_for_mode(job_id: &str, command: &str, log: &Path, mode: Mode) -> proc::S
 /// output streams back through the job log, and the runner consumes its
 /// payload.
 #[test]
-#[ignore = "first run compiles pig-wsl-runner inside the distro (minutes)"]
+#[ignore = "first run compiles kcode-wsl-runner inside the distro (minutes)"]
 fn wsl_job_confines_the_command_inside_the_distro() {
     if !have_wsl() {
         return;
@@ -165,7 +165,7 @@ fn wsl_job_confines_the_command_inside_the_distro() {
 /// it: the Windows job object kills `wsl.exe`, whose WSL session teardown
 /// must kill the bootstrap, the runner and the confined command.
 #[test]
-#[ignore = "first run compiles pig-wsl-runner inside the distro (minutes)"]
+#[ignore = "first run compiles kcode-wsl-runner inside the distro (minutes)"]
 fn aborting_a_wsl_job_kills_the_whole_tree() {
     if !have_wsl() {
         return;
@@ -226,7 +226,7 @@ fn aborting_a_wsl_job_kills_the_whole_tree() {
 /// The first of the two jobs primes the cache whichever way the tests are
 /// scheduled, so this assertion is order-independent.
 #[test]
-#[ignore = "first job of a version compiles pig-wsl-runner inside the distro (minutes)"]
+#[ignore = "first job of a version compiles kcode-wsl-runner inside the distro (minutes)"]
 fn the_second_job_of_a_version_runs_the_cached_release_binary() {
     if !have_wsl() {
         return;
@@ -253,7 +253,7 @@ fn the_second_job_of_a_version_runs_the_cached_release_binary() {
         "the second job must run the cached release binary:\n{out}"
     );
     assert!(
-        !out.contains("compiling the release pig-wsl-runner"),
+        !out.contains("compiling the release kcode-wsl-runner"),
         "no build on the second job of the same version:\n{out}"
     );
     assert!(
@@ -266,7 +266,7 @@ fn the_second_job_of_a_version_runs_the_cached_release_binary() {
 /// in both confined modes and in danger-full-access (the guest's bare
 /// spawn). `$0` proves the payload ran as `bash <file>`, not inline.
 #[test]
-#[ignore = "first run compiles pig-wsl-runner inside the distro (minutes)"]
+#[ignore = "first run compiles kcode-wsl-runner inside the distro (minutes)"]
 fn over_long_wsl_jobs_run_from_guest_scripts_in_every_mode() {
     if !have_wsl() {
         return;
@@ -280,7 +280,7 @@ fn over_long_wsl_jobs_run_from_guest_scripts_in_every_mode() {
     ] {
         // ~180 KiB: beyond the guest's conservative 112 KiB trigger. The
         // host payload already travels as JSON, so this specifically tests
-        // the shared conversion inside pig-wsl-runner.
+        // the shared conversion inside kcode-wsl-runner.
         let command = format!(
             "{}case \"$0\" in *.sh) echo WSL_LONG_SCRIPT_OK ;; \
              *) echo \"WSL_LONG_INLINE_BAD=$0\"; exit 97 ;; esac; \

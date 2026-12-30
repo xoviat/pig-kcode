@@ -895,7 +895,7 @@ fn finish_foreground(
         let code = e.code;
         // Runner failure first: the command NEVER RAN (init fatal). The rule
         // set follows the job: a `wsl` job's runner is the in-WSL
-        // `pig-wsl-runner`, whose fail-closed messages differ from the
+        // `kcode-wsl-runner`, whose fail-closed messages differ from the
         // Windows host runner's cygwin/msys fatals.
         let rules = if wsl {
             &crate::classify::WSL_RULES
