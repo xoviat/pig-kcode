@@ -12,9 +12,9 @@
 //!   (a `stat`), still inside the call;
 //! - causal fail-closed: validation errors return the real cause before any
 //!   spawn, never bare, never half-applied;
-//! - rapid flips collapse / no stale-policy window: `/sandbox <mode>`
-//!   updates state before returning, so every subsequent call observes it —
-//!   trivially, with no window at all;
+//! - rapid flips collapse / no stale-policy window: `/permissions <mode>`
+//!   (via the agent's broadcast) updates state before returning, so every
+//!   subsequent call observes it — trivially, with no window at all;
 //! - `/sandbox` non-blocking: there is nothing to block on (it reports the
 //!   already-converged state).
 //!
@@ -171,6 +171,29 @@ impl Engine {
                 Err(e)
             }
         }
+    }
+
+    /// Apply a mode published by the agent extension without changing an
+    /// unstarted engine (link events can arrive before session_start's
+    /// `Engine::start`). Returns the current epoch.
+    pub fn sync_mode(&self, mode: Mode) -> u64 {
+        let mut g = self.lock();
+        let Some(mut next) = g.desired.clone() else {
+            return g.epoch;
+        };
+        if next.mode != mode {
+            next.mode = mode;
+            g.epoch += 1;
+            g.desired = Some(next.clone());
+            match validate(&next) {
+                Ok(()) => {
+                    g.converged = Some(next);
+                    g.last_err = None;
+                }
+                Err(e) => g.last_err = Some(e),
+            }
+        }
+        g.epoch
     }
 
     /// `/sandbox <mode>`: update the mode dimension and converge

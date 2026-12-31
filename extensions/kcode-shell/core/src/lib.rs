@@ -15,8 +15,8 @@
 //! definition.
 //!
 //! Modules:
-//! - [`policy`] — modes, file-effect roots, `sandbox.json`, `/sandbox`
-//!   override;
+//! - [`policy`] — modes, file-effect roots, and `sandbox.json` defaults;
+//!   the mode override is owned by the agent extension;
 //! - [`runner`] — shell resolution, `ContainerRequest` build, the one spawn
 //!   path (mxc confined / bare), the convergence epoch, gh-credential
 //!   pass-through;

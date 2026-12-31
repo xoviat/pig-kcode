@@ -1,14 +1,14 @@
 //! Port of `internal/policy` + `internal/permission` + `internal/config`
-//! (plan §5): the file-effect mode model and path helpers, the process-wide
-//! `/sandbox` override, and `sandbox.json` semantics — global-only, silent
-//! project-file ignore, read-once-per-process, fail-safe defaults.
+//! (plan §5): the file-effect mode model and path helpers, and `sandbox.json`
+//! semantics — global-only, silent project-file ignore, read-once-per-process,
+//! fail-safe defaults. The mode override itself is owned by the agent
+//! extension (published over the link); the shell keeps no competing policy.
 //!
 //! Path divergence (documented in README, mirrored here): the reference reads
 //! `~/.pi/agent/sandbox.json`; as a PiG extension we read
 //! `<ConfigHome>/agent/sandbox.json`. Same filename, same schema.
 
 pub mod config;
-pub mod permission;
 
 use std::path::Path;
 
@@ -120,13 +120,12 @@ pub fn writable_roots(mode: Mode, workspace_root: &str, extra_roots: &[String]) 
     out
 }
 
-/// Process-wide `/sandbox` override beats the config default. (An approved
-/// escalation applies per call, at the tool layer.) The extension layer
-/// passes the mode the agent extension published as the config default
-/// (ext/permission.rs), so the bus value and this override are the only
-/// inputs; this stays pig-sdk-free and pure.
-pub fn resolve_effective_mode(mode_override: Option<Mode>, config_default: Mode) -> Mode {
-    mode_override.unwrap_or(config_default)
+/// Resolve the effective shell mode from the agent-published mode and the
+/// config fallback (used before the first link answer). The shell holds no
+/// override of its own; an approved escalation applies per call at the tool
+/// layer.
+pub fn resolve_effective_mode(published: Option<Mode>, config_default: Mode) -> Mode {
+    published.unwrap_or(config_default)
 }
 
 /// Home directory (Go `os.UserHomeDir`).

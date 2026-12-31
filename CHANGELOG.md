@@ -3,6 +3,22 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.5.4] - 2026-12-31
+
+- **Permission policy is owned by `kcode-agent` and mirrored through the
+  agent hierarchy.** `/permissions <mode>` now round-trips to the session's
+  agent; the root agent holds the override and publishes `mode`/`source`/
+  `revision` to its shell. A delegated child agent fetches its parent
+  agent's policy at session start and follows live changes over a persistent
+  `role: "policy"` link subscription, recursively rebroadcasting to its own
+  children. The shell keeps no local override and enforces only the
+  published policy (config remains the pre-answer fallback).
+- **Escalations already covered by policy auto-approve.** An agent whose
+  authoritative mode already grants the requested level returns an approval
+  without opening the root dialog, so a child's stale escalation to
+  `danger-full-access` no longer prompts when the parent is already
+  `danger-full-access`.
+
 ## [0.5.0] - 2026-12-27
 
 Two extensions named `kcode-agent` and `kcode-shell`, a permission model

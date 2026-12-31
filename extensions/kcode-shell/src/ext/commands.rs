@@ -57,25 +57,27 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
         );
         return CommandResult::Ok;
     }
-    // Non-blocking (and now literally synchronous): install the process-wide
-    // override, bump + converge the epoch, report. The convergence status
-    // line ("epoch N — converged: …") is not echoed here — `/permissions`
-    // with no args still shows it.
+    // The agent extension owns the policy: ask it to install the root
+    // override, wait for its ack, and let its broadcast update this shell too.
+    // A child session is refused by its agent because its policy mirrors the
+    // parent session.
     let requested = match arg {
         "read-only" => Mode::Readonly,
         "workspace-write" => Mode::WorkspaceWrite,
         _ => Mode::DangerFullAccess,
     };
-    // The process-wide override for this session's shell; the mode the
-    // agent extension published stays the base underneath it (permission.rs).
-    crate::policy::permission::set(requested);
-    let epoch = Engine::shared().set_mode(requested);
-    ctx.notify(
-        &format!(
-            "permissions: mode set to {requested} (process-wide) — epoch {epoch} converged; the next bash call runs under it."
-        ),
-        "info",
-    );
+    match crate::ext::permission::request_set(ctx, requested) {
+        Ok((applied, _source)) => {
+            let epoch = Engine::shared().set_mode(applied);
+            ctx.notify(
+                &format!(
+                    "permissions: mode set to {applied} — epoch {epoch} converged; the next bash call runs under it."
+                ),
+                "info",
+            );
+        }
+        Err(e) => ctx.notify(&format!("permissions: {e}"), "error"),
+    }
     CommandResult::Ok
 }
 
@@ -84,13 +86,7 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
 pub fn sandbox_status(ctx: &Context) -> String {
     let cfg = config_for(ctx);
     let effective = crate::ext::permission::effective(cfg.mode);
-    let source = if crate::policy::permission::get().is_some() {
-        "/permissions override"
-    } else if crate::ext::permission::bus_mode().is_some() {
-        "agent"
-    } else {
-        "config default"
-    };
+    let source = crate::ext::permission::mode_source_label();
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("sandbox mode: {effective} ({source})"));
     if effective == Mode::DangerFullAccess {

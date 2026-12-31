@@ -57,11 +57,11 @@ pub struct ResolvedCall {
 }
 
 /// Resolve escalation for bash (subject=command): placeholder normalize →
-/// pair validation → effective mode (`/permissions` override > the mode the
-/// agent extension published > config default) → approval dialogue. The
-/// model may ask for a wider level on ANY call, at any time — no prior
-/// denial is required. Nothing runs when it returns an error (fail-closed,
-/// nothing executed).
+/// pair validation → effective mode (the policy the agent extension
+/// published, else the config default before the first link answer) →
+/// approval dialogue. The model may ask for a wider level on ANY call, at
+/// any time — no prior denial is required. Nothing runs when it returns an
+/// error (fail-closed, nothing executed).
 pub fn resolve_call(
     ctx: &Context,
     params: &Value,

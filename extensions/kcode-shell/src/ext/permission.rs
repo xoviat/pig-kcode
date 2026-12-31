@@ -9,13 +9,20 @@
 //!   establishment makes one `agent:permission.request`, and reinstalling
 //!   the handlers on a live link does the same. The agent answers on
 //!   `agent:permission` (`cause:"request"`) and also publishes at its own
-//!   `session_start`. Until an answer arrives (or if the agent extension is
-//!   absent) this session's own `sandbox.json` default applies.
+//!   `session_start` (and whenever its policy changes). The agent owns the
+//!   policy (a root `/permissions` override or a child's mirrored parent
+//!   policy); the shell keeps no override of its own. Until an answer arrives
+//!   (or if the agent extension is absent) this session's own `sandbox.json`
+//!   default applies.
 //! - **asks**: an escalation emits `agent:permission.ask` with an id and
 //!   blocks on `agent:permission.answer` for the same id. The prompt itself
 //!   originates in the agent extension, where the UI is; no answer by the
 //!   deadline fails closed (`escalate::approve` turns the error into
 //!   "nothing was executed").
+//! - **set**: `/permissions <mode>` emits `agent:permission.set` and waits
+//!   for `agent:permission.set.answer`, so the root agent's override changes
+//!   once, is published to every shell, and propagates to children. A child
+//!   agent refuses the change because its policy mirrors the parent.
 //!
 //! Everything here was written against `pi.events` and only the transport
 //! moved: the channels, the payloads, the ids and the fail-closed rules are
@@ -32,6 +39,7 @@ use serde_json::{json, Value};
 use crate::escalate::Decision;
 use crate::ext::link;
 use crate::policy::Mode;
+use crate::runner::converge::Engine;
 
 /// The mode the agent extension publishes here (agent → shell).
 pub const MODE_CHANNEL: &str = "agent:permission";
@@ -41,20 +49,43 @@ pub const MODE_REQUEST_CHANNEL: &str = "agent:permission.request";
 pub const ASK_CHANNEL: &str = "agent:permission.ask";
 /// The verdict for one ask (agent → shell): id, allow, reason.
 pub const ANSWER_CHANNEL: &str = "agent:permission.answer";
+/// One `/permissions <mode>` request (shell → agent): id, mode.
+pub const SET_CHANNEL: &str = "agent:permission.set";
+/// The acknowledgement for one set request (agent → shell): id, ok, mode/source.
+pub const SET_ANSWER_CHANNEL: &str = "agent:permission.set.answer";
 
 /// How long one ask waits for the agent extension's verdict. The prompt is
 /// a human dialog — the bound exists so a missing agent (or a session that
 /// went away mid-ask) denies instead of hanging the call forever.
 const ASK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bound for one `/permissions` round-trip to the agent.
+const SET_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The mode the agent extension last published (`None` = not yet).
-static MODE: Mutex<Option<Mode>> = Mutex::new(None);
+/// One published policy snapshot from the agent extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedMode {
+    mode: Mode,
+    source: Option<String>,
+}
+
+/// The policy the agent extension last published (`None` = not yet).
+static MODE: Mutex<Option<PublishedMode>> = Mutex::new(None);
 /// In-flight asks: id → the verdict channel of the caller blocked on it.
 static WAITERS: Mutex<Option<HashMap<String, mpsc::Sender<Decision>>>> = Mutex::new(None);
+/// In-flight `/permissions` set requests: id → the caller blocked on it.
+static SET_WAITERS: Mutex<Option<HashMap<String, mpsc::Sender<SetOutcome>>>> = Mutex::new(None);
 /// The link subscriptions this extension bound for the newest session.
 static SUBS: Mutex<Option<LinkSubs>> = Mutex::new(None);
 
 type LinkSubs = Vec<Box<dyn FnOnce() + Send>>;
+
+#[derive(Debug, Clone, Default)]
+struct SetOutcome {
+    ok: bool,
+    error: String,
+    mode: Option<Mode>,
+    source: Option<String>,
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -62,20 +93,36 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The mode the agent extension published, if any.
 pub fn bus_mode() -> Option<Mode> {
-    *lock(&MODE)
+    lock(&MODE).as_ref().map(|p| p.mode)
 }
 
-/// The mode every spawn runs under: the process-wide `/permissions` override,
-/// else the mode the agent extension published, else this session's
-/// `sandbox.json` default.
+/// The source label shown by `/permissions` status.
+pub fn mode_source_label() -> String {
+    let guard = lock(&MODE);
+    match guard.as_ref() {
+        Some(p) => match p.source.as_deref() {
+            Some("override") => "/permissions override".to_string(),
+            Some("parent") => "parent agent".to_string(),
+            Some("config") => "config default".to_string(),
+            Some(other) => other.to_string(),
+            None => "agent".to_string(),
+        },
+        None => "config default".to_string(),
+    }
+}
+
+/// The mode every spawn runs under: the mode the agent extension published,
+/// else this session's `sandbox.json` default until the first answer.
 pub fn effective(config_default: Mode) -> Mode {
-    crate::policy::resolve_effective_mode(
-        crate::policy::permission::get(),
-        bus_mode().unwrap_or(config_default),
-    )
+    crate::policy::resolve_effective_mode(bus_mode(), config_default)
 }
 
-/// Wire both endpoints for this session and start asking for the current
+fn store_published(mode: Mode, source: Option<String>) {
+    *lock(&MODE) = Some(PublishedMode { mode, source });
+    let _ = Engine::shared().sync_mode(mode);
+}
+
+/// Wire the endpoints for this session and start asking for the current
 /// mode: subscribe first, then request — the agent answers on whichever
 /// path lands first. A previous session's subscriptions are released
 /// first, so a reload never answers twice.
@@ -88,11 +135,15 @@ pub fn install() {
             .and_then(Value::as_str)
             .and_then(crate::policy::parse_mode)
         {
-            *lock(&MODE) = Some(parsed);
+            let source = data.get("source").and_then(Value::as_str).map(String::from);
+            store_published(parsed, source);
         }
     }));
     subs.push(link::on(ANSWER_CHANNEL, |data| {
         answer(data);
+    }));
+    subs.push(link::on(SET_ANSWER_CHANNEL, |data| {
+        answer_set(data);
     }));
     *lock(&SUBS) = Some(subs);
 
@@ -111,12 +162,78 @@ pub fn uninstall() {
     if let Some(waiters) = lock(&WAITERS).take() {
         drop(waiters); // every blocked ask sees a disconnected channel and fails closed
     }
+    if let Some(waiters) = lock(&SET_WAITERS).take() {
+        drop(waiters);
+    }
 }
 
 /// Request the current mode once. The agent answers with an event; failure
 /// leaves the config default in force and is not retried by a polling loop.
 pub fn request_mode() {
     let _ = link::emit(MODE_REQUEST_CHANNEL, json!({}));
+}
+
+/// Ask the agent extension to install a new root policy override, and wait
+/// for its ack. The agent also broadcasts `agent:permission`, so the local
+/// mode is current even if the command returns before that event arrives.
+pub fn request_set(ctx: &Context, requested: Mode) -> Result<(Mode, String), String> {
+    let id = next_request_id("set");
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut waiters = lock(&SET_WAITERS);
+        waiters
+            .get_or_insert_with(HashMap::new)
+            .insert(id.clone(), tx);
+    }
+    let emit = link::emit(
+        SET_CHANNEL,
+        json!({
+            "id": id,
+            "mode": requested.as_str(),
+            "session": ctx.get_session_id().unwrap_or_default(),
+        }),
+    );
+    if let Err(e) = emit {
+        forget_set_waiter(&id);
+        trace_emit_failed(SET_CHANNEL, &e);
+        return Err(format!(
+            "the permission change could not reach the agent extension: {e}"
+        ));
+    }
+    let outcome = match rx.recv_timeout(SET_TIMEOUT) {
+        Ok(o) => o,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            forget_set_waiter(&id);
+            return Err(format!(
+                "the agent extension did not answer the permission change within {}s",
+                SET_TIMEOUT.as_secs()
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            forget_set_waiter(&id);
+            return Err(
+                "the permission change was dropped before the agent extension answered".to_string(),
+            );
+        }
+    };
+    if !outcome.ok {
+        return Err(if outcome.error.is_empty() {
+            "the agent extension refused the permission change".to_string()
+        } else {
+            outcome.error
+        });
+    }
+    let applied = outcome.mode.unwrap_or(requested);
+    let source = outcome.source.unwrap_or_default();
+    store_published(
+        applied,
+        if source.is_empty() {
+            None
+        } else {
+            Some(source.clone())
+        },
+    );
+    Ok((applied, source))
 }
 
 /// One escalation ask over the link: emit it, then block for the verdict.
@@ -129,7 +246,7 @@ pub fn ask(
     justification: &str,
     summary: &str,
 ) -> Result<Decision, String> {
-    let id = next_ask_id();
+    let id = next_request_id("ask");
     let (tx, rx) = mpsc::channel();
     {
         let mut waiters = lock(&WAITERS);
@@ -194,15 +311,47 @@ fn answer(data: &Value) {
     }
 }
 
+/// Route one set acknowledgement to its waiting command.
+fn answer_set(data: &Value) {
+    let Some(id) = data.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let waiter = lock(&SET_WAITERS)
+        .as_mut()
+        .and_then(|waiters| waiters.remove(id));
+    if let Some(tx) = waiter {
+        let outcome = SetOutcome {
+            ok: data.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            error: data
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            mode: data
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(crate::policy::parse_mode),
+            source: data.get("source").and_then(Value::as_str).map(String::from),
+        };
+        let _ = tx.send(outcome);
+    }
+}
+
 fn forget_waiter(id: &str) {
     if let Some(waiters) = lock(&WAITERS).as_mut() {
         waiters.remove(id);
     }
 }
 
-/// A child's ask id: process-unique and short enough to quote back in the
-/// agent's dialog (`ask-<pid>-<32-bit random>`).
-fn next_ask_id() -> String {
+fn forget_set_waiter(id: &str) {
+    if let Some(waiters) = lock(&SET_WAITERS).as_mut() {
+        waiters.remove(id);
+    }
+}
+
+/// A request id: process-unique and short enough to quote back in the
+/// agent's dialog (`ask-<pid>-<32-bit random>` / `set-...`).
+fn next_request_id(kind: &str) -> String {
     let mut b = [0u8; 4];
     let rand = if getrandom::fill(&mut b).is_ok() {
         u32::from_le_bytes(b)
@@ -212,7 +361,7 @@ fn next_ask_id() -> String {
             .map(|d| d.as_millis() as u32)
             .unwrap_or(0)
     };
-    format!("ask-{:x}-{:08x}", std::process::id(), rand)
+    format!("{kind}-{:x}-{:08x}", std::process::id(), rand)
 }
 
 // The link never fails the caller: an emission with no connection is
@@ -230,7 +379,7 @@ mod tests {
     use super::*;
 
     fn set_bus_mode(m: Option<Mode>) {
-        *lock(&MODE) = m;
+        *lock(&MODE) = m.map(|mode| PublishedMode { mode, source: None });
     }
 
     #[test]
@@ -283,5 +432,30 @@ mod tests {
         // a verdict with no id, or for an ask nobody waits on, is dropped
         answer(&json!({"allow": true}));
         answer(&json!({"id": "gone", "allow": true}));
+    }
+
+    #[test]
+    fn a_set_ack_routes_to_its_caller_and_source_is_labeled() {
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut waiters = lock(&SET_WAITERS);
+            waiters
+                .get_or_insert_with(HashMap::new)
+                .insert("set-1".into(), tx);
+        }
+        answer_set(&json!({
+            "id": "set-1", "ok": true, "mode": "danger-full-access", "source": "override"
+        }));
+        let o = rx.try_recv().expect("the acknowledgement");
+        assert!(o.ok);
+        assert_eq!(o.mode, Some(Mode::DangerFullAccess));
+        assert_eq!(o.source.as_deref(), Some("override"));
+
+        store_published(Mode::DangerFullAccess, Some("override".into()));
+        assert_eq!(mode_source_label(), "/permissions override");
+        store_published(Mode::WorkspaceWrite, Some("parent".into()));
+        assert_eq!(mode_source_label(), "parent agent");
+        set_bus_mode(None);
+        assert_eq!(mode_source_label(), "config default");
     }
 }

@@ -97,12 +97,13 @@ type linkConn struct {
 // parentLink is a session's end of the link: the listener, the children it delegates, and the shell peer every Emit
 // targets.
 type parentLink struct {
-	mu       sync.Mutex
-	ln       net.Listener
-	path     string
-	conns    map[string]*linkConn   // parent→child operation connections, by child session id
-	requests map[*linkConn]struct{} // independent child→parent request connections
-	shell    *linkConn              // the kcode-shell peer (role "shell")
+	mu         sync.Mutex
+	ln         net.Listener
+	path       string
+	conns      map[string]*linkConn   // parent→child operation connections, by child session id
+	requests   map[*linkConn]struct{} // independent child→parent request connections
+	shell      *linkConn              // the kcode-shell peer (role "shell")
+	policySubs map[string]*linkConn   // child agents subscribed to parent policy pushes, by child session id
 }
 
 // listenParentLink starts the session's link at the agreed path.
@@ -120,7 +121,7 @@ func listenParentLink(sessionID string) (*parentLink, error) {
 		return nil, fmt.Errorf("the parent link cannot listen at %s: %w", path, err)
 	}
 	_ = os.Chmod(path, 0o600) // the link is this user's
-	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}, requests: map[*linkConn]struct{}{}}
+	l := &parentLink{ln: ln, path: path, conns: map[string]*linkConn{}, requests: map[*linkConn]struct{}{}, policySubs: map[string]*linkConn{}}
 	go l.accept(ln)
 	return l, nil
 }
@@ -130,8 +131,9 @@ func (l *parentLink) close() {
 	ln := l.ln
 	conns := l.conns
 	requests := l.requests
+	policySubs := l.policySubs
 	shell := l.shell
-	l.ln, l.conns, l.requests, l.shell = nil, map[string]*linkConn{}, map[*linkConn]struct{}{}, nil
+	l.ln, l.conns, l.requests, l.policySubs, l.shell = nil, map[string]*linkConn{}, map[*linkConn]struct{}{}, map[string]*linkConn{}, nil
 	l.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
@@ -141,6 +143,9 @@ func (l *parentLink) close() {
 		_ = c.conn.Close()
 	}
 	for c := range requests {
+		_ = c.conn.Close()
+	}
+	for _, c := range policySubs {
 		_ = c.conn.Close()
 	}
 	if shell != nil {
@@ -188,11 +193,16 @@ func (l *parentLink) first(conn net.Conn) {
 	}
 	c := l.hello(conn, rd, open.Hello.Session, open.Hello.Role)
 	// A shell connection carries events. A request connection carries
-	// child→parent operations (including permission forwarding). The normal
-	// child connection carries replies to parent→child operations, so a second
-	// reader on that stream would steal replies from op().
-	if open.Hello.Role == "shell" || open.Hello.Role == "request" {
+	// child→parent operations (including permission forwarding and policy
+	// fetches). The normal child connection carries replies to parent→child
+	// operations, so a second reader on that stream would steal replies from
+	// op(). A policy connection is one-way parent→child events; its reader only
+	// waits for the connection to close so a dead subscriber is forgotten.
+	switch open.Hello.Role {
+	case "shell", "request":
 		l.serve(c)
+	case "policy":
+		l.watchPolicy(c)
 	}
 }
 
@@ -214,6 +224,15 @@ func (l *parentLink) hello(conn net.Conn, rd *bufio.Reader, session, role string
 		l.mu.Unlock()
 		if old != nil {
 			_ = old.conn.Close() // a reconnecting shell replaces its own connection
+		}
+		return c
+	}
+	if role == "policy" {
+		old := l.policySubs[session]
+		l.policySubs[session] = c
+		l.mu.Unlock()
+		if old != nil {
+			_ = old.conn.Close() // a reconnecting child replaces its subscription
 		}
 		return c
 	}
@@ -267,8 +286,34 @@ func (l *parentLink) serve(c *linkConn) {
 	}
 }
 
-// forget closes a connection that went away and clears the slot it held — the shell's, or a child's — but only when
-// it is still the one in that slot (a reconnect already replaced it).
+// policyReadyChannel is the parent→child handshake confirming a policy
+// subscription is registered before the child fetches its first snapshot.
+const policyReadyChannel = "link:policy.ready"
+
+// watchPolicy confirms the subscription, then parks the connection until it
+// closes. Subscribers send nothing; reading detects a disconnect
+// event-driven (no polling).
+func (l *parentLink) watchPolicy(c *linkConn) {
+	ready, _ := json.Marshal(map[string]any{"event": map[string]any{"channel": policyReadyChannel, "data": map[string]any{}}})
+	c.mu.Lock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(linkAckTimeout))
+	_, err := c.conn.Write(append(ready, '\n'))
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	c.mu.Unlock()
+	if err != nil {
+		l.forget(c)
+		return
+	}
+	for {
+		if _, err := c.rd.ReadBytes('\n'); err != nil {
+			l.forget(c)
+			return
+		}
+	}
+}
+
+// forget closes a connection that went away and clears the slot it held — the shell's, a child's, or a policy
+// subscriber's — but only when it is still the one in that slot (a reconnect already replaced it).
 func (l *parentLink) forget(c *linkConn) {
 	l.mu.Lock()
 	shellDisconnected := l.shell == c
@@ -278,6 +323,11 @@ func (l *parentLink) forget(c *linkConn) {
 	for session, held := range l.conns {
 		if held == c {
 			delete(l.conns, session)
+		}
+	}
+	for session, held := range l.policySubs {
+		if held == c {
+			delete(l.policySubs, session)
 		}
 	}
 	delete(l.requests, c)
@@ -476,6 +526,96 @@ func RequestParent(parentSession, ownSession, op string, request map[string]any,
 	return r.Data, nil
 }
 
+// PolicySubscription is one persistent child→parent event connection opened
+// with role "policy": the parent pushes policy-update event frames; this side
+// dispatches them to the local link.On handlers. It carries no polling loop —
+// the reader blocks on the socket and closes when either end goes away.
+type PolicySubscription struct {
+	conn net.Conn
+	once sync.Once
+}
+
+// Close closes the subscription connection and lets its reader return.
+func (s *PolicySubscription) Close() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() { _ = s.conn.Close() })
+}
+
+// SubscribeParentPolicy connects to the parent's link as a policy subscriber.
+// Every event frame the parent pushes on this connection dispatches through
+// the local link.On registry (channel parentPolicyUpdateChannel). The returned
+// subscription stays open until Close or the parent/connection ends.
+func SubscribeParentPolicy(parentSession, ownSession string) (*PolicySubscription, error) {
+	path, err := Path(parentSession)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureParentLinkDir(filepath.Dir(path), false); err != nil {
+		return nil, err
+	}
+	conn, err := net.DialTimeout("unix", path, linkAckTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(linkAckTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	hello, _ := json.Marshal(map[string]any{"hello": map[string]any{"session": ownSession, "role": "policy"}})
+	if _, err := conn.Write(append(hello, '\n')); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	s := &PolicySubscription{conn: conn}
+	ready := make(chan error, 1)
+	var readyOnce sync.Once
+	signalReady := func(err error) {
+		readyOnce.Do(func() { ready <- err })
+	}
+	go func() {
+		defer s.Close()
+		rd := bufio.NewReader(conn)
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				signalReady(err)
+				return
+			}
+			var frame struct {
+				Event *struct {
+					Channel string `json:"channel"`
+					Data    any    `json:"data"`
+				} `json:"event"`
+			}
+			if json.Unmarshal(line, &frame) != nil || frame.Event == nil || frame.Event.Channel == "" {
+				continue
+			}
+			if frame.Event.Channel == policyReadyChannel {
+				signalReady(nil)
+				continue
+			}
+			dispatch(frame.Event.Channel, frame.Event.Data)
+		}
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			s.Close()
+			return nil, err
+		}
+		return s, nil
+	case <-time.After(linkAckTimeout):
+		s.Close()
+		return nil, errors.New("the parent did not confirm the policy subscription")
+	}
+}
+
 // OperationHandler serves one child→parent operation on this session's link.
 type OperationHandler func(childSession string, request map[string]any) (any, error)
 
@@ -648,6 +788,47 @@ func Emit(channel string, data any) error {
 	_, writeErr := c.conn.Write(append(line, '\n'))
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	return writeErr
+}
+
+// BroadcastToChildSubscribers pushes one event frame to every child agent
+// currently subscribed with role "policy" on this session's link. It is
+// event-driven: callers invoke it only when the policy actually changes. A
+// failed write forgets that subscriber; other subscribers still receive it.
+func BroadcastToChildSubscribers(channel string, data any) error {
+	serverMu.Lock()
+	l, linkErr := server, sessionLinkErr
+	serverMu.Unlock()
+	if l == nil {
+		if linkErr != nil {
+			return fmt.Errorf("the link is down: %w", linkErr)
+		}
+		return errors.New("the link is not listening")
+	}
+	line, err := json.Marshal(map[string]any{"event": map[string]any{"channel": channel, "data": data}})
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	subs := make([]*linkConn, 0, len(l.policySubs))
+	for _, c := range l.policySubs {
+		subs = append(subs, c)
+	}
+	l.mu.Unlock()
+	var firstErr error
+	for _, c := range subs {
+		c.mu.Lock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(linkAckTimeout))
+		_, writeErr := c.conn.Write(append(line, '\n'))
+		_ = c.conn.SetWriteDeadline(time.Time{})
+		c.mu.Unlock()
+		if writeErr != nil {
+			l.forget(c)
+			if firstErr == nil {
+				firstErr = writeErr
+			}
+		}
+	}
+	return firstErr
 }
 
 // SendToChild runs one operation on a child's link and returns the reply's data (nil when the operation answers with

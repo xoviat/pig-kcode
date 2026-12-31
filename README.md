@@ -106,9 +106,15 @@ Configure the default mode in `<config-home>/agent/sandbox.json`:
 | `danger-full-access` | Disable confinement for the call/session that explicitly uses this mode. |
 
 A missing file, invalid JSON, missing mode, or unknown mode falls back to
-`workspace-write`. `/permissions` changes the current session's override.
-Parent and child sessions each have their own shell policy state; an
-in-memory `/permissions` override is not implicitly inherited by a child.
+`workspace-write`. The **agent extension** owns the effective policy: a root
+session's `/permissions <mode>` override is installed in the root agent (and
+is published to its shell); a delegated child agent mirrors the parent
+agent's policy over the parent link at startup and follows later changes
+over a persistent event subscription, recursively through nested children.
+The shell keeps no override of its own — it enforces the policy the agent
+published, falling back to `sandbox.json` only until the first link answer.
+A child cannot change its mode with `/permissions`; the child agent refuses
+it because the parent policy is authoritative.
 
 The shell enforces the effective mode with mxc: ProcessContainer on Windows,
 Bubblewrap on Linux, and Seatbelt on macOS. A sandbox denial can be retried
@@ -128,10 +134,13 @@ requesting shell
   → verdict returned along the same chain
 ```
 
-Thus hidden RPC children do **not** deny merely because they have no UI, and
-pane/UI behavior is not involved. The root dialog can include a denial reason.
-Prompt work runs off link reader goroutines, and actual UI dialogs are
-serialized so they cannot overlap.
+A requesting agent whose authoritative policy already grants the requested
+mode approves silently, without showing a dialog: if the parent is already
+`danger-full-access`, a child's stale escalation to `danger-full-access` is
+automatically allowed. Thus hidden RPC children do **not** deny merely
+because they have no UI, and pane/UI behavior is not involved. The root
+dialog can include a denial reason. Prompt work runs off link reader
+goroutines, and actual UI dialogs are serialized so they cannot overlap.
 
 The prompt timeout defaults to 120 seconds and is capped at 240 seconds, below
 the shell's 300-second ask deadline. A late answer cannot reverse a timeout.
