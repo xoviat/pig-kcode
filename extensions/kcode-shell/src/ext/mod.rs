@@ -207,9 +207,10 @@ pub fn build() -> Extension {
         // `kcode-shell:status`, and we listen on
         // `kcode-shell:status.request` for a request to push one.
         events::install(ctx);
-        // The link itself: connect to this session's kcode-agent. Later
-        // outbound events reconnect on demand. Started AFTER the emitter
-        // is armed so the connect's own status lands.
+        // The link itself: its supervisor dials this session's kcode-agent
+        // (750ms after start, then every 15s while disconnected) and
+        // reconnects after later disconnects. Started AFTER the emitter is
+        // armed so the connect's own status lands.
         crate::ext::link::start(ctx.get_session_id().unwrap_or_default());
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this

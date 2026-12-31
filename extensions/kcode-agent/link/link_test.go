@@ -302,6 +302,62 @@ func TestOpCarriesTheChildsAnswer(t *testing.T) {
 	}
 }
 
+// TestEmitDoesNotDisconnectPersistentShell: Emit bounds only the write. A
+// read deadline on the shell's persistent connection makes the concurrent
+// reader time out linkAckTimeout after any Emit and forget the shell.
+func TestEmitDoesNotDisconnectPersistentShell(t *testing.T) {
+	t.Cleanup(Stop)
+	if err := Start("link-emit-persistent"); err != nil {
+		t.Fatal(err)
+	}
+	path, err := Path("link-emit-persistent")
+	if err != nil {
+		t.Fatalf("parentLinkPath: %v", err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("dial the link: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"hello":{"session":"shell-1","role":"shell"}}` + "\n")); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+
+	disconnected := make(chan struct{}, 1)
+	off := On(ShellDisconnectedChannel, func(any) {
+		select {
+		case disconnected <- struct{}{}:
+		default:
+		}
+	})
+	defer off()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := Emit("test:event", map[string]any{"n": 1}); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the shell never registered on the link: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case <-disconnected:
+		t.Fatal("Emit disconnected the persistent shell connection before the deadline")
+	case <-time.After(linkAckTimeout + 250*time.Millisecond):
+	}
+	select {
+	case <-disconnected:
+		t.Fatal("link:shell.disconnected fired after Emit's write deadline")
+	default:
+	}
+	if err := Emit("test:event", map[string]any{"n": 2}); err != nil {
+		t.Fatalf("the persistent shell connection was forgotten after Emit: %v", err)
+	}
+}
+
 func TestRequestConnectionDoesNotReplaceChildOperations(t *testing.T) {
 	t.Cleanup(Stop)
 	if err := Start("link-two-directions"); err != nil {

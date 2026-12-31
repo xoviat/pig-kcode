@@ -644,8 +644,9 @@ func Emit(channel string, data any) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.conn.SetDeadline(time.Now().Add(linkAckTimeout))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(linkAckTimeout))
 	_, writeErr := c.conn.Write(append(line, '\n'))
+	_ = c.conn.SetWriteDeadline(time.Time{})
 	return writeErr
 }
 

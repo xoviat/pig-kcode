@@ -24,14 +24,17 @@
 //! Failure is what the old bus was: a shell whose agent is not there (or
 //! not up yet) cannot emit and never receives — the mode falls back to
 //! this session's `sandbox.json` default and an ask fails closed through
-//! its own path. An outbound event reconnects on demand; nothing polls.
+//! its own path. A single generation-scoped supervisor owns dialing:
+//! 750ms after start, then every 15s while disconnected; it sleeps on a
+//! condition variable while connected. Emits fail fast while disconnected
+//! and never dial.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -46,6 +49,12 @@ const MAX_LINE_BYTES: usize = 256 * 1024;
 /// Bound connection establishment and every socket write. A peer that stops
 /// reading must never wedge a shell tool or its status emitter.
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// The first dial runs this long after [`start`], giving the agent's server a
+/// moment to bind without a tight startup race.
+const FIRST_CONNECT_DELAY: Duration = Duration::from_millis(750);
+/// Failed dials retry at this interval, and a later disconnect resumes the
+/// same schedule. While connected the supervisor sleeps on the condvar.
+const RECONNECT_DELAY: Duration = Duration::from_secs(15);
 
 /// The Go link's `linkSocketSalt`, byte-identical: both ends hash
 /// `salt + session_id`, so the derivation cannot drift.
@@ -54,24 +63,61 @@ const SALT: &str = "pi-subagents:parent-link:v1\0";
 /// The Go link's `minLinkHashHex`: a shrink may land on `p` + 8 hex chars.
 const MIN_HASHED_HEX: usize = 8;
 
-/// The connection generation: bumped by [`start`] and [`stop`], so a reader
-/// from a previous session knows it is superseded and its socket is not the
-/// one to clear or use.
-static GEN: AtomicU64 = AtomicU64::new(0);
-
-/// The live connection (the writer side; its reader uses a clone, so a
-/// blocking read never holds the lock a push needs).
-static STREAM: Mutex<Option<Connection>> = Mutex::new(None);
-/// The current generation and session, used for event-driven reconnects when
-/// an outbound event finds the link down.
-static SESSION: Mutex<Option<(u64, String)>> = Mutex::new(None);
-/// Serializes connection establishment without holding the writer lock.
-static CONNECT: Mutex<()> = Mutex::new(());
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-struct Connection {
+/// The small transport surface the supervisor needs. Production uses
+/// [`Stream`]; the supervisor tests substitute an in-memory stand-in so the
+/// schedule is deterministic on every platform.
+trait LinkStream: Send + Sized + 'static {
+    fn write_line(&mut self, line: &str) -> io::Result<()>;
+    fn read_line(&mut self) -> io::Result<String>;
+    fn shutdown(&self) -> io::Result<()>;
+}
+
+impl LinkStream for Stream {
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        Stream::write_line(self, line)
+    }
+
+    fn read_line(&mut self) -> io::Result<String> {
+        Stream::read_line(self)
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        Stream::shutdown(self)
+    }
+}
+
+struct Connection<T: LinkStream> {
     id: u64,
-    stream: Stream,
+    stream: T,
+}
+
+type Dial<T> = Arc<dyn Fn(&str) -> io::Result<(T, T)> + Send + Sync>;
+type Connected = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct Timing {
+    first_delay: Duration,
+    retry_delay: Duration,
+}
+
+struct State<T: LinkStream> {
+    generation: u64,
+    connection: Option<Connection<T>>,
+}
+
+/// The link's shared state and one supervisor per current generation. The
+/// supervisor dials and waits outside the state lock (the condvar releases it
+/// while sleeping); emit holds the lock for its bounded write so concurrent
+/// writes stay serialized. The condvar interrupts a waiting supervisor on
+/// stop or session replacement.
+struct Shared<T: LinkStream> {
+    state: Mutex<State<T>>,
+    changed: Condvar,
+    timing: Timing,
+    dial: Dial<T>,
+    connected: Connected,
 }
 
 /// The event handlers this end registered: channel → (id, handler).
@@ -84,38 +130,236 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Start the client for this session's agent. Connection loss is not polled:
-/// the next outbound event reconnects on demand.
-pub fn start(session_id: String) {
-    let my = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    drop_current();
-    *lock(&SESSION) = None;
-    if session_id.is_empty() {
-        crate::bg::dbg::trace(json!({"phase": "link_start_without_session"}));
-        return;
-    }
-    *lock(&SESSION) = Some((my, session_id));
-    std::thread::spawn(move || {
-        if let Err(err) = ensure_connected() {
-            crate::bg::dbg::trace(json!({"phase": "link_connect_failed", "err": err.to_string()}));
+impl<T: LinkStream> Shared<T> {
+    fn new(timing: Timing, dial: Dial<T>, connected: Connected) -> Self {
+        Shared {
+            state: Mutex::new(State {
+                generation: 0,
+                connection: None,
+            }),
+            changed: Condvar::new(),
+            timing,
+            dial,
+            connected,
         }
-    });
-}
-
-/// Close the connection and supersede its reader: every later emit fails
-/// until a new [`start`], and the reader loop leaves on its next line.
-pub fn stop() {
-    GEN.fetch_add(1, Ordering::SeqCst);
-    *lock(&SESSION) = None;
-    drop_current();
-}
-
-/// Shut the current connection down, if it is there.
-fn drop_current() {
-    let mut g = lock(&STREAM);
-    if let Some(s) = g.take() {
-        let _ = s.stream.shutdown();
     }
+
+    fn lock(&self) -> MutexGuard<'_, State<T>> {
+        lock(&self.state)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Start one supervisor for this generation and wake any previous one.
+    fn start(self: &Arc<Self>, session_id: String) {
+        let (my, old) = {
+            let mut state = self.lock();
+            state.generation += 1;
+            let my = state.generation;
+            let old = state.connection.take();
+            self.changed.notify_all();
+            (my, old)
+        };
+        if let Some(old) = old {
+            let _ = old.stream.shutdown();
+        }
+        if session_id.is_empty() {
+            crate::bg::dbg::trace(json!({"phase": "link_start_without_session"}));
+            return;
+        }
+        let link = Arc::clone(self);
+        std::thread::spawn(move || link.supervise(my, session_id));
+    }
+
+    /// Close the connection, supersede its reader and interrupt the supervisor.
+    fn stop(&self) {
+        let old = {
+            let mut state = self.lock();
+            state.generation += 1;
+            let old = state.connection.take();
+            self.changed.notify_all();
+            old
+        };
+        if let Some(old) = old {
+            let _ = old.stream.shutdown();
+        }
+    }
+
+    /// Wait for `delay` unless the generation changes first. The condvar
+    /// releases the state lock while sleeping.
+    fn wait_delay<'a>(
+        &self,
+        mut guard: MutexGuard<'a, State<T>>,
+        my: u64,
+        delay: Duration,
+    ) -> Option<MutexGuard<'a, State<T>>> {
+        let deadline = Instant::now() + delay;
+        loop {
+            if guard.generation != my {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Some(guard);
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Sleep on the condvar until the connection drops or the generation is
+    /// superseded — no periodic wakeups while connected.
+    fn wait_for_disconnect<'a>(
+        &self,
+        mut guard: MutexGuard<'a, State<T>>,
+        my: u64,
+    ) -> Option<MutexGuard<'a, State<T>>> {
+        loop {
+            if guard.generation != my {
+                return None;
+            }
+            if guard.connection.is_none() {
+                return Some(guard);
+            }
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn supervise(self: Arc<Self>, my: u64, session_id: String) {
+        let guard = self.lock();
+        let Some(mut guard) = self.wait_delay(guard, my, self.timing.first_delay) else {
+            return;
+        };
+        loop {
+            if guard.generation != my {
+                return;
+            }
+            // Never hold the state lock while dialing or sleeping.
+            drop(guard);
+            let outcome = (self.dial)(&session_id);
+            guard = self.lock();
+            if guard.generation != my {
+                if let Ok((stream, _)) = outcome {
+                    let _ = stream.shutdown();
+                }
+                return;
+            }
+            match outcome {
+                Ok((stream, reader)) => {
+                    if guard.connection.is_some() {
+                        let _ = stream.shutdown();
+                    } else {
+                        let id = NEXT_CONNECTION.fetch_add(1, Ordering::SeqCst);
+                        guard.connection = Some(Connection { id, stream });
+                        drop(guard);
+                        let link = Arc::clone(&self);
+                        std::thread::spawn(move || link.read_connection(reader, my, id));
+                        // Connection establishment is the event that restores both snapshots.
+                        (self.connected)();
+                        guard = self.lock();
+                        if guard.generation != my {
+                            return;
+                        }
+                        // Sleep until this connection drops, then resume the
+                        // retry schedule before the next dial.
+                        let Some(g) = self.wait_for_disconnect(guard, my) else {
+                            return;
+                        };
+                        guard = g;
+                        let Some(g) = self.wait_delay(guard, my, self.timing.retry_delay) else {
+                            return;
+                        };
+                        guard = g;
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    crate::bg::dbg::trace(
+                        json!({"phase": "link_connect_failed", "err": err.to_string()}),
+                    );
+                }
+            }
+            let Some(g) = self.wait_delay(guard, my, self.timing.retry_delay) else {
+                return;
+            };
+            guard = g;
+        }
+    }
+
+    fn read_connection(self: Arc<Self>, mut reader: T, my: u64, id: u64) {
+        while self.current_generation() == my {
+            match reader.read_line() {
+                Ok(line) => dispatch(&line),
+                Err(_) => break,
+            }
+        }
+        let mut state = self.lock();
+        if state.connection.as_ref().is_some_and(|held| held.id == id) {
+            state.connection = None;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Push one event to the agent. Fails fast while disconnected; only the
+    /// supervisor dials. If the write fails, the event is not replayed (an
+    /// approval request must never be duplicated) and the supervisor reconnects
+    /// on its schedule.
+    fn emit(&self, channel: &str, data: Value) -> io::Result<()> {
+        let line = json!({"event": {"channel": channel, "data": data}}).to_string();
+        let mut state = self.lock();
+        let result = match state.connection.as_mut() {
+            Some(connection) => connection.stream.write_line(&line),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the agent link is not connected",
+                ))
+            }
+        };
+        if result.is_err() {
+            if let Some(connection) = state.connection.take() {
+                let _ = connection.stream.shutdown();
+            }
+            self.changed.notify_all();
+        }
+        result
+    }
+
+    fn is_connected(&self) -> bool {
+        self.lock().connection.is_some()
+    }
+}
+
+fn production() -> &'static Arc<Shared<Stream>> {
+    static PRODUCTION: OnceLock<Arc<Shared<Stream>>> = OnceLock::new();
+    PRODUCTION.get_or_init(|| {
+        Arc::new(Shared::new(
+            Timing {
+                first_delay: FIRST_CONNECT_DELAY,
+                retry_delay: RECONNECT_DELAY,
+            },
+            Arc::new(dial_session),
+            Arc::new(notify_connected),
+        ))
+    })
+}
+
+/// Start the client for this session's agent. A lone supervisor owns dialing:
+/// first attempt 750ms from now, retries every 15s while disconnected, and
+/// event-driven reconnection after a later disconnect.
+pub fn start(session_id: String) {
+    production().start(session_id);
+}
+
+/// Close the connection and supersede its reader and supervisor: every later
+/// emit fails until a new [`start`], and the old supervisor cannot reconnect.
+pub fn stop() {
+    production().stop();
 }
 
 /// Subscribe a handler to the events arriving on channel. The returned
@@ -143,85 +387,27 @@ pub fn on(
     })
 }
 
-/// Push one event to the agent, connecting on demand. If the write fails,
-/// the event is not replayed (an approval request must never be duplicated);
-/// the next event establishes a fresh connection.
+/// Push one event to the agent. Fails fast with `NotConnected` while the
+/// supervisor is not connected; an outbound event never dials. If the write
+/// fails, the event is not replayed (an approval request must never be
+/// duplicated) and the supervisor reconnects on its schedule.
 pub fn emit(channel: &str, data: Value) -> io::Result<()> {
-    ensure_connected()?;
-    let line = json!({"event": {"channel": channel, "data": data}}).to_string();
-    let mut g = lock(&STREAM);
-    match g.as_mut() {
-        Some(connection) => {
-            let result = connection.stream.write_line(&line);
-            if result.is_err() {
-                let _ = connection.stream.shutdown();
-                *g = None;
-            }
-            result
-        }
-        None => Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "the agent link is not connected",
-        )),
-    }
+    production().emit(channel, data)
 }
 
 pub fn is_connected() -> bool {
-    lock(&STREAM).is_some()
+    production().is_connected()
 }
 
-/// Connect once on startup or on demand from an outbound event. A failed
-/// attempt returns to the caller; no background thread retries it.
-fn ensure_connected() -> io::Result<()> {
-    if is_connected() {
-        return Ok(());
-    }
-    let _connect = lock(&CONNECT);
-    if is_connected() {
-        return Ok(());
-    }
-    let Some((my, session_id)) = lock(&SESSION).clone() else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "the agent link is not started",
-        ));
-    };
-    if GEN.load(Ordering::SeqCst) != my {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "the agent link was superseded",
-        ));
-    }
-    let path = path(&session_id).map_err(io::Error::other)?;
+fn dial_session(session_id: &str) -> io::Result<(Stream, Stream)> {
+    let path = path(session_id).map_err(io::Error::other)?;
     check_dial_dir(path.parent().unwrap_or(Path::new(""))).map_err(io::Error::other)?;
-    let (main, reader) = connect(&path, &session_id)?;
-    let id = NEXT_CONNECTION.fetch_add(1, Ordering::SeqCst);
-    if GEN.load(Ordering::SeqCst) != my {
-        let _ = main.shutdown();
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "the agent link was superseded",
-        ));
-    }
-    *lock(&STREAM) = Some(Connection { id, stream: main });
-    std::thread::spawn(move || read_connection(reader, my, id));
-    // Connection establishment is the event that restores both snapshots.
+    connect(&path, session_id)
+}
+
+fn notify_connected() {
     crate::ext::events::publish_on_connect();
     crate::ext::permission::request_mode();
-    Ok(())
-}
-
-fn read_connection(mut reader: Stream, my: u64, id: u64) {
-    while GEN.load(Ordering::SeqCst) == my {
-        match reader.read_line() {
-            Ok(line) => dispatch(&line),
-            Err(_) => break,
-        }
-    }
-    let mut current = lock(&STREAM);
-    if current.as_ref().is_some_and(|held| held.id == id) {
-        *current = None;
-    }
 }
 
 /// Dial the agent's endpoint and say hello: this session's id with the
@@ -403,8 +589,8 @@ impl Stream {
         })
     }
 
-    /// Clone the socket for the reader: the writer stays in
-    /// `STREAM`, the pending-frame buffer belongs to whoever reads.
+    /// Clone the socket for the reader: the writer stays in the shared
+    /// connection, the pending-frame buffer belongs to whoever reads.
     fn try_clone(&self) -> io::Result<Stream> {
         self.inner.try_clone().map(|inner| Stream {
             inner,
@@ -465,6 +651,104 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn test_shared<T: LinkStream>(
+        timing: Timing,
+        dial: impl Fn(&str) -> io::Result<(T, T)> + Send + Sync + 'static,
+    ) -> Arc<Shared<T>> {
+        Arc::new(Shared::new(timing, Arc::new(dial), Arc::new(|| {})))
+    }
+
+    type FakeClosed = Arc<(Mutex<bool>, Condvar)>;
+
+    fn close_fake(closed: &FakeClosed) {
+        let (lock, changed) = &**closed;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        changed.notify_all();
+    }
+
+    /// The connection's reader end blocks here until either side closes it.
+    struct FakeStream {
+        closed: FakeClosed,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LinkStream for FakeStream {
+        fn write_line(&mut self, _line: &str) -> io::Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"));
+            }
+            let (lock, _) = &*self.closed;
+            if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+            }
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> io::Result<String> {
+            let (lock, changed) = &*self.closed;
+            let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*closed {
+                closed = changed.wait(closed).unwrap_or_else(|e| e.into_inner());
+            }
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+        }
+
+        fn shutdown(&self) -> io::Result<()> {
+            close_fake(&self.closed);
+            Ok(())
+        }
+    }
+
+    /// Dropping the test's peer closes the fake connection.
+    struct FakePeer {
+        closed: FakeClosed,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakePeer {
+        fn fail_writes(&self) {
+            self.fail_writes.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for FakePeer {
+        fn drop(&mut self) {
+            close_fake(&self.closed);
+        }
+    }
+
+    fn connected_pair() -> (FakeStream, FakeStream, FakePeer) {
+        let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            FakeStream {
+                closed: Arc::clone(&closed),
+                fail_writes: Arc::clone(&fail_writes),
+            },
+            FakeStream {
+                closed: Arc::clone(&closed),
+                fail_writes: Arc::clone(&fail_writes),
+            },
+            FakePeer {
+                closed,
+                fail_writes,
+            },
+        )
+    }
+
+    fn wait_until(deadline: Instant, mut ready: impl FnMut() -> bool, what: &str) {
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(ms(5));
+        }
+    }
 
     /// The derivation is a port: the Go `Path` and this `path` must agree
     /// byte-for-byte on the shared inputs — the salt, the hash, the shrink
@@ -509,12 +793,283 @@ mod tests {
 
     #[test]
     fn emit_without_a_connection_fails() {
-        // No pump was started for this test process's generation… but a
+        // No supervisor was started for this test process's generation… but a
         // parallel test may have one: supersede everything first.
         stop();
         assert!(
             emit("test:channel", json!({})).is_err(),
             "an emit with no connection must fail — the callers fall back exactly as with no listener"
         );
+    }
+
+    #[test]
+    fn emit_fails_fast_without_dialing_while_disconnected() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let dial_attempts = Arc::clone(&attempts);
+        let link: Arc<Shared<FakeStream>> = test_shared(
+            Timing {
+                first_delay: ms(400),
+                retry_delay: ms(400),
+            },
+            move |_session| {
+                dial_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "no listener",
+                ))
+            },
+        );
+        link.start("emit-fast".to_string());
+        let err = link
+            .emit("test:channel", json!({}))
+            .expect_err("disconnected emit must fail fast");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0, "emit must never dial");
+        link.stop();
+    }
+
+    #[test]
+    fn supervisor_schedules_first_attempt_retries_and_reconnects() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let dial_attempts = Arc::clone(&attempts);
+        let dial_times = Arc::clone(&times);
+        let dial_peers = Arc::clone(&peers);
+        let link = test_shared(
+            Timing {
+                first_delay: ms(40),
+                retry_delay: ms(60),
+            },
+            move |_session| {
+                let n = dial_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                dial_times.lock().unwrap().push(Instant::now());
+                if n <= 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "no listener",
+                    ));
+                }
+                let (main, reader, peer) = connected_pair();
+                dial_peers.lock().unwrap().push(peer);
+                Ok((main, reader))
+            },
+        );
+        let started = Instant::now();
+        link.start("schedule".to_string());
+
+        wait_until(
+            started + Duration::from_secs(2),
+            || attempts.load(Ordering::SeqCst) >= 3,
+            "supervisor never made its three scheduled attempts",
+        );
+        wait_until(
+            started + Duration::from_secs(2),
+            || link.is_connected(),
+            "the successful third attempt was never installed",
+        );
+        let installed_attempts = attempts.load(Ordering::SeqCst);
+        std::thread::sleep(ms(180));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            installed_attempts,
+            "a connected supervisor must not poll on the retry interval"
+        );
+
+        let schedule = times.lock().unwrap().clone();
+        assert_eq!(schedule.len(), 3);
+        assert!(
+            schedule[0].duration_since(started) >= ms(35),
+            "first attempt ran before the initial delay"
+        );
+        assert!(
+            schedule[1].duration_since(schedule[0]) >= ms(55),
+            "first failure retried too soon"
+        );
+        assert!(
+            schedule[2].duration_since(schedule[1]) >= ms(55),
+            "second failure retried too soon"
+        );
+
+        let dropped_at = Instant::now();
+        peers.lock().unwrap().clear();
+        wait_until(
+            dropped_at + Duration::from_secs(2),
+            || attempts.load(Ordering::SeqCst) >= 4,
+            "supervisor never reconnected after the disconnect",
+        );
+        wait_until(
+            dropped_at + Duration::from_secs(2),
+            || link.is_connected(),
+            "the post-disconnect attempt was never installed",
+        );
+        let after_disconnect = times.lock().unwrap().clone();
+        assert!(
+            after_disconnect[3].duration_since(dropped_at) >= ms(55),
+            "a later disconnect must wait the retry interval before dialing"
+        );
+        link.stop();
+        assert!(!link.is_connected());
+    }
+
+    #[test]
+    fn stop_interrupts_retry_wait_and_prevents_reconnect() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let dial_attempts = Arc::clone(&attempts);
+        let link: Arc<Shared<FakeStream>> = test_shared(
+            Timing {
+                first_delay: ms(20),
+                retry_delay: ms(60),
+            },
+            move |_session| {
+                dial_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "no listener",
+                ))
+            },
+        );
+        link.start("stop".to_string());
+        wait_until(
+            Instant::now() + Duration::from_secs(2),
+            || attempts.load(Ordering::SeqCst) >= 1,
+            "the first attempt never ran",
+        );
+        link.stop();
+        let attempts_at_stop = attempts.load(Ordering::SeqCst);
+        std::thread::sleep(ms(180));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            attempts_at_stop,
+            "a stopped generation must not reconnect"
+        );
+    }
+
+    #[test]
+    fn session_replacement_discards_stale_supervisor() {
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let dial_sessions = Arc::clone(&sessions);
+        let link: Arc<Shared<FakeStream>> = test_shared(
+            Timing {
+                first_delay: ms(120),
+                retry_delay: ms(20),
+            },
+            move |session| {
+                dial_sessions.lock().unwrap().push(session.to_string());
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "no listener",
+                ))
+            },
+        );
+        link.start("old".to_string());
+        link.start("new".to_string());
+        wait_until(
+            Instant::now() + Duration::from_secs(2),
+            || sessions.lock().unwrap().iter().any(|s| s == "new"),
+            "the replacement session never started dialing",
+        );
+        std::thread::sleep(ms(80));
+        let seen = sessions.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(|s| s == "new"),
+            "a stale generation dialed its old session: {seen:?}"
+        );
+        link.stop();
+    }
+
+    #[test]
+    fn emit_write_failure_triggers_scheduled_reconnect() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let dial_attempts = Arc::clone(&attempts);
+        let dial_times = Arc::clone(&times);
+        let dial_peers = Arc::clone(&peers);
+        let link = test_shared(
+            Timing {
+                first_delay: ms(20),
+                retry_delay: ms(60),
+            },
+            move |_session| {
+                dial_attempts.fetch_add(1, Ordering::SeqCst);
+                dial_times.lock().unwrap().push(Instant::now());
+                let (main, reader, peer) = connected_pair();
+                dial_peers.lock().unwrap().push(peer);
+                Ok((main, reader))
+            },
+        );
+        link.start("write-failure".to_string());
+        wait_until(
+            Instant::now() + Duration::from_secs(2),
+            || link.is_connected(),
+            "the first connection was never installed",
+        );
+        peers.lock().unwrap()[0].fail_writes();
+        let failed_at = Instant::now();
+        let err = link
+            .emit("test:channel", json!({}))
+            .expect_err("the failed write must be reported");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            !link.is_connected(),
+            "emit must forget a connection whose write failed"
+        );
+        wait_until(
+            failed_at + Duration::from_secs(2),
+            || attempts.load(Ordering::SeqCst) >= 2,
+            "the supervisor never retried after the failed write",
+        );
+        wait_until(
+            failed_at + Duration::from_secs(2),
+            || link.is_connected(),
+            "the retry after the failed write was never installed",
+        );
+        let retry_times = times.lock().unwrap().clone();
+        assert!(
+            retry_times[1].duration_since(failed_at) >= ms(55),
+            "a failed write must resume the retry schedule"
+        );
+        link.stop();
+    }
+
+    #[test]
+    fn stop_during_dial_discards_stale_connection() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dial_attempts = Arc::clone(&attempts);
+        let dial_started = Arc::new(Mutex::new(started_tx));
+        let dial_release = Arc::new(Mutex::new(release_rx));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let dial_peers = Arc::clone(&peers);
+        let link = test_shared(
+            Timing {
+                first_delay: ms(10),
+                retry_delay: ms(20),
+            },
+            move |_session| {
+                dial_attempts.fetch_add(1, Ordering::SeqCst);
+                let _ = dial_started.lock().unwrap().send(());
+                let _ = dial_release.lock().unwrap().recv();
+                let (main, reader, peer) = connected_pair();
+                // Keep the peer alive: an erroneously installed connection
+                // must remain observable rather than EOF away.
+                dial_peers.lock().unwrap().push(peer);
+                Ok((main, reader))
+            },
+        );
+        link.start("stale-dial".to_string());
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the dial never started");
+        link.stop();
+        release_tx.send(()).expect("release the blocked dial");
+        std::thread::sleep(ms(80));
+        assert!(
+            !link.is_connected(),
+            "a stopped dial installed its connection"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

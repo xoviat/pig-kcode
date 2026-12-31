@@ -77,7 +77,9 @@ The transport is event-driven:
 
 - shell busy changes and connection establishment publish fresh status;
 - initial discovery uses one snapshot request, not request retry loops;
-- an outbound shell event reconnects a dropped link on demand;
+- a single shell link supervisor owns dialing: the first attempt 750ms after
+  start, then 15s retries while disconnected, and a 15s retry after a later
+  disconnect;
 - shell disconnect releases the power hold without liveness probes;
 - a child's completion gate is one operation released by a status event;
 - RPC events settle child runs and deliver their final assistant message.
