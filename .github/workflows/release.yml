@@ -42,9 +42,12 @@ jobs:
 
       # prepublishOnly runs `go test`, `go vet` and `pig package validate`:
       # the runner needs a matching Go toolchain and the pig CLI.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: extensions/kcode-agent/go.mod
+          cache-dependency-path: |
+            extensions/kcode-agent/go.sum
+            pitui/go.sum
 
       - name: Install pig
         run: npm install -g @pi-in-go/pig

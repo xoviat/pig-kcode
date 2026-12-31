@@ -17,11 +17,14 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           # The newest `go` directive in the tree: extensions/kcode-agent.
           go-version-file: extensions/kcode-agent/go.mod
+          cache-dependency-path: |
+            extensions/kcode-agent/go.sum
+            pitui/go.sum
       - name: Test
         shell: bash
         run: |
@@ -56,7 +59,7 @@ jobs:
         # Git Bash on the Windows runner too, so every step is one shell.
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The extension depends on `pig-sdk`, which is not on crates.io: plain
       # cargo resolves it through the committed `.cargo/config.toml` patch,
@@ -64,7 +67,7 @@ jobs:
       # `.pig/state/pigsdk/sdk-rs-<hash>`. Checkout the PiG tree at the ref
       # whose `extensions/sdk-rs` is byte-identical to that staged SDK and
       # drop it where the patch looks.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: MichaelKinsy/PiG
           ref: v0.5.3
@@ -136,7 +139,7 @@ jobs:
         # One shell for every step, like the rust job above.
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       # Regression guard for the double-compile incident (0.5.1): the npm
       # package ships core's Cargo.toml + Cargo.lock + src/, and the wsl
@@ -200,11 +203,14 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: extensions/kcode-agent/go.mod
-      - uses: actions/setup-node@v4
+          cache-dependency-path: |
+            extensions/kcode-agent/go.sum
+            pitui/go.sum
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Install pig
