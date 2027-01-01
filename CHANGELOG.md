@@ -3,6 +3,14 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.5.7] - 2027-01-01
+
+- **Completion gates wait for the child to settle cleanly.** A background task
+  finishing while the child is idle no longer releases the parent immediately;
+  the gate now waits for the child's notification-triggered turn to start and
+  settle with no background tasks still running, so the child handles its own
+  task notification and the parent receives the resulting answer.
+
 ## [0.5.6] - 2026-12-31
 
 - **Completion gates wait out long-running background tasks.** A child's

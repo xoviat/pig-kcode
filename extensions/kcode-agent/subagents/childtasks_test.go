@@ -14,13 +14,17 @@ import (
 func setBackgroundStatusForTest(running int, active bool) {
 	bgStatusMu.Lock()
 	bgStatusRunning, bgStatusActive = running, active
+	bgAgentActive, bgSettledClean, bgSettledUnknown = false, false, false
 	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 }
 
 func TestBackgroundStatusWaitIsEventDriven(t *testing.T) {
 	t.Cleanup(releaseBackgroundStatus)
-	setBackgroundStatusForTest(1, true)
+	setBackgroundStatusForTest(0, true)
+	noteAgentStart()
+	noteBackgroundStatus(1)
+	noteAgentSettled() // the turn ended with a background task still running
 	answered := make(chan map[string]any, 1)
 	go func() { answered <- waitForBackgroundTasks(time.Second) }()
 	select {
@@ -28,20 +32,45 @@ func TestBackgroundStatusWaitIsEventDriven(t *testing.T) {
 		t.Fatalf("running task did not hold the gate: %v", got)
 	case <-time.After(20 * time.Millisecond):
 	}
-	setBackgroundStatusForTest(0, true)
+	noteBackgroundStatus(0) // the task exits while the session is idle
+	select {
+	case got := <-answered:
+		t.Fatalf("task drain released the gate before a new settled turn: %v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	noteAgentStart() // the task notification wakes a new turn
+	noteAgentSettled()
 	select {
 	case got := <-answered:
 		if got["running"] != 0 || got["known"] != true {
 			t.Fatalf("unexpected completion status: %v", got)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("status transition did not wake the gate")
+		t.Fatal("clean settlement did not wake the gate")
+	}
+}
+
+func TestBackgroundStatusKnownAfterUnknownSettle(t *testing.T) {
+	t.Cleanup(releaseBackgroundStatus)
+	setBackgroundStatusForTest(-1, true)
+	noteAgentSettled()
+	answered := make(chan map[string]any, 1)
+	go func() { answered <- waitForBackgroundTasks(time.Second) }()
+	noteBackgroundStatus(0)
+	select {
+	case got := <-answered:
+		if got["known"] != true || got["running"] != 0 {
+			t.Fatalf("known empty status did not release the idle settle: %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("known empty status did not wake the gate")
 	}
 }
 
 func TestUnknownBackgroundStatusIsNotZero(t *testing.T) {
 	t.Cleanup(releaseBackgroundStatus)
 	setBackgroundStatusForTest(-1, true)
+	noteAgentSettled()
 	got := waitForBackgroundTasks(20 * time.Millisecond)
 	if got["known"] != false || got["timedOut"] != true {
 		t.Fatalf("unknown status was treated as a verified empty queue: %v", got)

@@ -2,13 +2,16 @@ package pi_subagents
 
 // A child's background tasks, observed through the Package's link. The
 // parent's completion gate is one long-lived operation: the child subscribes
-// to its shell's status events and replies when the running count reaches
-// zero. There is no status polling loop. Both ends retain deadlines, and
-// cancelling the run closes the operation connection to wake the wait.
+// to its shell's status events and waits for an agent turn to settle with no
+// background tasks running. There is no status polling loop. Both ends retain
+// deadlines, and cancelling the run closes the operation connection to wake the
+// wait.
 
 import (
 	"sync"
 	"time"
+
+	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
 	"github.com/xoviat/pig-kcode/link"
 )
@@ -30,7 +33,65 @@ var (
 	bgStatusRunning       = -1 // -1 means subscribed but no shell status has arrived
 	bgStatusActive        bool
 	bgStatusChanged       = make(chan struct{})
+	bgAgentActive         bool
+	bgSettledClean        bool
+	bgSettledUnknown      bool
 )
+
+// Agent lifecycle events: a gate releases only after an agent_settled event
+// observed with zero running tasks (or after an unknown settle is answered by
+// a zero snapshot while the session stays idle). A task draining while the
+// session is already idle does not open the gate: its notification is about to
+// start a new turn, which must settle before the parent can be told the child
+// completed.
+func init() {
+	extensionHooks = append(extensionHooks, func(e *sdk.Extension) {
+		e.OnEvent(sdk.EventAgentStart, func(sdk.Context, map[string]any) (any, error) {
+			noteAgentStart()
+			return nil, nil
+		})
+		e.OnEvent(sdk.EventAgentSettled, func(sdk.Context, map[string]any) (any, error) {
+			noteAgentSettled()
+			return nil, nil
+		})
+	})
+}
+
+func noteAgentStart() {
+	bgStatusMu.Lock()
+	bgAgentActive = true
+	bgSettledClean, bgSettledUnknown = false, false
+	signalBackgroundStatusLocked()
+	bgStatusMu.Unlock()
+}
+
+func noteAgentSettled() {
+	bgStatusMu.Lock()
+	bgAgentActive = false
+	switch {
+	case bgStatusActive && bgStatusRunning == 0:
+		bgSettledClean, bgSettledUnknown = true, false
+	case bgStatusActive && bgStatusRunning < 0:
+		bgSettledClean, bgSettledUnknown = false, true
+	default:
+		bgSettledClean, bgSettledUnknown = false, false
+	}
+	signalBackgroundStatusLocked()
+	bgStatusMu.Unlock()
+}
+
+func noteBackgroundStatus(running int) {
+	bgStatusMu.Lock()
+	bgStatusRunning = running
+	bgStatusActive = true
+	if running != 0 {
+		bgSettledClean, bgSettledUnknown = false, false
+	} else if !bgAgentActive && bgSettledUnknown {
+		bgSettledClean, bgSettledUnknown = true, false
+	}
+	signalBackgroundStatusLocked()
+	bgStatusMu.Unlock()
+}
 
 // signalBackgroundStatusLocked broadcasts one status transition by closing
 // the current generation's channel. Waiters never need to wake periodically.
@@ -45,6 +106,7 @@ func bindBackgroundStatus() {
 	bgStatusOff, bgStatusDisconnectOff = nil, nil
 	bgStatusRunning = -1
 	bgStatusActive = true
+	bgAgentActive, bgSettledClean, bgSettledUnknown = false, false, false
 	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 	if prev != nil {
@@ -65,11 +127,7 @@ func bindBackgroundStatus() {
 		if !ok || running < 0 {
 			return
 		}
-		bgStatusMu.Lock()
-		bgStatusRunning = int(running)
-		bgStatusActive = true
-		signalBackgroundStatusLocked()
-		bgStatusMu.Unlock()
+		noteBackgroundStatus(int(running))
 	})
 	disconnect := link.On(link.ShellDisconnectedChannel, func(any) {
 		markBackgroundDisconnected()
@@ -86,6 +144,7 @@ func markBackgroundDisconnected() {
 	bgStatusMu.Lock()
 	bgStatusRunning = -1
 	bgStatusActive = false
+	bgSettledClean, bgSettledUnknown = false, false
 	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 }
@@ -96,6 +155,7 @@ func releaseBackgroundStatus() {
 	bgStatusOff, bgStatusDisconnectOff = nil, nil
 	bgStatusRunning = 0
 	bgStatusActive = false
+	bgAgentActive, bgSettledClean, bgSettledUnknown = false, false, false
 	signalBackgroundStatusLocked()
 	bgStatusMu.Unlock()
 	if off != nil {
@@ -116,17 +176,17 @@ func backgroundTaskCount() int {
 }
 
 // waitForBackgroundTasks serves the child's side of the completion gate. It
-// requests one fresh snapshot, then sleeps on status events until no tasks
-// remain, the session shuts down, or the timeout expires.
+// requests one fresh snapshot, then sleeps until the session has settled with
+// no tasks running, the shell disconnects, or the timeout expires.
 func waitForBackgroundTasks(timeout time.Duration) map[string]any {
 	_ = link.Emit(bgStatusRequest, map[string]any{})
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
 		bgStatusMu.Lock()
-		running, active, changed := bgStatusRunning, bgStatusActive, bgStatusChanged
+		running, active, clean, changed := bgStatusRunning, bgStatusActive, bgSettledClean, bgStatusChanged
 		bgStatusMu.Unlock()
-		if !active || running == 0 {
+		if !active || clean {
 			return map[string]any{"running": max(running, 0), "known": running >= 0}
 		}
 		select {
