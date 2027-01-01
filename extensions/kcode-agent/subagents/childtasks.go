@@ -137,21 +137,52 @@ func waitForBackgroundTasks(timeout time.Duration) map[string]any {
 	}
 }
 
-// waitForChildBackgroundTasks sends one wait operation and returns on its
-// reply, cancellation, or deadline. An unreachable child is already unable
-// to report work; RPC shutdown then terminates the child and its job tree.
-func waitForChildBackgroundTasks(sessionID string, done <-chan struct{}) {
+// waitForChildBackgroundTasks sends wait operations and returns true only when
+// the child reports the gate satisfied (or is unreachable, already unable to
+// report work; RPC shutdown then terminates the child and its job tree). It
+// returns false when the run's done channel closes — the overall run deadline
+// or a control action — so the caller records cancellation/timeout instead of
+// a completed run. A server-side wait that expires reports timedOut while tasks
+// are still running; the parent renews it rather than treating the timeout as
+// completion.
+func waitForChildBackgroundTasks(sessionID string, done <-chan struct{}) bool {
 	if sessionID == "" {
-		return
+		return true
 	}
-	answered := make(chan error, 1)
-	go func() {
-		_, err := link.SendToChildWithTimeout(sessionID, map[string]any{"op": "bg-tasks-wait"}, childTasksWait+childTasksTransportLimit)
-		answered <- err
-	}()
-	select {
-	case <-answered:
-	case <-done:
-		link.CancelChild(sessionID)
+	for {
+		select {
+		case <-done:
+			link.CancelChild(sessionID)
+			return false
+		default:
+		}
+		answered := make(chan childWaitReply, 1)
+		go func() {
+			data, err := link.SendToChildWithTimeout(sessionID, map[string]any{"op": "bg-tasks-wait"}, childTasksWait+childTasksTransportLimit)
+			answered <- childWaitReply{data: data, err: err}
+		}()
+		select {
+		case <-done:
+			link.CancelChild(sessionID)
+			return false
+		case reply := <-answered:
+			if reply.err != nil {
+				return true
+			}
+			if status, ok := reply.data.(map[string]any); ok {
+				if timedOut, _ := status["timedOut"].(bool); timedOut {
+					continue
+				}
+			}
+			return true
+		}
 	}
+}
+
+// childWaitReply is one wait operation's result: the child's data payload and
+// transport error. The channel carrying it is buffered (size 1) so the sender
+// never blocks when done closes and the waiting caller has already returned.
+type childWaitReply struct {
+	data any
+	err  error
 }

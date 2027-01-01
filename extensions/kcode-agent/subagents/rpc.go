@@ -248,8 +248,8 @@ func rpcChild(done <-chan struct{}, req childRequest) (childResult, error) {
 	// model — wait its background tasks out over the parent link (childtasks.go). The child's own system prompt
 	// tells it to kill them before it completes, so this is the parent's verification: the notice only lands once
 	// the child has settled AND every background task is done.
-	if req.BackgroundTasks {
-		waitForChildBackgroundTasks(req.SessionID, done)
+	if req.BackgroundTasks && !waitForChildBackgroundTasks(req.SessionID, done) {
+		return rpcCancelledResult(client, req, snapshot()), errCancelled
 	}
 
 	// The run settled: take its outcome, then stop the child — print mode disposed its runtime and exited here.

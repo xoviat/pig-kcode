@@ -2,13 +2,14 @@ name: Release
 
 # npm tokenless publish: OIDC trusted publishing (no NPM_TOKEN secret). The
 # package must list this repository + this workflow file as a trusted
-# publisher on npmjs.com.
+# publisher on npmjs.com. The publish job waits for the tag's ci workflow run
+# to complete successfully via workflow_run, so the publishing workflow file
+# (and its trusted-publisher configuration) stays unchanged.
 
 on:
-  push:
-    tags:
-      - "v*"
-      - "[0-9]*"
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -17,18 +18,26 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    if: |
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: The tag must match package.json
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           pkg="$(node -p "require('./package.json').version")"
-          if [ "$tag" != "$pkg" ]; then
-            echo "tag '$GITHUB_REF_NAME' does not match package.json version '$pkg'"
+          if [ "$version" != "$pkg" ]; then
+            echo "tag '$TAG' does not match package.json version '$pkg'"
             exit 1
           fi
 

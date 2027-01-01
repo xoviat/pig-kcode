@@ -107,7 +107,9 @@ func TestChildBackgroundGateUsesOneOperation(t *testing.T) {
 	}()
 	waitDone := make(chan struct{})
 	go func() {
-		waitForChildBackgroundTasks("child-1", nil)
+		if !waitForChildBackgroundTasks("child-1", nil) {
+			t.Errorf("gate reported cancellation")
+		}
 		close(waitDone)
 	}()
 	select {
@@ -123,6 +125,80 @@ func TestChildBackgroundGateUsesOneOperation(t *testing.T) {
 	}
 	if got := asked.Load(); got != 1 {
 		t.Fatalf("gate sent %d operations, want exactly 1", got)
+	}
+}
+
+func TestChildBackgroundGateRenewsAfterChildTimeout(t *testing.T) {
+	oldWait := childTasksWait
+	childTasksWait = time.Second
+	t.Cleanup(func() { childTasksWait = oldWait; link.Stop() })
+	if err := link.Start("gate-timeout"); err != nil {
+		t.Fatal(err)
+	}
+	path, err := link.Path("gate-timeout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"hello":{"session":"child-timeout"}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	var asked atomic.Int32
+	renewed := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	go func() {
+		rd := bufio.NewReader(conn)
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			n := asked.Add(1)
+			data := map[string]any{"running": 1, "known": true, "timedOut": true}
+			if n == 2 {
+				close(renewed)
+				<-releaseSecond
+				data = map[string]any{"running": 0, "known": true}
+			}
+			out, _ := json.Marshal(map[string]any{"id": req["id"], "ok": true, "data": data})
+			_, _ = conn.Write(append(out, '\n'))
+		}
+	}()
+	waitDone := make(chan struct{})
+	go func() {
+		if !waitForChildBackgroundTasks("child-timeout", nil) {
+			t.Errorf("gate reported cancellation")
+		}
+		close(waitDone)
+	}()
+	select {
+	case <-renewed:
+	case <-time.After(time.Second):
+		t.Fatal("timed-out wait was not renewed")
+	}
+	select {
+	case <-waitDone:
+		t.Fatal("timed-out wait released the gate while a task was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseSecond)
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("verified empty queue did not release the gate")
+	}
+	if got := asked.Load(); got != 2 {
+		t.Fatalf("gate sent %d operations, want 2", got)
 	}
 }
 
@@ -147,10 +223,9 @@ func TestChildBackgroundGateCancellationClosesOperation(t *testing.T) {
 		}
 	}()
 	done := make(chan struct{})
-	returned := make(chan struct{})
+	returned := make(chan bool, 1)
 	go func() {
-		waitForChildBackgroundTasks("child-cancel", done)
-		close(returned)
+		returned <- waitForChildBackgroundTasks("child-cancel", done)
 	}()
 	select {
 	case <-request:
@@ -159,16 +234,23 @@ func TestChildBackgroundGateCancellationClosesOperation(t *testing.T) {
 	}
 	close(done)
 	select {
-	case <-returned:
+	case completed := <-returned:
+		if completed {
+			t.Fatal("cancellation reported gate completion")
+		}
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not release the parent")
 	}
 }
 
 func TestChildBackgroundGateSkipsMissingSessionAndUnreachableChild(t *testing.T) {
-	waitForChildBackgroundTasks("", nil)
+	if !waitForChildBackgroundTasks("", nil) {
+		t.Fatal("missing session should skip the completion gate")
+	}
 	start := time.Now()
-	waitForChildBackgroundTasks("no-such-child", nil)
+	if !waitForChildBackgroundTasks("no-such-child", nil) {
+		t.Fatal("unreachable child should skip the completion gate")
+	}
 	if time.Since(start) > time.Second {
 		t.Fatal("unreachable child held the completion gate")
 	}

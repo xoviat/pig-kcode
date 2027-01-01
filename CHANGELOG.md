@@ -3,6 +3,16 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.5.6] - 2026-12-31
+
+- **Completion gates wait out long-running background tasks.** A child's
+  `bg-tasks-wait` timeout is now renewed while tasks are still running instead
+  of releasing the parent's notification early. Cancellation by the parent
+  run's overall deadline is now reported as a timeout failure rather than a
+  completed run.
+- **Releases wait for CI.** The Release workflow now publishes only after the
+  tag's `ci` workflow run completes successfully.
+
 ## [0.5.5] - 2026-12-31
 
 - **Resumed subagents keep the background-task completion gate.** Restoring a
