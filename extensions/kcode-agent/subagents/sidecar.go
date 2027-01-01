@@ -325,6 +325,7 @@ func runFromSidecar(sr sidecarRun, now time.Time) *runRecord {
 		done:      make(chan struct{}),
 		childReq: childRequest{
 			Bin: sr.Child.Bin, Args: sr.Child.Args, Stdin: sr.Child.Stdin, Cwd: sr.Child.Cwd,
+			SessionID:       sr.SessionID,
 			BackgroundTasks: backgroundTasksFromArgs(sr.Child.Args),
 		},
 		outputPath:  sr.OutputPath,

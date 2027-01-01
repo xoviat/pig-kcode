@@ -3,6 +3,15 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.5.5] - 2026-12-31
+
+- **Resumed subagents keep the background-task completion gate.** Restoring a
+  session's subagent sidecar now copies the child's pinned session id into the
+  restored child request, and `resume` backfills it from the run's launch
+  record. Previously a subagent resumed after a session reload omitted that id,
+  so the parent skipped the `bg-tasks-wait` gate and was notified while the
+  child's background tasks (for example a CI watch) were still running.
+
 ## [0.5.4] - 2026-12-31
 
 - **Permission policy is owned by `kcode-agent` and mirrored through the

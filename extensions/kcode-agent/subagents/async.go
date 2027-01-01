@@ -227,6 +227,9 @@ func steeringReceipt(message, receipt string) string {
 func resumeRun(old *runRecord, message string, timeoutMs, checkpointMs int, cwd string) *runRecord {
 	base, dir, id := old.getLaunch()
 	req := continuationRequest(base, message)
+	if req.SessionID == "" {
+		req.SessionID = id
+	}
 	if cwd != old.cwd {
 		req.Cwd = cwd // only ever fills the empty case: a run that recorded a cwd keeps launching there
 	}

@@ -87,6 +87,7 @@ func TestSidecarRoundTrip(t *testing.T) {
 	eq(t, r.outputFile(), "C:/work/answer.md", "resumed output path")
 	eq(t, r.outputMode(), "file-only", "resumed output mode")
 	eq(t, r.childReq.BackgroundTasks, true, "background-task completion capability")
+	eq(t, r.childReq.SessionID, "child-1", "completion gate's child session id")
 	eq(t, r.childReq.Bin, bin, "the recorded program still exists, so it is kept")
 	eq(t, r.childReq.Stdin, "Task: do it", "stdin")
 	eq(t, len(r.childReq.Args), 5, "arguments")
