@@ -96,6 +96,14 @@ func NewTestExtension() *sdk.Extension {
 	return e
 }
 
+// NewTestExtensionWithWake is NewTestExtension with a fake parent worker-hold
+// controller, so host tests can observe the production parent wiring.
+func NewTestExtensionWithWake(wake WorkerWake) *sdk.Extension {
+	e := sdk.New(extensionID)
+	RegisterWithWake(e, wake)
+	return e
+}
+
 // The session id a start hook binds (parent.go) — a host test that fires session_start leaves one behind for every
 // test after it, the way it leaves the session directory, so a test reads the id back and puts it where it found it.
 var (

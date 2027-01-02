@@ -53,6 +53,10 @@ func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model str
 
 func (rt *subagentRuntime) startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string) {
 	run.setTurnNotice("Background task")
+	// The parent holds the machine while the child runs; the child's own pwr
+	// hold dies with its session_shutdown, so it cannot bridge the completion
+	// notice into the parent's triggered turn.
+	rt.acquireWorkerHold(run)
 	go func() {
 		_, _, _ = rt.runAgent(nil, cwd, a, task, model, run) // its drain runs queued steer turns and settles the run
 		rt.fleet.changed()
@@ -69,6 +73,9 @@ func notifyTurnEnd(run *runRecord) {
 	rt := run.ownerRuntime()
 	if rt != nil && rt.currentGeneration() != run.sessionGen {
 		run.disposeChild()
+		if rt != nil {
+			rt.releaseWorkerHold(run)
+		}
 		return // a replaced or shut-down session must not receive the old run's notice
 	}
 	f.changed()
@@ -79,13 +86,28 @@ func notifyTurnEnd(run *runRecord) {
 			return // the run continues
 		}
 	}
-	if run.noticeSent || len(run.steps) == 0 {
+	if run.noticeSent {
 		f.mu.Unlock()
+		return // the notifier that set noticeSent still owns this run's hold until delivery
+	}
+	if len(run.steps) == 0 {
+		f.mu.Unlock()
+		run.disposeChild()
+		if rt != nil {
+			rt.releaseWorkerHold(run)
+		}
 		return
 	}
 	last := *run.steps[len(run.steps)-1]
 	run.noticeSent = true
 	f.mu.Unlock()
+	// Keep the parent's worker hold until the child is disposed and its
+	// completion notice has been sent or queued for batching.
+	defer func() {
+		if rt != nil {
+			rt.releaseWorkerHold(run)
+		}
+	}()
 	run.disposeChild()
 	if last.noticeKind == "" {
 		return // a turn its tool call reports itself
@@ -264,6 +286,7 @@ func (rt *subagentRuntime) resumeRun(old *runRecord, message string, timeoutMs, 
 	run.armDeadline()
 	run.beginSteerPump()
 	st := run.addStep(old.name, message, old.lastThinking())
+	rt.acquireWorkerHold(run)
 	go func() {
 		defer run.stopDeadline() // a settled resumed run keeps no timer, as a launched run does not
 		_, _ = runStep(run.currentDone(), run, st, req)

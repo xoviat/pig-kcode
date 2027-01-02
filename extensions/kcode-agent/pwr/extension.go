@@ -10,6 +10,10 @@
 //	agent_settled     drop it (runs settle on abort and error too)
 //	status busy=true  add kcode-shell' busy state as a hold reason
 //	status busy=false drop it; a shell disconnect drops it too
+//	worker start/end  the parent's detached async subagent workers hold the
+//	                  parent session awake (ReasonWorkers) until their
+//	                  completion notice is queued or sent; the child's own
+//	                  pwr session_shutdown must never be the only hold
 //	session_shutdown  stop the subscription, clear every reason, join the
 //	                  owner goroutine
 //
@@ -46,13 +50,89 @@ const statusKey = "pig-pwr"
 // glyph keeps the footer short.
 const statusIcon = "⚡"
 
+// WorkerWake is the per-extension-instance controller a parent session uses
+// to hold the current session awake while its detached async subagent workers
+// are active. AcquireWorker returns an idempotent release function for one
+// worker; the hold is dropped only when the last acquired worker releases.
+// After session_shutdown (or a replacement session_start) the controller
+// targets the new session, and a stale release is a no-op.
+type WorkerWake struct {
+	mu   sync.Mutex
+	sess *workerWakeSession
+}
+
+type workerWakeSession struct {
+	reasons *awake.Reasons
+	ctx     sdk.Context
+	active  int
+}
+
+// AcquireWorker adds one worker hold to the current session and returns its
+// idempotent release function. It is a no-op when pwr is disabled, shut down,
+// or no session has started yet.
+func (w *WorkerWake) AcquireWorker() func() {
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	s := w.sess
+	if s == nil {
+		w.mu.Unlock()
+		return func() {}
+	}
+	settings := readSettings(s.ctx)
+	if !settings.Enabled {
+		w.mu.Unlock()
+		return func() {}
+	}
+	s.active++
+	s.reasons.Set(awake.ReasonWorkers, true, settings.Display)
+	w.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.sess != s {
+				return // a shut-down or replaced session owns its own holds
+			}
+			if s.active > 0 {
+				s.active--
+			}
+			if s.active == 0 {
+				s.reasons.Set(awake.ReasonWorkers, false, false)
+			}
+		})
+	}
+}
+
+func (w *WorkerWake) setSession(reasons *awake.Reasons, ctx sdk.Context) {
+	w.mu.Lock()
+	w.sess = &workerWakeSession{reasons: reasons, ctx: ctx}
+	w.mu.Unlock()
+}
+
+func (w *WorkerWake) clearSession() {
+	w.mu.Lock()
+	w.sess = nil
+	w.mu.Unlock()
+}
+
 // Register wires pig-pwr's lifecycle handlers onto ext: the pig-kcode
 // package registers all four extensions' factories on one *sdk.Extension,
 // and a standalone pig-pwr still registers itself under its own name.
 func Register(ext *sdk.Extension) {
+	RegisterWithWake(ext)
+}
+
+// RegisterWithWake is Register returning the per-instance worker-hold
+// controller the root factory passes to the subagents extension. Register
+// keeps its historical signature for standalone callers.
+func RegisterWithWake(ext *sdk.Extension) *WorkerWake {
 	engine := awake.New(func(message string) {
 		diag.Logf("%s", message)
 	})
+	wake := &WorkerWake{}
 
 	// The combined hold lives outside the handlers: it is written by the
 	// agent events and by the kcode-shell subscription's reader goroutine
@@ -76,13 +156,15 @@ func Register(ext *sdk.Extension) {
 		if old != nil {
 			old.Stop()
 		}
-		reasons.Store(awake.NewReasons(engine, func(held bool) {
+		r := awake.NewReasons(engine, func(held bool) {
 			if held {
 				ctx.SetStatus(statusKey, statusIcon)
 			} else {
 				ctx.ClearStatus(statusKey)
 			}
-		}))
+		})
+		reasons.Store(r)
+		wake.setSession(r, ctx)
 		settings := readSettings(ctx)
 		if !settings.Enabled {
 			return nil, nil
@@ -129,6 +211,9 @@ func Register(ext *sdk.Extension) {
 		if w := watcher.Swap(nil); w != nil {
 			w.Stop()
 		}
+		// Detach the worker controller first so no late subagent release or
+		// acquisition can touch the session being cleared.
+		wake.clearSession()
 		// Clears every reason and joins the owner goroutine; the process is
 		// exiting either way, and a stuck flag would keep the machine up
 		// forever after Pig is gone.
@@ -146,6 +231,7 @@ func Register(ext *sdk.Extension) {
 		ctx.ClearStatus(statusKey)
 		return nil, nil
 	})
+	return wake
 }
 
 // readSettings reads the pig-pwr keys from the host's effective settings. A

@@ -315,3 +315,119 @@ func TestReasonsDefaultGraceIsThirtySeconds(t *testing.T) {
 		t.Fatalf("release delay = %v, want 30s", reasons.releaseDelay)
 	}
 }
+
+// TestReasonsWorkersSurviveRunDropAndHandoff: a parent async worker's hold
+// keeps the machine awake while the run reason drops, and a run reason that
+// comes back before the worker's grace elapses cancels the release with no
+// release/reacquire gap.
+func TestReasonsWorkersSurviveRunDropAndHandoff(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	report := &states{}
+	reasons := NewReasons(engine, report.onChange)
+	reasons.releaseDelay = 200 * time.Millisecond
+
+	reasons.Set(ReasonRun, true, false)
+	reasons.Set(ReasonWorkers, true, false)
+	waitForCalls(t, backend, 1)
+
+	// The parent's turn settles while its async child still runs: the worker
+	// reason keeps the hold.
+	reasons.Set(ReasonRun, false, false)
+	settle()
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls after run drop = %v, want the hold kept %v", got, want)
+	}
+	if !reasons.Held() {
+		t.Fatal("Held() = false while workers remain")
+	}
+
+	// The worker notice is queued and the parent's triggered turn starts:
+	// the run reason returns inside the grace window and cancels the release.
+	reasons.Set(ReasonWorkers, false, false)
+	settle()
+	if !reasons.Held() {
+		t.Fatal("Held() = false during worker release grace")
+	}
+	reasons.Set(ReasonRun, true, false)
+	settle()
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls across handoff = %v, want no release/reacquire gap %v", got, want)
+	}
+	if want := []bool{true}; !reflect.DeepEqual(report.reports(), want) {
+		t.Fatalf("status reports = %v, want uninterrupted hold %v", report.reports(), want)
+	}
+
+	// Past the cancelled window's deadline the hold is still untouched.
+	time.Sleep(300 * time.Millisecond)
+	if got, want := backend.snapshot(), []string{"acquire:system"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls after old deadline = %v, want %v", got, want)
+	}
+
+	// Settling the run for real eventually releases after the fresh grace.
+	reasons.Set(ReasonRun, false, false)
+	waitForCalls(t, backend, 2)
+	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
+	}
+}
+
+// TestReasonsWorkersAloneHold: an async child keeps the machine awake even
+// while its parent has no active agent turn.
+func TestReasonsWorkersAloneHold(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	reasons := newTestReasons(engine, nil)
+
+	reasons.Set(ReasonWorkers, true, false)
+	waitForCalls(t, backend, 1)
+	if !reasons.Held() {
+		t.Fatal("Held() = false with only the worker reason up")
+	}
+	reasons.Set(ReasonWorkers, false, false)
+	waitForCalls(t, backend, 2)
+	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
+	}
+}
+
+// TestReasonsClearDropsWorkersImmediately: root session_shutdown clears the
+// worker reason with every other reason, with no grace.
+func TestReasonsClearDropsWorkersImmediately(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	reasons := NewReasons(engine, nil) // production grace
+	reasons.Set(ReasonWorkers, true, false)
+	waitForCalls(t, backend, 1)
+	reasons.Clear()
+	waitForCalls(t, backend, 2)
+	if reasons.Held() {
+		t.Fatal("Held() = true after Clear")
+	}
+	if want := []string{"acquire:system", "release"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls = %v, want %v", backend.snapshot(), want)
+	}
+}
+
+// TestReasonsDisplayFollowsWorkers: the display flag combines the same way
+// for the worker reason as for the other independent reasons.
+func TestReasonsDisplayFollowsWorkers(t *testing.T) {
+	backend := &fake{}
+	engine := newEngine(nil, backend.platform(true))
+	reasons := newTestReasons(engine, nil)
+	reasons.Set(ReasonWorkers, true, true)
+	waitForCalls(t, backend, 1)
+	if got, want := backend.snapshot(), []string{"acquire:display"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+	reasons.Set(ReasonRun, true, false)
+	settle()
+	reasons.Set(ReasonWorkers, false, false)
+	waitForCalls(t, backend, 3)
+	if want := []string{"acquire:display", "release", "acquire:system"}; !reflect.DeepEqual(backend.snapshot(), want) {
+		t.Fatalf("calls after worker drop = %v, want %v", backend.snapshot(), want)
+	}
+	if !reasons.Held() {
+		t.Fatal("Held() = false while run remains")
+	}
+}

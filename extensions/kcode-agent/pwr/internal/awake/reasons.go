@@ -16,6 +16,11 @@ const (
 	// ReasonTasks is kcode-shell reporting at least one running task
 	// (background or foreground), over its status events.
 	ReasonTasks
+	// ReasonWorkers is a parent session with at least one detached async
+	// subagent worker still running. The parent holds it across the child's
+	// settle, disposal and completion notice so the OS cannot sleep in the
+	// gap before the notice's triggered parent turn takes ReasonRun.
+	ReasonWorkers
 )
 
 // releaseGrace is how long the hold survives after the last reason drops.
@@ -41,10 +46,12 @@ type Reasons struct {
 	engine   *Engine
 	onChange func(held bool)
 
-	run          bool
-	tasks        bool
-	runDisplay   bool
-	tasksDisplay bool
+	run            bool
+	tasks          bool
+	workers        bool
+	runDisplay     bool
+	tasksDisplay   bool
+	workersDisplay bool
 
 	held    bool
 	display bool // display flag the hold was taken with (valid when held)
@@ -81,6 +88,8 @@ func (r *Reasons) Set(reason Reason, on bool, display bool) {
 		r.run, r.runDisplay = on, display
 	case ReasonTasks:
 		r.tasks, r.tasksDisplay = on, display
+	case ReasonWorkers:
+		r.workers, r.workersDisplay = on, display
 	}
 	report := r.apply()
 	r.mu.Unlock()
@@ -95,8 +104,8 @@ func (r *Reasons) Set(reason Reason, on bool, display bool) {
 // shutting down has no resume left to protect.
 func (r *Reasons) Clear() {
 	r.mu.Lock()
-	r.run, r.tasks = false, false
-	r.runDisplay, r.tasksDisplay = false, false
+	r.run, r.tasks, r.workers = false, false, false
+	r.runDisplay, r.tasksDisplay, r.workersDisplay = false, false, false
 	report := r.releaseLocked()
 	r.mu.Unlock()
 	if report != nil {
@@ -121,8 +130,8 @@ func (r *Reasons) Held() bool {
 // the hold — and the status line — stays up until the window elapses
 // untouched, and a reason that comes back inside it cancels the release.
 func (r *Reasons) apply() func() {
-	desired := r.run || r.tasks
-	wantDisplay := (r.run && r.runDisplay) || (r.tasks && r.tasksDisplay)
+	desired := r.run || r.tasks || r.workers
+	wantDisplay := (r.run && r.runDisplay) || (r.tasks && r.tasksDisplay) || (r.workers && r.workersDisplay)
 	if desired {
 		r.cancelRelease()
 		if r.held && wantDisplay == r.display {
@@ -182,7 +191,7 @@ func (r *Reasons) releaseLocked() func() {
 // must not release the newer one early.
 func (r *Reasons) expire(generation uint64) {
 	r.mu.Lock()
-	if r.run || r.tasks || r.generation != generation {
+	if r.run || r.tasks || r.workers || r.generation != generation {
 		r.mu.Unlock()
 		return
 	}

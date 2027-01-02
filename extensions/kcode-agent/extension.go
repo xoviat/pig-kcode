@@ -29,9 +29,9 @@ import (
 // on one *sdk.Extension.
 func Extension() *sdk.Extension {
 	e := sdk.New("kcode-agent")
-	pwr.Register(e)
+	wake := pwr.RegisterWithWake(e)
 	pig_whoami.Register(e)
 	permissions.Register(e)
-	pi_subagents.Register(e)
+	pi_subagents.RegisterWithWake(e, wake)
 	return e
 }

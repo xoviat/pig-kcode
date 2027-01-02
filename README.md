@@ -344,10 +344,13 @@ commands, events, and the agent link.
 
 ## Keep awake (`pwr`)
 
-The agent extension holds the machine awake while an agent run or shell job is
-active. Holds are reference-independent reasons: dropping one reason does not
-release another. A 30-second release grace covers gaps between related turns;
-session shutdown releases immediately.
+The agent extension holds the machine awake while an agent run, shell job, or
+detached async subagent worker is active. Holds are reference-independent
+reasons: dropping one reason does not release another. The parent session — not
+the child session — owns the async-worker hold, keeping it through the child's
+settle, `session_shutdown` disposal, and completion notice until the notice is
+queued or sent; the 30-second release grace then bridges the debounce and the
+parent's triggered agent turn. Session shutdown releases immediately.
 
 | Platform | Backend | System sleep | Optional display hold |
 |---|---|---|---|
@@ -370,7 +373,8 @@ Settings under `pig-pwr`:
 ```
 
 Missing or wrongly typed values use the defaults. Shell status and disconnect
-events drive the task hold; there are no steady-state liveness requests.
+events drive the task hold; the parent subagent runtime drives the async-worker
+hold; there are no steady-state liveness requests.
 
 ## Model policy and identity (`whoami`)
 

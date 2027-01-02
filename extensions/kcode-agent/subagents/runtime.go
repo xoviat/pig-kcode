@@ -23,8 +23,10 @@ type subagentRuntime struct {
 	fleet       *fleetState
 	completions *completionNotifier
 	bg          *backgroundGate
+	wake        WorkerWake
 
 	mu                sync.Mutex
+	workers           map[*runRecord]*workerToken
 	childSessionDir   string
 	sessionID         string
 	delegatedParentID string
@@ -65,6 +67,7 @@ func newSubagentRuntime() *subagentRuntime {
 		completions: &completionNotifier{},
 		bg:          newBackgroundGate(),
 		children:    map[*childHandle]struct{}{},
+		workers:     map[*runRecord]*workerToken{},
 		slots:       make(chan struct{}, maxChildren),
 	}
 	rt.fleet = newFleetState()
@@ -113,6 +116,7 @@ func init() {
 		completions: &completions,
 		bg:          defaultBackground,
 		children:    map[*childHandle]struct{}{},
+		workers:     map[*runRecord]*workerToken{},
 		slots:       childSlots,
 	}
 	defaultRuntime.sessionCtx, defaultRuntime.sessionCancel = context.WithCancel(context.Background())
@@ -167,10 +171,14 @@ func (rt *subagentRuntime) beginSession(ctx sdk.Context, dir, id string, prov pr
 	rt.closeInspectTempFiles()
 	// Bump the generation before snapshotting/disposing children: a late child
 	// creation that returns from the previous generation is rejected by
-	// registerChildForRun instead of registering after the snapshot.
+	// registerChildForRun instead of registering after the snapshot. Worker
+	// holds from the prior generation are detached here and released after
+	// the lock; holds belonging to the new generation are kept.
 	rt.mu.Lock()
 	rt.generation++
+	oldWorkerTokens := rt.detachWorkerHoldsLocked(rt.generation)
 	rt.mu.Unlock()
+	releaseWorkerTokens(oldWorkerTokens)
 	rt.disposeChildren()
 	rt.mu.Lock()
 	oldCancel := rt.sessionCancel
@@ -414,6 +422,7 @@ func (rt *subagentRuntime) disposeChildren() {
 func (rt *subagentRuntime) shutdown() {
 	rt.mu.Lock()
 	rt.generation++
+	oldWorkerTokens := rt.detachWorkerHoldsLocked(rt.generation)
 	cancel := rt.sessionCancel
 	rt.sessionCancel = nil
 	rt.sessionCtx = nil
@@ -423,6 +432,7 @@ func (rt *subagentRuntime) shutdown() {
 	rt.linkOpOff = nil
 	rt.hostCtx, rt.hostCtxSet = sdk.Context{}, false
 	rt.mu.Unlock()
+	releaseWorkerTokens(oldWorkerTokens)
 	if cancel != nil {
 		cancel()
 	}
