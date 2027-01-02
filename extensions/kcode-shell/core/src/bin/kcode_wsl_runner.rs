@@ -15,8 +15,8 @@
 //! the command's, propagated verbatim so `finish_foreground` classifies it
 //! (denial signatures, runner-failure rules) like any other job.
 //!
-//! Usage: `kcode-wsl-runner <payload.json>` (the bootstrap passes the path
-//! and drops `PIG_WSL_PAYLOAD` from the environment).
+//! Usage: `kcode-wsl-runner <payload.json>` (the bootstrap passes the payload
+//! path as its own first argument and hands it through).
 
 use std::io::Write;
 use std::time::Duration;
@@ -48,16 +48,12 @@ fn main() {
     std::process::exit(run(&payload));
 }
 
-/// Where the payload is: argv[1] (the bootstrap's hand-over) or the env
-/// (a manual run / a debug session inside the distro).
+/// Where the payload is: argv[1] (the bootstrap's hand-over).
 fn payload_path() -> Result<String, String> {
     std::env::args()
         .nth(1)
-        .or_else(|| std::env::var("PIG_WSL_PAYLOAD").ok())
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| {
-            "[kcode-wsl] payload: no payload path (expected argv[1] or PIG_WSL_PAYLOAD)".to_string()
-        })
+        .ok_or_else(|| "[kcode-wsl] payload: no payload path (expected argv[1])".to_string())
 }
 
 /// Read and unlink the one-shot payload. Everything missing or malformed is

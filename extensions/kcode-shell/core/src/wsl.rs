@@ -1,7 +1,7 @@
 //! `wsl` bash jobs — the Windows side of the `run_in_wsl=true` parameter.
 //!
-//! One spawn on the host, **bare**: `wsl.exe -- sh <bootstrap>`, with the
-//! job payload in `PIG_WSL_PAYLOAD`. There is exactly ONE confinement and it
+//! One spawn on the host, **bare**: `wsl.exe -- sh <bootstrap> <payload>`, with
+//! the job payload path as the bootstrap's argument. There is exactly ONE confinement and it
 //! lives inside WSL — everything up to the runner (the bootstrap, the apt
 //! and rustup installs, the cargo build) is deliberately unconfined, and the
 //! runner applies the very same [`crate::runner::request`] policy through
@@ -476,12 +476,12 @@ pub fn build_spec(
     argv.push("--".to_string());
     argv.push("sh".to_string());
     argv.push(bootstrap_lnx);
+    argv.push(payload_lnx);
 
     // Same gh pass-through the host gives workspace-write confined spawns
     // (wincred is unreadable in the distro; the pair rides the process env,
     // not the payload file).
     let mut env_extra = vec![
-        ("PIG_WSL_PAYLOAD".to_string(), payload_lnx),
         ("PIG_WSL_RUNNER_DIR".to_string(), runner_lnx),
         // Content-addressed cache for the release binary: base + key (the
         // bootstrap appends `/<distro>/<key>`), so the build cost is paid
@@ -497,7 +497,7 @@ pub fn build_spec(
         env_extra.extend(crate::runner::creds::gh_token_env());
     }
     // WSL forwards only PATH and the variables `WSLENV` names into the
-    // distro — the payload path, the runner dir and any injected credential
+    // distro — the runner dir, the cache settings and any injected credential
     // have to be listed explicitly (`/u` = share Windows → Linux, no path
     // translation: these values are already Linux paths / plain secrets).
     // The host's own WSLENV entries are kept.
@@ -512,9 +512,10 @@ pub fn build_spec(
         // bash concern (docs/MSYS_DLL_INIT_RETRY.md); a `wsl` job's
         // spawn is `wsl.exe`, and the in-distro runner is a Linux spawn.
         startup: None,
-        // No host-side payload file either: the command already rides the
-        // JSON payload (never the wsl.exe command line), and the runner
-        // unlinks it right after reading it.
+        // The command rides the JSON payload (the payload path is the only
+        // path argument on the wsl.exe command line; the command itself is
+        // never there), and the runner unlinks the payload right after
+        // reading it.
         cleanup: Vec::new(),
     })
 }
@@ -625,8 +626,8 @@ const BOOTSTRAP: &str = r#"#!/bin/sh
 set -eu
 
 : "${PIG_WSL_RUNNER_DIR:?kcode-wsl: PIG_WSL_RUNNER_DIR is not set}"
-: "${PIG_WSL_PAYLOAD:?kcode-wsl: PIG_WSL_PAYLOAD is not set}"
-PAYLOAD=$PIG_WSL_PAYLOAD
+: "${1:?kcode-wsl: the payload path argument is not set}"
+PAYLOAD=$1
 
 if command -v wsl.exe >/dev/null 2>&1; then
   WSL_EXE=wsl.exe
@@ -723,7 +724,7 @@ if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "
   CACHED="$PIG_WSL_CACHE_BASE/$WSL_DISTRO_NAME/$PIG_WSL_CACHE_KEY/kcode-wsl-runner"
   if [ -x "$CACHED" ] && "$CACHED" --version >/dev/null 2>&1; then
     echo "[kcode-wsl] using the cached release runner (key $PIG_WSL_CACHE_KEY)"
-    unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
+    unset PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
     exec "$CACHED" "$PAYLOAD"
   fi
 fi
@@ -803,7 +804,7 @@ fi
 
 # 4. Hand over: the runner reads the payload, unlinks it, and applies the
 #    policy (mxc → Bubblewrap) around the command.
-unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
+unset PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
 exec "$BIN" "$PAYLOAD"
 "#;
 
@@ -1147,12 +1148,13 @@ mod tests {
             "the template must be substituted: {s}"
         );
         assert!(s.contains(APT_PACKAGES), "{s}");
+        // the payload is the script's positional argument, never an env var
+        assert!(s.contains(r#"PAYLOAD=$1"#), "{s}");
+        assert!(!s.contains("PIG_WSL_PAYLOAD"), "{s}");
         // hands over to the runner with the payload, dropping every job var
         assert!(s.contains(r#"exec "$BIN" "$PAYLOAD""#), "{s}");
         assert!(
-            s.contains(
-                "unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY"
-            ),
+            s.contains("unset PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY"),
             "{s}"
         );
     }
@@ -1196,7 +1198,7 @@ mod tests {
     }
 
     /// The payload carries the policy (mode, translated roots, translated
-    /// cwd) and the command; the job spawns `wsl.exe -- sh <bootstrap>` bare.
+    /// cwd) and the command; the job spawns `wsl.exe -- sh <bootstrap> <payload>` bare.
     #[cfg(windows)]
     #[test]
     fn spec_shape_translates_the_policy_for_the_distro() {
@@ -1230,15 +1232,24 @@ mod tests {
             "{:?}",
             spec.argv
         );
-        let payload = spec
-            .env_extra
+        let bootstrap_at = spec
+            .argv
             .iter()
-            .find(|(k, _)| k == "PIG_WSL_PAYLOAD")
-            .map(|(_, v)| v.clone())
-            .expect("payload env");
+            .position(|a| a.ends_with("bootstrap.sh"))
+            .expect("bootstrap in argv");
+        let payload = spec
+            .argv
+            .get(bootstrap_at + 1)
+            .cloned()
+            .expect("payload argv");
         assert!(
             payload.starts_with("/mnt/"),
             "payload path translated: {payload}"
+        );
+        assert!(
+            !spec.env_extra.iter().any(|(k, _)| k == "PIG_WSL_PAYLOAD"),
+            "payload must not ride the environment: {:?}",
+            spec.env_extra
         );
         let host_payload = {
             let host = payload.replace("/mnt/c/", r"C:\").replace('/', r"\");
@@ -1266,7 +1277,7 @@ mod tests {
             .find(|(k, _)| k == "WSLENV")
             .map(|(_, v)| v.clone())
             .expect("WSLENV must be set");
-        assert!(wslenv.contains("PIG_WSL_PAYLOAD/u"), "{wslenv}");
+        assert!(!wslenv.contains("PIG_WSL_PAYLOAD"), "{wslenv}");
         assert!(wslenv.contains("PIG_WSL_RUNNER_DIR/u"), "{wslenv}");
         assert!(wslenv.contains("PIG_WSL_CACHE_BASE/u"), "{wslenv}");
         assert!(wslenv.contains("PIG_WSL_CACHE_KEY/u"), "{wslenv}");
