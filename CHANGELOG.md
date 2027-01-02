@@ -3,6 +3,32 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.6.1] - 2027-01-01
+
+- **Bare `danger-full-access` spawns inherit the session helper PATH.** The
+  bare spawn now builds its environment from the launch spec's own session
+  `RunnerConfig` instead of the default configuration, so the agent helper
+  directory and the userland applets lead the child PATH exactly as they do
+  in confined spawns. PATH normalization collapses duplicate and
+  case-variant PATH entries to one effective key for both backends and keeps
+  per-instance configurations isolated; regression tests cover the
+  production spec builder and bare child spawn.
+- **Confined spawns give their child immediate stdin EOF.** The mxc backends
+  only close the untaken stdin pipe inside `wait()`, which the watcher
+  defers until after an external exit notification, leaving commands that
+  read stdin (for example `rg` without a path or `cat`) blocked forever. The
+  confined spawn now drops the stdin pipe right after spawning, matching the
+  bare backend's null stdin.
+- **WSL jobs pass the payload path as a bootstrap argument.** The bootstrap
+  script takes the payload JSON path as its positional argument instead of
+  `PIG_WSL_PAYLOAD` in the environment, so the payload path no longer needs
+  WSL environment forwarding. The command itself still never appears on the
+  `wsl.exe` command line.
+- **Fleet inspector width calculations expand tabs like pi-tui.** Visible
+  tabs measure and wrap as pi-tui's fixed three-space expansion while ANSI
+  escape sequences stay intact, so a tabbed fleet row no longer overflows
+  and loses its right border when the host clips it.
+
 ## [0.6.0] - 2027-01-01
 
 - **Session-instance isolation for PiG gh-839 shared cells.** The Go link now
