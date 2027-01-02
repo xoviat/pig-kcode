@@ -29,9 +29,19 @@ import (
 // on one *sdk.Extension.
 func Extension() *sdk.Extension {
 	e := sdk.New("kcode-agent")
-	wake := pwr.RegisterWithWake(e)
+	activities := pwr.RegisterWithActivityController(e)
 	pig_whoami.Register(e)
 	permissions.Register(e)
-	pi_subagents.RegisterWithWake(e, wake)
+	pi_subagents.RegisterWithActivityController(e, subagentActivities{controller: activities})
 	return e
+}
+
+// subagentActivities adapts pwr's generic activity controller to the small
+// local interface subagents depends on, keeping the two packages free of an
+// import cycle. Kind is forwarded as-is; display asks for the session's
+// configured display keep-awake, which pwr applies.
+type subagentActivities struct{ controller *pwr.Controller }
+
+func (a subagentActivities) Acquire(kind string, owner string, display bool) pi_subagents.ActivityLease {
+	return a.controller.Acquire(pwr.ActivityKind(kind), owner, display)
 }

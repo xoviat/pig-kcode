@@ -400,6 +400,20 @@ func (r *runRecord) disposeChild() {
 	}
 }
 
+// startDisposeChild starts the same bounded, generation-safe disposal
+// without waiting for it: completion notice delivery must not be delayed by
+// a wedged child session_shutdown handler. The disposal goroutine still
+// enforces childDisposeTimeout and unregisters the child when it finishes.
+func (r *runRecord) startDisposeChild() {
+	r.ctrlMu.Lock()
+	h := r.child
+	r.child = nil
+	r.ctrlMu.Unlock()
+	if h != nil {
+		h.startDispose(childDisposeTimeout)
+	}
+}
+
 // runSDKChild runs one prompt on the run's SDK child session. The session is created on
 // the first step and reused by later follow-up turns; stop/interrupt/deadline close
 // run.done, which cancels the prompt's session-owned context.

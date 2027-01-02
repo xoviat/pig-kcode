@@ -55,8 +55,10 @@ func (rt *subagentRuntime) startAsyncRunOn(run *runRecord, cwd string, a *AgentC
 	run.setTurnNotice("Background task")
 	// The parent holds the machine while the child runs; the child's own pwr
 	// hold dies with its session_shutdown, so it cannot bridge the completion
-	// notice into the parent's triggered turn.
-	rt.acquireWorkerHold(run)
+	// notice into the parent's triggered turn. This lease is owned by the run's
+	// completion handoff, not released when the child settles or the notice
+	// is queued.
+	rt.acquireWorkerHandoff(run)
 	go func() {
 		_, _, _ = rt.runAgent(nil, cwd, a, task, model, run) // its drain runs queued steer turns and settles the run
 		rt.fleet.changed()
@@ -72,9 +74,9 @@ func notifyTurnEnd(run *runRecord) {
 	f := run.ownerFleet()
 	rt := run.ownerRuntime()
 	if rt != nil && rt.currentGeneration() != run.sessionGen {
-		run.disposeChild()
+		run.startDisposeChild()
 		if rt != nil {
-			rt.releaseWorkerHold(run)
+			rt.closeRunHandoff(run, handoffClosedGeneration)
 		}
 		return // a replaced or shut-down session must not receive the old run's notice
 	}
@@ -83,33 +85,36 @@ func notifyTurnEnd(run *runRecord) {
 	for _, s := range run.steps {
 		if s.state == stateRunning || s.state == stateQueued {
 			f.mu.Unlock()
-			return // the run continues
+			return // the run continues; its worker handoff is still running
 		}
 	}
 	if run.noticeSent {
 		f.mu.Unlock()
-		return // the notifier that set noticeSent still owns this run's hold until delivery
+		return // the notifier/handoff owner still owns this run's hold until delivery
 	}
 	if len(run.steps) == 0 {
 		f.mu.Unlock()
-		run.disposeChild()
+		run.startDisposeChild()
 		if rt != nil {
-			rt.releaseWorkerHold(run)
+			rt.closeRunHandoff(run, handoffClosedNoNotice)
 		}
 		return
 	}
 	last := *run.steps[len(run.steps)-1]
 	run.noticeSent = true
 	f.mu.Unlock()
-	// Keep the parent's worker hold until the child is disposed and its
-	// completion notice has been sent or queued for batching.
-	defer func() {
-		if rt != nil {
-			rt.releaseWorkerHold(run)
-		}
-	}()
-	run.disposeChild()
+	handoff := rt.handoffForRun(run)
+	if rt != nil {
+		rt.markHandoffSettled(handoff)
+	}
 	if last.noticeKind == "" {
+		// No completion turn is needed: release the worker lease after the
+		// owning path no longer needs it. The parent's run lease normally
+		// covers this case.
+		run.startDisposeChild()
+		if rt != nil {
+			rt.closeRunHandoff(run, handoffClosedNoNotice)
+		}
 		return // a turn its tool call reports itself
 	}
 	status := "stopped"
@@ -135,16 +140,25 @@ func notifyTurnEnd(run *runRecord) {
 		info:    last.noticeInfo,
 		preview: completionPreview(preview),
 		session: last.sessionPath(),
+		handoff: handoff,
 	}
 	// The port renders every completion notice in the transcript (a divergence from the original's sendCompletion
 	// display rule, which keeps a plain background success out of it): each background completion shows as the compact
 	// ● line notifyRenderer draws.
 	n.display = true
+	if rt != nil {
+		rt.markHandoffQueued(handoff)
+	}
+	// Queue or send the notice before starting bounded child disposal: a
+	// wedged child session_shutdown must not delay delivery. The handoff owns
+	// the worker lease until parent takeover or fallback, not merely until the
+	// notice is queued.
 	if rt != nil && rt.completions != nil {
 		rt.completions.deliver(n)
 	} else {
 		completions.deliver(n)
 	}
+	run.startDisposeChild()
 }
 
 // steerMessage delivers the model's message to a run's child (the original's steer action). A child that is running
@@ -286,7 +300,7 @@ func (rt *subagentRuntime) resumeRun(old *runRecord, message string, timeoutMs, 
 	run.armDeadline()
 	run.beginSteerPump()
 	st := run.addStep(old.name, message, old.lastThinking())
-	rt.acquireWorkerHold(run)
+	rt.acquireWorkerHandoff(run)
 	go func() {
 		defer run.stopDeadline() // a settled resumed run keeps no timer, as a launched run does not
 		_, _ = runStep(run.currentDone(), run, st, req)

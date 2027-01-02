@@ -23,10 +23,14 @@ type subagentRuntime struct {
 	fleet       *fleetState
 	completions *completionNotifier
 	bg          *backgroundGate
-	wake        WorkerWake
+	activities  ActivityController
 
 	mu                sync.Mutex
-	workers           map[*runRecord]*workerToken
+	childRunner       func(done <-chan struct{}, req childRequest) (childResult, error) // per-instance test seam; nil uses legacy/SDK
+	handoffs          map[*runRecord]*completionHandoff
+	parentActive      bool
+	handoffFallback   time.Duration
+	scheduleHandoff   handoffScheduler
 	childSessionDir   string
 	sessionID         string
 	delegatedParentID string
@@ -64,12 +68,14 @@ var runtimeRegistry sync.Map
 
 func newSubagentRuntime() *subagentRuntime {
 	rt := &subagentRuntime{
-		completions: &completionNotifier{},
-		bg:          newBackgroundGate(),
-		children:    map[*childHandle]struct{}{},
-		workers:     map[*runRecord]*workerToken{},
-		slots:       make(chan struct{}, maxChildren),
+		bg:              newBackgroundGate(),
+		children:        map[*childHandle]struct{}{},
+		handoffs:        map[*runRecord]*completionHandoff{},
+		handoffFallback: handoffReleaseFallback,
+		scheduleHandoff: realHandoffTimer,
+		slots:           make(chan struct{}, maxChildren),
 	}
+	rt.completions = &completionNotifier{rt: rt}
 	rt.fleet = newFleetState()
 	rt.fleet.rt = rt
 	rt.sessionCtx, rt.sessionCancel = context.WithCancel(context.Background())
@@ -112,13 +118,16 @@ var defaultRuntime *subagentRuntime
 
 func init() {
 	defaultRuntime = &subagentRuntime{
-		fleet:       fleet,
-		completions: &completions,
-		bg:          defaultBackground,
-		children:    map[*childHandle]struct{}{},
-		workers:     map[*runRecord]*workerToken{},
-		slots:       childSlots,
+		fleet:           fleet,
+		completions:     &completions,
+		bg:              defaultBackground,
+		children:        map[*childHandle]struct{}{},
+		handoffs:        map[*runRecord]*completionHandoff{},
+		handoffFallback: handoffReleaseFallback,
+		scheduleHandoff: realHandoffTimer,
+		slots:           childSlots,
 	}
+	completions.rt = defaultRuntime
 	defaultRuntime.sessionCtx, defaultRuntime.sessionCancel = context.WithCancel(context.Background())
 	fleet.rt = defaultRuntime
 }
@@ -171,14 +180,17 @@ func (rt *subagentRuntime) beginSession(ctx sdk.Context, dir, id string, prov pr
 	rt.closeInspectTempFiles()
 	// Bump the generation before snapshotting/disposing children: a late child
 	// creation that returns from the previous generation is rejected by
-	// registerChildForRun instead of registering after the snapshot. Worker
-	// holds from the prior generation are detached here and released after
-	// the lock; holds belonging to the new generation are kept.
+	// registerChildForRun instead of registering after the snapshot. Every
+	// completion handoff from the prior generation is closed here (invalidating
+	// its worker leases exactly once) and the old notifier epoch is cancelled
+	// before any pending batch can send to the replacement session.
 	rt.mu.Lock()
 	rt.generation++
-	oldWorkerTokens := rt.detachWorkerHoldsLocked(rt.generation)
+	oldLeases := rt.closeAllHandoffsLocked(handoffClosedGeneration)
+	rt.parentActive = false
 	rt.mu.Unlock()
-	releaseWorkerTokens(oldWorkerTokens)
+	closeActivityLeases(oldLeases)
+	rt.completions.reset(nil)
 	rt.disposeChildren()
 	rt.mu.Lock()
 	oldCancel := rt.sessionCancel
@@ -203,7 +215,6 @@ func (rt *subagentRuntime) beginSession(ctx sdk.Context, dir, id string, prov pr
 		oldLink.Stop()
 	}
 	rt.bg.release()
-	rt.completions.reset(nil)
 	if prov.ParentSessionID != "" || prov.Role != "" || prov.Depth > 0 || prov.RunID != "" {
 		rt.setProvenance(prov)
 	}
@@ -422,7 +433,8 @@ func (rt *subagentRuntime) disposeChildren() {
 func (rt *subagentRuntime) shutdown() {
 	rt.mu.Lock()
 	rt.generation++
-	oldWorkerTokens := rt.detachWorkerHoldsLocked(rt.generation)
+	oldLeases := rt.closeAllHandoffsLocked(handoffClosedGeneration)
+	rt.parentActive = false
 	cancel := rt.sessionCancel
 	rt.sessionCancel = nil
 	rt.sessionCtx = nil
@@ -432,7 +444,8 @@ func (rt *subagentRuntime) shutdown() {
 	rt.linkOpOff = nil
 	rt.hostCtx, rt.hostCtxSet = sdk.Context{}, false
 	rt.mu.Unlock()
-	releaseWorkerTokens(oldWorkerTokens)
+	closeActivityLeases(oldLeases)
+	rt.completions.reset(nil)
 	if cancel != nil {
 		cancel()
 	}
@@ -440,7 +453,6 @@ func (rt *subagentRuntime) shutdown() {
 	rt.fleet.stopAll()
 	rt.disposeChildren()
 	rt.bg.release()
-	rt.completions.reset(nil)
 	if oldOp != nil {
 		oldOp()
 	}
@@ -468,7 +480,10 @@ func parentSessionIDFor() string   { return defaultRuntime.parentSessionIDFor() 
 
 func setCompletionSenderFor(rt *subagentRuntime, send func(content string, display bool) error) {
 	if rt.completions == nil {
-		rt.completions = &completionNotifier{}
+		rt.completions = &completionNotifier{rt: rt}
+	}
+	if rt.completions.rt == nil {
+		rt.completions.rt = rt
 	}
 	rt.completions.reset(send)
 }

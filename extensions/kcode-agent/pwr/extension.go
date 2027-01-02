@@ -1,35 +1,42 @@
 // Package pwr keeps the machine awake while a Pig run is active — an
-// agent turn, or a background task kcode-shell is still running — so an
-// automatic idle suspend cannot interrupt work that is still going.
+// agent turn, a kcode-shell task, or a detached async subagent worker — so
+// an automatic idle suspend cannot interrupt work that is still going.
 //
 // The lifecycle contract:
 //
 //	session_start     arm the mechanism, warn once when this OS has no
-//	                  backend, and subscribe to kcode-shell' status bus
-//	agent_start       add the run as a hold reason
-//	agent_settled     drop it (runs settle on abort and error too)
-//	status busy=true  add kcode-shell' busy state as a hold reason
-//	status busy=false drop it; a shell disconnect drops it too
-//	worker start/end  the parent's detached async subagent workers hold the
-//	                  parent session awake (ReasonWorkers) until their
-//	                  completion notice is queued or sent; the child's own
-//	                  pwr session_shutdown must never be the only hold
-//	session_shutdown  stop the subscription, clear every reason, join the
-//	                  owner goroutine
+//	                  backend, subscribe to kcode-shell's status bus, and
+//	                  install a fresh activity-lease coordinator for the
+//	                  session generation (replacing any prior generation)
+//	agent_start       acquire the run lease for the current generation
+//	agent_settled     close that run lease (runs settle on abort and error too)
+//	status busy=true  acquire the task lease; busy=false, watcher stop, or a
+//	                  shell disconnect closes it
+//	worker start/end  the parent session owns a worker lease for every
+//	                  detached async subagent until its completion is handed
+//	                  to a parent agent turn; the child's own pwr
+//	                  session_shutdown is never the only hold
+//	session_shutdown  stop the subscription, close the generation's
+//	                  coordinator (every lease invalidated and the hold
+//	                  released immediately), join the owner goroutine
 //
-// The last reason down releases after a 30-second grace
-// (awake.releaseGrace): a task's completion drops the task reason and
-// queues the resume that re-takes the run reason milliseconds later, and
-// releasing instantly can let the OS commit to an idle sleep inside that
-// gap — suspending the resume's in-flight request. A reason that comes
-// back inside the window cancels the release; session_shutdown still
-// releases immediately.
+// All activities acquire and close the same generic lease through one
+// coordinator per session generation. The coordinator combines live leases
+// into the engine's one hold, computes the display flag as the OR of live
+// leases, keeps the status line in step with the hold, and owns the grace
+// window. The last lease down releases after a 30-second grace
+// (awake.releaseGrace): a task's completion closes the task lease and queues
+// the resume that acquires the run lease milliseconds later, and releasing
+// instantly can let the OS commit to an idle sleep inside that gap —
+// suspending the resume's in-flight request. A lease acquired inside the
+// window cancels the release; session replacement and session_shutdown close
+// the old generation immediately, invalidating every old lease so a stale
+// close cannot release or retain a new session's hold.
 //
 // Handlers only record intent and return; the platform work happens on one
 // long-lived goroutine owned by the engine, and every failure is logged and
-// swallowed so pig-pwr can never break the run it watches. The two hold
-// reasons are combined before they reach the engine, so releasing one never
-// releases the other.
+// swallowed so pig-pwr can never break the run it watches. Lease acquisition
+// is reference-independent: closing one lease never releases another.
 package pwr
 
 import (
@@ -50,210 +57,424 @@ const statusKey = "pig-pwr"
 // glyph keeps the footer short.
 const statusIcon = "⚡"
 
-// WorkerWake is the per-extension-instance controller a parent session uses
-// to hold the current session awake while its detached async subagent workers
-// are active. AcquireWorker returns an idempotent release function for one
-// worker; the hold is dropped only when the last acquired worker releases.
-// After session_shutdown (or a replacement session_start) the controller
-// targets the new session, and a stale release is a no-op.
-type WorkerWake struct {
-	mu   sync.Mutex
-	sess *workerWakeSession
+// ActivityKind names the class of activity a lease holds awake. Kinds are
+// diagnostic; every activity uses the same lease lifecycle and coordinator.
+type ActivityKind string
+
+const (
+	ActivityRun     ActivityKind = "run"
+	ActivityTasks   ActivityKind = "tasks"
+	ActivityWorkers ActivityKind = "workers"
+)
+
+// Lease is one hold on the current session's activity coordinator. Close is
+// idempotent and safe from any goroutine; a lease from a replaced or
+// shut-down generation closes as a no-op.
+type Lease interface {
+	Close()
 }
 
-type workerWakeSession struct {
-	reasons  *awake.Reasons
-	settings func() awake.Settings
-	active   int
+// ActivityController is the per-extension-instance boundary the composed
+// root passes to other extensions (including subagents). Acquire requests
+// one lease of kind owned by owner; display asks for the display keep-awake
+// when the session's pig-pwr display setting is enabled.
+type ActivityController interface {
+	Acquire(kind ActivityKind, owner string, display bool) Lease
 }
 
-// AcquireWorker adds one worker hold to the current session and returns its
-// idempotent release function. It is a no-op when pwr is disabled, shut down,
-// or no session has started yet.
-func (w *WorkerWake) AcquireWorker() func() {
-	if w == nil {
-		return func() {}
+// Controller is the per-extension-instance activity controller. It points at
+// only the current session generation's coordinator; acquisitions and
+// replacement are serialized by mu so an old generation's cleanup can never
+// release a lease acquired in the new one.
+type Controller struct {
+	mu             sync.Mutex
+	engine         *awake.Engine
+	sess           *activitySession
+	nextGeneration uint64
+}
+
+// activitySession is one session generation's coordinator and the leases pwr
+// itself retains for its own sources (run and shell tasks). All fields except
+// coord are guarded by Controller.mu.
+type activitySession struct {
+	ctrl       *Controller
+	generation uint64
+	coord      *awake.Coordinator
+	settings   func() awake.Settings
+	runLease   Lease
+	taskLease  Lease
+}
+
+type noopLease struct{}
+
+func (noopLease) Close() {}
+
+func newController(engine *awake.Engine) *Controller {
+	return &Controller{engine: engine}
+}
+
+// Acquire adds one lease of kind for owner to the current session's
+// coordinator. It returns a no-op lease when pwr is disabled, no session has
+// started, or the session has shut down or been replaced.
+func (c *Controller) Acquire(kind ActivityKind, owner string, display bool) Lease {
+	if c == nil {
+		return noopLease{}
 	}
-	w.mu.Lock()
-	s := w.sess
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.sess
 	if s == nil {
-		w.mu.Unlock()
-		return func() {}
+		return noopLease{}
+	}
+	lease, ok := s.acquireLocked(awake.ActivityKind(kind), owner, display)
+	if !ok {
+		return noopLease{}
+	}
+	return lease
+}
+
+// Held reports whether the current session generation is holding the machine
+// awake (including during its release grace).
+func (c *Controller) Held() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	s := c.sess
+	if s == nil {
+		c.mu.Unlock()
+		return false
+	}
+	defer c.mu.Unlock()
+	return s.coord.Held()
+}
+
+// Counts returns the current session generation's live lease counts by kind.
+func (c *Controller) Counts() map[ActivityKind]int {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess == nil {
+		return nil
+	}
+	raw := c.sess.coord.Counts()
+	out := make(map[ActivityKind]int, len(raw))
+	for kind, n := range raw {
+		out[ActivityKind(kind)] = n
+	}
+	return out
+}
+
+// acquireLocked acquires one lease in s. It applies the session's enabled
+// and display settings; the display request is honoured only while the
+// session's pig-pwr.display setting is on. The bool is false when pwr is
+// disabled or the coordinator is already closed. Callers hold Controller.mu.
+func (s *activitySession) acquireLocked(kind awake.ActivityKind, owner string, display bool) (Lease, bool) {
+	if s == nil || s.coord == nil {
+		return noopLease{}, false
 	}
 	settings := s.settings()
 	if !settings.Enabled {
-		w.mu.Unlock()
-		return func() {}
+		return noopLease{}, false
 	}
-	s.active++
-	s.reasons.Set(awake.ReasonWorkers, true, settings.Display)
-	w.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			if w.sess != s {
-				return // a shut-down or replaced session owns its own holds
-			}
-			if s.active > 0 {
-				s.active--
-			}
-			if s.active == 0 {
-				s.reasons.Set(awake.ReasonWorkers, false, false)
-			}
-		})
+	lease := s.coord.Acquire(kind, owner, display && settings.Display)
+	if lease == nil {
+		return noopLease{}, false
 	}
+	return lease, true
 }
 
-// replaceSession installs next for a session_start, replacing old. A
-// replacement session can reuse this extension instance while the previous
-// Reasons still holds run, task, or worker reasons on the shared engine:
-// detach the controller first, clear the old Reasons so the engine is
-// released, and only then make the new session available for acquisitions.
-// Clearing old before installing next also keeps a concurrent new acquisition
-// from racing the old hold's release.
-func (w *WorkerWake) replaceSession(old, next *awake.Reasons, settings func() awake.Settings) {
+// replaceSession installs a fresh coordinator for a session_start, replacing
+// the prior generation. The order is deliberate: detach the old coordinator
+// so no acquisition can enter it, close it (invalidating every old lease and
+// releasing the shared engine hold immediately), construct the new
+// coordinator, then publish it. A stale lease close from the old generation
+// becomes a no-op against the old coordinator, and no old cleanup can touch
+// the new coordinator.
+func (c *Controller) replaceSession(settings func() awake.Settings, onChange func(bool)) *activitySession {
+	if c == nil {
+		return nil
+	}
 	if settings == nil {
 		settings = func() awake.Settings { return awake.DefaultSettings() }
 	}
-	w.mu.Lock()
-	w.sess = nil // stale releases and acquisitions from old become no-ops
-	if old != nil && old != next {
-		old.Clear()
+	c.mu.Lock()
+	old := c.sess
+	c.sess = nil
+	if old != nil {
+		if old.coord != nil {
+			old.coord.Close()
+		}
+		old.runLease = nil
+		old.taskLease = nil
 	}
-	w.sess = &workerWakeSession{reasons: next, settings: settings}
-	w.mu.Unlock()
+	c.nextGeneration++
+	coord := awake.NewCoordinator(c.engine, c.nextGeneration, onChange)
+	s := &activitySession{ctrl: c, generation: c.nextGeneration, coord: coord, settings: settings}
+	c.sess = s
+	c.mu.Unlock()
+	return s
 }
 
-func (w *WorkerWake) clearSession() {
-	w.mu.Lock()
-	w.sess = nil
-	w.mu.Unlock()
+// clearSession detaches and closes the current generation for session
+// shutdown. Every live lease is invalidated and the engine hold is released
+// immediately, with no grace.
+func (c *Controller) clearSession() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	old := c.sess
+	c.sess = nil
+	if old != nil {
+		if old.coord != nil {
+			old.coord.Close()
+		}
+		old.runLease = nil
+		old.taskLease = nil
+	}
+	c.mu.Unlock()
+}
+
+// agentStart retains one run lease for the current generation. A repeated
+// agent_start while the lease is held is a no-op, so starts never leak
+// duplicate leases.
+func (c *Controller) agentStart() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	s := c.sess
+	if s == nil || s.runLease != nil {
+		c.mu.Unlock()
+		return
+	}
+	lease, ok := s.acquireLocked(awake.ActivityRun, "agent", true)
+	if ok {
+		s.runLease = lease
+	}
+	c.mu.Unlock()
+}
+
+// agentSettled closes the current generation's run lease, if any. Closing
+// happens outside the controller lock so a concurrent replacement cannot be
+// blocked by a lease close, and an old lease's close is a no-op after
+// replacement.
+func (c *Controller) agentSettled() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	s := c.sess
+	var lease Lease
+	if s != nil && s.runLease != nil {
+		lease = s.runLease
+		s.runLease = nil
+	}
+	c.mu.Unlock()
+	if lease != nil {
+		lease.Close()
+	}
+}
+
+// setTasks records one kcode-shell busy state on this session generation's
+// task lease. busy=true retains one lease (repeats are no-ops); busy=false or
+// watcher stop closes it. A watcher from a replaced generation targets its
+// old session and becomes a no-op once that generation is detached.
+func (s *activitySession) setTasks(busy bool) {
+	if s == nil || s.ctrl == nil {
+		return
+	}
+	c := s.ctrl
+	c.mu.Lock()
+	if c.sess != s {
+		c.mu.Unlock()
+		return
+	}
+	if busy {
+		if s.taskLease == nil {
+			if lease, ok := s.acquireLocked(awake.ActivityTasks, "kcode-shell", true); ok {
+				s.taskLease = lease
+			}
+		}
+		c.mu.Unlock()
+		return
+	}
+	lease := s.taskLease
+	s.taskLease = nil
+	c.mu.Unlock()
+	if lease != nil {
+		lease.Close()
+	}
+}
+
+// sessionHost is the slice of the host/session pwr's lifecycle needs. The
+// production handlers adapt sdk.Context; tests supply fakes so the real
+// controller and coordinator run without OS calls or a live link.
+type sessionHost struct {
+	settings  func() awake.Settings
+	onHeld    func(held bool)
+	notify    func(message, level string)
+	sessionID func() string
+}
+
+func hostFromContext(ctx sdk.Context) sessionHost {
+	return sessionHost{
+		settings: func() awake.Settings { return readSettings(ctx) },
+		onHeld: func(held bool) {
+			if held {
+				ctx.SetStatus(statusKey, statusIcon)
+			} else {
+				ctx.ClearStatus(statusKey)
+			}
+		},
+		notify: func(message, level string) { ctx.Notify(message, level) },
+		sessionID: func() string {
+			if sid, err := ctx.SessionManager().GetSessionID(); err == nil {
+				return sid
+			}
+			return ""
+		},
+	}
+}
+
+func (h sessionHost) withDefaults() sessionHost {
+	if h.settings == nil {
+		h.settings = func() awake.Settings { return awake.DefaultSettings() }
+	}
+	if h.onHeld == nil {
+		h.onHeld = func(bool) {}
+	}
+	if h.notify == nil {
+		h.notify = func(string, string) {}
+	}
+	return h
+}
+
+// runtime owns one extension instance's engine, controller, task watcher and
+// link endpoint.
+type runtime struct {
+	engine     *awake.Engine
+	controller *Controller
+
+	watcher  atomic.Pointer[taskWatch]
+	linkMu   sync.Mutex
+	linkSess *link.Session
+}
+
+func newRuntime(engine *awake.Engine) *runtime {
+	return &runtime{engine: engine, controller: newController(engine)}
+}
+
+// startSession handles session_start (including in-place replacement).
+func (r *runtime) startSession(host sessionHost) {
+	host = host.withDefaults()
+	oldWatch := r.watcher.Swap(nil)
+	// Install the new generation before any other session initialization:
+	// the controller locks, detaches the old coordinator, closes it and its
+	// engine hold, constructs the new coordinator, then publishes it.
+	session := r.controller.replaceSession(host.settings, host.onHeld)
+	if oldWatch != nil {
+		oldWatch.Stop()
+	}
+	var sess *link.Session
+	if host.sessionID != nil {
+		if id := host.sessionID(); id != "" {
+			if s, err := link.StartSession(id); err == nil {
+				sess = s
+			}
+		}
+	}
+	r.linkMu.Lock()
+	old := r.linkSess
+	r.linkSess = sess
+	r.linkMu.Unlock()
+	if old != nil {
+		old.Stop()
+	}
+	settings := host.settings()
+	if !settings.Enabled {
+		return
+	}
+	if err := r.engine.Start(); err != nil {
+		// Fail soft: warn once, stay a no-op, keep the run healthy.
+		host.notify("pig-pwr: "+err.Error()+" — staying idle-safe (no keep-awake here)", "warn")
+		return
+	}
+	diag.Logf("armed with %s", r.engine.Platform())
+	// The kcode-shell busy-watch. Detecting the plugin is the subscription
+	// itself: no status ever arrives (plugin absent, or too old for the
+	// status events) leaves this watch inactive and only the agent-run lease
+	// ever holds. Nothing else inspects installs or versions.
+	r.watcher.Store(startTaskWatch(session, sess))
+}
+
+func (r *runtime) agentStart() {
+	r.controller.agentStart()
+}
+
+func (r *runtime) agentSettled() {
+	r.controller.agentSettled()
+}
+
+// stopSession handles session_shutdown: the subscription stops first so it
+// cannot acquire a late task lease, then the generation's coordinator is
+// closed (every lease invalidated and the hold released immediately), the
+// engine stops, and the link releases its reference.
+func (r *runtime) stopSession(host sessionHost) {
+	host = host.withDefaults()
+	if w := r.watcher.Swap(nil); w != nil {
+		w.Stop()
+	}
+	r.controller.clearSession()
+	r.engine.Stop()
+	r.linkMu.Lock()
+	sess := r.linkSess
+	r.linkSess = nil
+	r.linkMu.Unlock()
+	if sess != nil {
+		sess.Stop()
+	}
 }
 
 // Register wires pig-pwr's lifecycle handlers onto ext: the pig-kcode
 // package registers all four extensions' factories on one *sdk.Extension,
 // and a standalone pig-pwr still registers itself under its own name.
 func Register(ext *sdk.Extension) {
-	RegisterWithWake(ext)
+	RegisterWithActivityController(ext)
 }
 
-// RegisterWithWake is Register returning the per-instance worker-hold
-// controller the root factory passes to the subagents extension. Register
-// keeps its historical signature for standalone callers.
-func RegisterWithWake(ext *sdk.Extension) *WorkerWake {
+// RegisterWithActivityController is Register returning the per-instance
+// activity controller the root factory passes to the subagents extension.
+// Register keeps its historical signature for standalone callers.
+func RegisterWithActivityController(ext *sdk.Extension) *Controller {
 	engine := awake.New(func(message string) {
 		diag.Logf("%s", message)
 	})
-	wake := &WorkerWake{}
+	return register(ext, engine)
+}
 
-	// The combined hold lives outside the handlers: it is written by the
-	// agent events and by the kcode-shell subscription's reader goroutine
-	// alike, and it owns the status line both report through.
-	var reasons atomic.Pointer[awake.Reasons]
-	var watcher atomic.Pointer[taskWatch]
-	var linkMu sync.Mutex
-	var linkSess *link.Session
-
+func register(ext *sdk.Extension, engine *awake.Engine) *Controller {
+	rt := newRuntime(engine)
 	ext.OnSessionStart(func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// A replacement session_start can reuse this extension instance: stop
-		// the old subscription and release the old Reasons before installing
-		// the new session so the shared engine is never stranded by the old
-		// instance and a new acquisition cannot race its release.
-		if w := watcher.Swap(nil); w != nil {
-			w.Stop()
-		}
-		oldReasons := reasons.Swap(nil)
-		var sess *link.Session
-		if sid, err := ctx.SessionManager().GetSessionID(); err == nil && sid != "" {
-			if s, err := link.StartSession(sid); err == nil {
-				sess = s
-			}
-		}
-		linkMu.Lock()
-		old := linkSess
-		linkSess = sess
-		linkMu.Unlock()
-		if old != nil {
-			old.Stop()
-		}
-		r := awake.NewReasons(engine, func(held bool) {
-			if held {
-				ctx.SetStatus(statusKey, statusIcon)
-			} else {
-				ctx.ClearStatus(statusKey)
-			}
-		})
-		wake.replaceSession(oldReasons, r, func() awake.Settings { return readSettings(ctx) })
-		reasons.Store(r)
-		settings := readSettings(ctx)
-		if !settings.Enabled {
-			return nil, nil
-		}
-		if err := engine.Start(); err != nil {
-			// Fail soft: warn once, stay a no-op, keep the run healthy.
-			ctx.Notify("pig-pwr: "+err.Error()+" — staying idle-safe (no keep-awake here)", "warn")
-			return nil, nil
-		}
-		diag.Logf("armed with %s", engine.Platform())
-		// The kcode-shell busy-watch. Detecting the plugin is the
-		// subscription itself: no status ever arrives (plugin absent, or
-		// too old for the status events) leaves this watch inactive and
-		// the agent-run reason alone. Nothing else inspects installs or
-		// versions.
-		watcher.Store(startTaskWatch(ext, ctx, reasons.Load(), sess))
+		rt.startSession(hostFromContext(ctx))
 		return nil, nil
 	})
-
 	ext.OnEvent(sdk.EventAgentStart, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		settings := readSettings(ctx)
-		if !settings.Enabled {
-			return nil, nil
-		}
-		if r := reasons.Load(); r != nil {
-			// Unsupported OS already warned at session_start; the engine
-			// logs anything else. Either way, never fail the emission.
-			r.Set(awake.ReasonRun, true, settings.Display)
-		}
+		rt.agentStart()
 		return nil, nil
 	})
-
 	ext.OnEvent(sdk.EventAgentSettled, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		if r := reasons.Load(); r != nil {
-			r.Set(awake.ReasonRun, false, false)
-		}
+		rt.agentSettled()
 		return nil, nil
 	})
-
 	ext.OnSessionShutdown(func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// Stop the subscription first: while it is running it may still
-		// record a busy state, and a reason recorded after Clear would keep
-		// the machine up with nobody left to release it.
-		if w := watcher.Swap(nil); w != nil {
-			w.Stop()
-		}
-		// Detach the worker controller first so no late subagent release or
-		// acquisition can touch the session being cleared.
-		wake.clearSession()
-		// Clears every reason and joins the owner goroutine; the process is
-		// exiting either way, and a stuck flag would keep the machine up
-		// forever after Pig is gone.
-		if r := reasons.Swap(nil); r != nil {
-			r.Clear()
-		}
-		engine.Stop()
-		linkMu.Lock()
-		sess := linkSess
-		linkSess = nil
-		linkMu.Unlock()
-		if sess != nil {
-			sess.Stop()
-		}
-		ctx.ClearStatus(statusKey)
+		rt.stopSession(hostFromContext(ctx))
 		return nil, nil
 	})
-	return wake
+	return rt.controller
 }
 
 // readSettings reads the pig-pwr keys from the host's effective settings. A

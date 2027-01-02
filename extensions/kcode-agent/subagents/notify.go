@@ -5,7 +5,9 @@ package pi_subagents
 // notification" its tool description promises ("Pi will wake you through the native completion notification when this
 // subagent completes or needs attention"). Successful completions batch briefly so siblings that finish together arrive
 // as one grouped message; failures, pauses and stops bypass the batcher and deliver at once. The message is the
-// original's formatSingleCompletion/formatGroupedCompletion.
+// original's formatSingleCompletion/formatGroupedCompletion. Each notice carries its run's completion handoff
+// (handoff.go): batching and sending decide delivery only, while the worker lease closes on parent takeover,
+// failure/cleanup or the bounded fallback.
 
 import (
 	"fmt"
@@ -41,6 +43,9 @@ type completionNotice struct {
 	preview string // the result preview
 	session string // the child's session file, when it has one
 	display bool   // shown in the transcript (the port renders every notice; see notifyRenderer)
+	// handoff is the worker-lease lifecycle this notice owns (handoff.go).
+	// nil for a direct notifier unit test with no activity controller.
+	handoff *completionHandoff
 }
 
 // formatSingleCompletion is the original's formatSingleCompletion for one direct run.
@@ -110,11 +115,35 @@ func notifyRenderer(_ sdk.Context, message map[string]any, _ sdk.MessageRenderOp
 // debounce and a max wait measured from the first held item).
 type completionNotifier struct {
 	mu      sync.Mutex
+	rt      *subagentRuntime // owning runtime for handoff ownership; nil in formatting tests
 	send    func(content string, display bool) error
 	pending []completionNotice
 	timer   *time.Timer
 	firstAt time.Time
 	epoch   uint64
+	// debounce and maxWait override the legacy package timing knobs for this
+	// notifier instance; zero keeps the package defaults.
+	debounce time.Duration
+	maxWait  time.Duration
+}
+
+// setBatchWindow sets this notifier instance's debounce and max wait without
+// mutating the package-global legacy timing knobs used by older tests.
+func (c *completionNotifier) setBatchWindow(debounce, maxWait time.Duration) {
+	c.mu.Lock()
+	c.debounce, c.maxWait = debounce, maxWait
+	c.mu.Unlock()
+}
+
+func (c *completionNotifier) batchWindowLocked() (debounce, maxWait time.Duration) {
+	debounce, maxWait = c.debounce, c.maxWait
+	if debounce <= 0 {
+		debounce = completionDebounce
+	}
+	if maxWait <= 0 {
+		maxWait = completionMaxWait
+	}
+	return debounce, maxWait
 }
 
 // reset cancels held successes and installs send for the next notifier
@@ -156,8 +185,9 @@ func (c *completionNotifier) deliver(n completionNotice) {
 		c.firstAt = time.Now()
 	}
 	c.pending = append(c.pending, n)
-	wait := completionDebounce
-	if left := completionMaxWait - time.Since(c.firstAt); left < wait {
+	debounce, maxWait := c.batchWindowLocked()
+	wait := debounce
+	if left := maxWait - time.Since(c.firstAt); left < wait {
 		wait = left
 	}
 	if wait <= 0 {
@@ -209,23 +239,90 @@ func (c *completionNotifier) emitFor(epoch uint64, items []completionNotice) {
 	if len(items) == 0 {
 		return
 	}
-	content, display := formatSingleCompletion(items[0]), items[0].display
-	if len(items) > 1 {
-		content = formatGroupedCompletion(items)
-		display = false
-		for _, n := range items {
-			display = display || n.display
-		}
-	}
 	c.mu.Lock()
 	if c.epoch != epoch {
 		c.mu.Unlock()
 		return // a replacement session owns the notifier now
 	}
 	send := c.send
+	rt := c.rt
 	c.mu.Unlock()
 	if send == nil {
+		if rt != nil {
+			rt.failHandoffSend(items) // nil sender: never leak a worker lease
+		}
 		return // a session that is gone keeps only the fleet views
 	}
-	_ = send(content, display) // delivery is best-effort; the registry still holds every result
+
+	// Register every pending handoff before calling sendMessage: the host
+	// may start the parent turn reentrantly or on another goroutine before
+	// send returns, and a stale/generation-closed item is dropped here.
+	prepared := items
+	if rt != nil {
+		prepared = rt.beginHandoffSend(items)
+		if len(prepared) == 0 {
+			return
+		}
+	}
+
+	// A replacement between preparation and send must not deliver to the
+	// new session nor leave the prepared handoffs holding leases.
+	c.mu.Lock()
+	if c.epoch != epoch {
+		c.mu.Unlock()
+		closePreparedHandoffs(rt, prepared, handoffClosedGeneration)
+		return
+	}
+	send = c.send
+	c.mu.Unlock()
+	if send == nil {
+		failPreparedHandoffs(rt, prepared)
+		return
+	}
+
+	content, display := formatSingleCompletion(prepared[0]), prepared[0].display
+	if len(prepared) > 1 {
+		content = formatGroupedCompletion(prepared)
+		display = false
+		for _, n := range prepared {
+			display = display || n.display
+		}
+	}
+	err := send(content, display) // delivery is best-effort; the registry still holds every result
+	if rt == nil {
+		return
+	}
+	if err != nil {
+		rt.failHandoffSend(prepared)
+		return
+	}
+	rt.completeHandoffSend(prepared)
+}
+
+// closePreparedHandoffs closes handoffs that were registered for a send that
+// a replacement invalidated before calling the host.
+func closePreparedHandoffs(rt *subagentRuntime, items []completionNotice, reason handoffCloseReason) {
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	var leases []ActivityLease
+	for _, item := range items {
+		if item.handoff == nil || item.handoff.phase == handoffClosed {
+			continue
+		}
+		if lease := rt.closeHandoffLocked(item.handoff, reason); lease != nil {
+			leases = append(leases, lease)
+		}
+	}
+	rt.mu.Unlock()
+	closeActivityLeases(leases)
+}
+
+// failPreparedHandoffs closes handoffs whose send could not run.
+func failPreparedHandoffs(rt *subagentRuntime, items []completionNotice) {
+	if rt == nil {
+		return
+	}
+	rt.failHandoffSend(items)
 }

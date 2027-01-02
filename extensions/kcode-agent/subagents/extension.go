@@ -60,27 +60,21 @@ func manageOutcome(r manageResult) (any, error) {
 	return explicitOK{Content: r.text, Details: map[string]any{"mode": "management", "results": []any{}}}, nil
 }
 
-// WorkerWake is the parent session's keep-awake controller: AcquireWorker
-// returns an idempotent release for one detached async worker. pwr implements
-// it, and the root factory passes it in so the parent holds the machine while
-// an SDK child runs even though the child disposes with its own session.
-type WorkerWake interface {
-	AcquireWorker() func()
-}
-
 // Register wires the subagents extension onto e: pig-kcode's factory registers
 // all four extensions' handlers on one *sdk.Extension, and a standalone
 // pi-subagents still registers itself under its own name.
 func Register(e *sdk.Extension) {
-	RegisterWithWake(e, nil)
+	RegisterWithActivityController(e, nil)
 }
 
-// RegisterWithWake is Register with the parent session's worker-hold
-// controller. A nil wake leaves the worker hold disabled (standalone use).
-func RegisterWithWake(e *sdk.Extension, wake WorkerWake) {
+// RegisterWithActivityController is Register with the composed extension's
+// generic activity-lease controller. The root factory adapts pwr's controller
+// to this package's small ActivityController interface; a nil controller
+// leaves the worker hold disabled (standalone use).
+func RegisterWithActivityController(e *sdk.Extension, activities ActivityController) {
 	defs := toolDefs()
 	rt := newSubagentRuntime()
-	rt.wake = wake
+	rt.activities = activities
 
 	e.RegisterTool(sdk.ToolDefinition{
 		Name: subagentName, Label: "Subagent", Description: defs[subagentName].Description, Parameters: defs[subagentName].Parameters,

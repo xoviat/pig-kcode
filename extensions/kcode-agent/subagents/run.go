@@ -470,8 +470,16 @@ func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequ
 	snapshot := captureOutputSnapshot(outputPath) // a file the child writes itself is read back, not overwritten
 	var res childResult
 	var err error
-	if runChild != nil {
-		res, err = runChild(done, req)
+	// A run's owning runtime may carry an instance-local test runner so
+	// parallel or lingering runs from another extension instance never cross
+	// the legacy package-global runChild seam. Production leaves both nil and
+	// uses the SDK child backend.
+	runner := run.ownerRuntime().childRunner
+	if runner == nil {
+		runner = runChild
+	}
+	if runner != nil {
+		res, err = runner(done, req)
 	} else {
 		res, err = runSDKChild(done, run, st, req)
 	}

@@ -29,7 +29,7 @@ func New(logf func(string)) *Engine {
 }
 
 // NewWithPlatform probes an explicit backend. Extension tests use it to drive
-// the real reasons/controller logic against a fake platform.
+// the real coordinator/controller logic against a fake platform.
 func NewWithPlatform(logf func(string), platform Platform) *Engine {
 	return newEngine(logf, platform)
 }

@@ -96,11 +96,12 @@ func NewTestExtension() *sdk.Extension {
 	return e
 }
 
-// NewTestExtensionWithWake is NewTestExtension with a fake parent worker-hold
-// controller, so host tests can observe the production parent wiring.
-func NewTestExtensionWithWake(wake WorkerWake) *sdk.Extension {
+// NewTestExtensionWithController is NewTestExtension with a fake parent
+// activity-lease controller, so host tests can observe the production parent
+// wiring.
+func NewTestExtensionWithController(activities ActivityController) *sdk.Extension {
 	e := sdk.New(extensionID)
-	RegisterWithWake(e, wake)
+	RegisterWithActivityController(e, activities)
 	return e
 }
 

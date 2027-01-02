@@ -5,10 +5,7 @@ import (
 	"sync"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
-
 	"github.com/xoviat/pig-kcode/link"
-	"github.com/xoviat/pig-kcode/pwr/internal/awake"
 	"github.com/xoviat/pig-kcode/pwr/internal/bgtasks"
 	"github.com/xoviat/pig-kcode/pwr/internal/diag"
 )
@@ -49,21 +46,25 @@ func (b bus) Emit(channel string, data any) error {
 	return b.sess.Emit(channel, data)
 }
 
-// startTaskWatch subscribes to this session's kcode-shell status and
-// holds the machine awake while the plugin reports busy tasks.
+// startTaskWatch subscribes to this session's kcode-shell status and holds
+// the machine awake while the plugin reports busy tasks.
 //
 // The subscription IS the detection: a session without the plugin hears no
 // status, and a plugin too old for the status bus never answers the
 // request. Either way Subscribe fails, this watch goes inactive, and only
-// the agent-run reason ever holds — pig-pwr never inspects installs or
+// the agent-run lease ever holds — pig-pwr never inspects installs or
 // versions to decide that.
-func startTaskWatch(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons, sess *link.Session) *taskWatch {
+//
+// The watch targets the session generation it was started for: after a
+// replacement its old session is detached, so a late busy state becomes a
+// no-op instead of acquiring a lease in the new generation.
+func startTaskWatch(session *activitySession, sess *link.Session) *taskWatch {
 	w := &taskWatch{
 		state:  "connecting",
 		done:   make(chan struct{}),
 		stopCh: make(chan struct{}),
 	}
-	go w.run(ext, ctx, reasons, sess)
+	go w.run(session, sess)
 	return w
 }
 
@@ -106,7 +107,7 @@ func (w *taskWatch) Stop() {
 	})
 }
 
-func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons, sess *link.Session) {
+func (w *taskWatch) run(session *activitySession, sess *link.Session) {
 	defer close(w.done)
 
 	watch, err := bgtasks.Subscribe(bus{sess: sess}, bgtasks.Options{
@@ -138,27 +139,17 @@ func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reas
 
 	// The handshake's status is a snapshot: a task already running counts
 	// from now.
-	setTasks(ctx, reasons, watch.Busy)
+	session.setTasks(watch.Busy)
 	for {
 		busy, ok := watch.Next()
 		if !ok {
 			break
 		}
-		setTasks(ctx, reasons, busy)
+		session.setTasks(busy)
 	}
 	// The subscription is over (session end, reload): nobody can retract a
 	// busy state anymore, so stop holding on it.
-	setTasks(ctx, reasons, false)
+	session.setTasks(false)
 	w.setState("stopped")
 	diag.Logf("kcode-shell busy-watch stopped")
-}
-
-// setTasks records one kcode-shell busy state as a hold reason, reading
-// the display setting fresh so a mid-session change is honoured the same
-// way agent_start honours it.
-func setTasks(ctx sdk.Context, reasons *awake.Reasons, busy bool) {
-	if reasons == nil {
-		return
-	}
-	reasons.Set(awake.ReasonTasks, busy, readSettings(ctx).Display)
 }

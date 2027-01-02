@@ -50,10 +50,10 @@ session or run `/reload` after installation.
 ```text
 root PiG session
 ├─ kcode-agent
-│  ├─ pwr: agent/shell activity → keep-awake holds
+│  ├─ pwr: session activity leases → keep-awake coordinator
 │  ├─ whoami: active model tier + model identity
 │  ├─ permissions: mode publication + root UI prompts
-│  └─ subagents: run registry, child-session control, completion notices
+│  └─ subagents: run registry, child-session control, completion handoffs
 ├─ kcode-shell
 │  ├─ bash / powershell tools
 │  ├─ mxc sandbox and escalation requests
@@ -94,16 +94,21 @@ not poll process or job state.
 PiG gh-839 may run several logical child sessions' extension instances in one
 cell process, so state that belongs to a session or run is instance-local:
 
-- **kcode-agent**: the subagent fleet, completion notifier, background gate,
-  session identity/directory, child concurrency slots and provenance are owned
-  by one `subagentRuntime` per extension instance. Permission override/inherited
-  policy, waiters and link handlers live on one `permissionSession`. The Go
-  link exposes reference-counted per-session `Session` endpoints; permissions,
-  subagents and pwr acquire their own reference for the same logical session
-  (so one part's shutdown does not close the other's server), and different
-  sessions listen and dispatch independently. On `session_shutdown` the runtime
-  registry entry is removed, the session context is cancelled and host context
-  references are cleared; `session_start` re-arms a fresh generation. Fleet
+- **kcode-agent**: the subagent fleet, completion notifier, completion
+  handoffs, worker leases, background gate, session identity/directory, child
+  concurrency slots and provenance are owned by one `subagentRuntime` per
+  extension instance. pwr owns one activity-lease coordinator per session
+  generation plus its engine, task watcher and link reference on the extension
+  instance; replacement/shutdown closes the old coordinator and invalidates all
+  old leases and handoffs before publishing the new generation. Permission
+  override/inherited policy, waiters and link handlers live on one
+  `permissionSession`. The Go link exposes reference-counted per-session
+  `Session` endpoints; permissions, subagents and pwr acquire their own
+  reference for the same logical session (so one part's shutdown does not
+  close the other's server), and different sessions listen and dispatch
+  independently. On `session_shutdown` the runtime registry entry is removed,
+  the session context is cancelled and host context references are cleared;
+  `session_start` re-arms a fresh generation. Fleet
   inspector state is runtime-owned too: each logical session has its own
   inspector-open flag, resolves run ids against its own fleet, and owns the
   temp inspect snapshots that its plugins create; shutting one session down
@@ -224,12 +229,15 @@ subagent({
 Every launch is asynchronous. The tool returns an `asyncId` immediately; the
 child runs as an SDK child session owned by an `AgentSessionRuntime` (through
 the Go extension SDK's `ctx.CreateAgentSession`), and completion arrives as a
-`subagent-notify` message that triggers the parent session. Return control
-instead of sleeping or polling for the result. Active steering and follow-up
-turns reuse the same child session; `resume` opens the child's persisted
-session file. Provenance (run id, parent session id, role, depth) is written
-to the session log as non-model metadata before the child's extensions bind;
-no per-child environment mutation is used.
+`subagent-notify` message that triggers the parent session. The parent keeps
+its activity worker lease until that completion turn starts (`agent_start`,
+or immediately when the parent turn is already active after a successful
+send); the notice send only queues the handoff, it never releases the lease.
+Return control instead of sleeping or polling for the result. Active steering
+and follow-up turns reuse the same child session; `resume` opens the child's
+persisted session file. Provenance (run id, parent session id, role, depth) is
+written to the session log as non-model metadata before the child's extensions
+bind; no per-child environment mutation is used.
 
 Each child receives the parent's **exact active tool set**, including an
 explicitly empty set. The agent definition's `tools:` list is a fallback only
@@ -345,12 +353,28 @@ commands, events, and the agent link.
 ## Keep awake (`pwr`)
 
 The agent extension holds the machine awake while an agent run, shell job, or
-detached async subagent worker is active. Holds are reference-independent
-reasons: dropping one reason does not release another. The parent session — not
-the child session — owns the async-worker hold, keeping it through the child's
-settle, `session_shutdown` disposal, and completion notice until the notice is
-queued or sent; the 30-second release grace then bridges the debounce and the
-parent's triggered agent turn. Session shutdown releases immediately.
+detached async subagent worker is active. All three acquire the same generic
+activity lease through one coordinator owned by the current session
+generation; leases are independent, so closing one never releases another.
+The coordinator alone computes the combined hold, the display flag (the OR of
+live leases' flags), the status line and the release window from the live
+leases.
+
+The parent session — not the child session — owns the async worker lease from
+before the child launches until the completion notice has been handed to a
+parent agent turn. The completion handoff registers its pending notice before
+the host send (`sendMessage` may start the parent reentrantly), retains every
+lease in a grouped completion batch, and closes a worker lease on the next
+parent `agent_start`, or immediately after a successful send when the parent
+turn is already active. Child disposal is bounded and decoupled so a wedged
+child `session_shutdown` cannot delay notice delivery. The 30-second release
+grace remains for ordinary last-lease release and cancels when a lease returns
+inside the window; the same 30-second bound is the fallback for a sent notice
+whose parent-start signal was lost. Session replacement and root
+`session_shutdown` close the old generation immediately — invalidating every
+old lease and releasing the old engine hold before a new coordinator is
+published — so a stale close cannot release or retain a new session's hold.
+Session shutdown releases immediately with no grace.
 
 | Platform | Backend | System sleep | Optional display hold |
 |---|---|---|---|
@@ -373,8 +397,9 @@ Settings under `pig-pwr`:
 ```
 
 Missing or wrongly typed values use the defaults. Shell status and disconnect
-events drive the task hold; the parent subagent runtime drives the async-worker
-hold; there are no steady-state liveness requests.
+events drive the task lease; the parent subagent runtime drives the worker
+lease through the same activity controller; there are no steady-state liveness
+requests.
 
 ## Model policy and identity (`whoami`)
 
