@@ -202,6 +202,15 @@ jobs:
     name: package (validate + pack)
     timeout-minutes: 15
     runs-on: ubuntu-latest
+    env:
+      # Keep PiG's configuration, staged SDKs and cell cache inside this job's
+      # workspace so the cache actions can key on them. Nothing from this home
+      # is shared with another job or with release.yml, and the staged SDKs
+      # themselves are deliberately not cached.
+      PIG_HOME: "${{ github.workspace }}/.pig-ci"
+      # PiG's generated Rust cell compiles into this shared target, so Cargo
+      # dependency artifacts stay warm across source edits and cell rebuilds.
+      CARGO_TARGET_DIR: "${{ github.workspace }}/.pig-ci/cargo-target"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -215,9 +224,194 @@ jobs:
           node-version: 24
       - name: Install pig
         run: npm install -g @pi-in-go/pig
+
+      - name: Resolve package cache inputs
+        id: cache_inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # `pig --version` prints upstream Pi's version; `pig version` names
+          # the installed PiG release whose staged SDKs and cells we cache.
+          pig_version="$(pig version | sed -n 's/^pig:[[:space:]]*//p' | head -n 1 | tr -d '\r')"
+          if [ -z "$pig_version" ]; then
+            echo "::error::could not determine the installed PiG version from 'pig version'"
+            exit 1
+          fi
+          pig_version="$(printf '%s' "$pig_version" | sed -E 's/[^A-Za-z0-9._-]+/_/g')"
+
+          # PiG hashes the Go and Rust toolchains into its cell keys; key the
+          # cache by the same toolchain versions so a runner image update cannot
+          # restore cells or Cargo artifacts built by a different compiler.
+          toolchain_digest="$(
+            {
+              go version
+              rustc --version
+              cargo --version
+            } | tr -d '\r' | sha256sum | cut -d' ' -f1
+          )"
+
+          # Cargo uses CARGO_HOME when set, else $HOME/.cargo. Resolve the same
+          # absolute physical path here rather than assuming ~/.cargo on
+          # ubuntu-latest, so the cache action always targets the directory
+          # cargo will use.
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          case "$cargo_home" in
+            /*) ;;
+            *) cargo_home="$PWD/$cargo_home" ;;
+          esac
+          mkdir -p "$cargo_home"
+          cargo_home="$(cd "$cargo_home" && pwd -P)"
+          # Export the resolved directory so Cargo builds in the cell scratch
+          # directory use the exact directory this job caches.
+          echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
+
+          {
+            echo "pig_version=$pig_version"
+            echo "toolchain_digest=$toolchain_digest"
+            echo "cargo_home=$cargo_home"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "PiG version: $pig_version"
+          echo "toolchain digest: $toolchain_digest"
+          echo "go: $(go version)"
+          echo "rustc: $(rustc --version)"
+          echo "cargo: $(cargo --version)"
+          echo "cargo home: $cargo_home"
+
+      # PiG cells are content-addressed by source, SDK, generated runner and
+      # toolchain. The source hash is in the primary key; the prefix restore-key
+      # lets a source-changing push reuse cells for the unchanged language (and
+      # save a new primary key). Pull requests restore only and never write an
+      # executable cache; only trusted push runs save.
+      - name: Restore PiG cell cache
+        id: restore_pig_cells
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.pig-ci/cache/cells
+            ${{ github.workspace }}/.pig-ci/cache/toolchains
+          key: "pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-agent/**', 'extensions/kcode-shell/**', 'pitui/**') }}"
+          restore-keys: |
+            pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-
+
+      # Cargo's registry/git downloads and the shared target hold only the
+      # dependency graph the cell builds link against. The primary key hashes
+      # manifests and lock files, never source: dependency artifacts stay warm
+      # across source edits. The prefix restore-key lets a manifest change warm
+      # from the previous graph while compiling only the changed crates.
+      - name: Restore Cargo cache
+        id: restore_cargo
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.cache_inputs.outputs.cargo_home }}/registry
+            ${{ steps.cache_inputs.outputs.cargo_home }}/git
+            ${{ github.workspace }}/.pig-ci/cargo-target
+          key: "pig-cargo-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-shell/Cargo.toml', 'extensions/kcode-shell/Cargo.lock', 'extensions/kcode-shell/core/Cargo.toml', 'extensions/kcode-shell/core/Cargo.lock') }}"
+          restore-keys: |
+            pig-cargo-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-
+
       - name: Validate the Package manifest
         run: pig package validate . --json
+
       - name: Build and register the extensions
-        run: pig install --validate-only --json ./extensions/kcode-agent ./extensions/kcode-shell
+        id: validate_extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_ns="$(date +%s%N)"
+          pig install --validate-only --json ./extensions/kcode-agent ./extensions/kcode-shell
+          end_ns="$(date +%s%N)"
+          duration_ms=$(( (end_ns - start_ns) / 1000000 ))
+          echo "first validation duration: ${duration_ms} ms"
+          echo "duration_ms=${duration_ms}" >> "$GITHUB_OUTPUT"
+
+      # The first validation above is the build proof; this second identical
+      # invocation proves the local warm path: every cell ready entry must keep
+      # the same content hash and mtime (no republish or rebuild). Timing is
+      # logged for comparison only, with no threshold that can flake.
+      - name: Warm validation reuses cached cells
+        shell: bash
+        env:
+          FIRST_VALIDATE_MS: ${{ steps.validate_extensions.outputs.duration_ms }}
+        run: |
+          set -euo pipefail
+          cells_root="$PIG_HOME/cache/cells"
+          before="$RUNNER_TEMP/pig-cells-ready-before.tsv"
+          after="$RUNNER_TEMP/pig-cells-ready-after.tsv"
+
+          snapshot_ready() {
+            local target="$1" ready rel digest mtime
+            : > "$target"
+            [ -d "$cells_root" ] || return 0
+            while IFS= read -r -d '' ready; do
+              rel="${ready#"$cells_root"/}"
+              digest="$(sha256sum "$ready" | awk '{print $1}')"
+              mtime="$(stat -c '%y' "$ready")"
+              printf '%s\t%s\t%s\n' "$rel" "$digest" "$mtime" >> "$target"
+            done < <(find "$cells_root" -type f -name ready.json -print0 | sort -z)
+          }
+
+          log_usage_evidence() {
+            local count=0 usage rel
+            while IFS= read -r -d '' usage; do
+              rel="${usage#"$cells_root"/}"
+              printf '  usage %s: %s\n' "$rel" "$(tr -d '\r\n' < "$usage")"
+              count=$((count + 1))
+            done < <(find "$cells_root" -type f -name usage.json -print0 | sort -z)
+            echo "  ($count usage.json metadata file(s))"
+          }
+
+          snapshot_ready "$before"
+          ready_count="$(wc -l < "$before" | tr -d '[:space:]')"
+          if [ "$ready_count" -eq 0 ]; then
+            echo "::error::no cell ready.json entries found under $cells_root before warm validation"
+            exit 1
+          fi
+          echo "Cell ready.json snapshot before warm validation ($ready_count entries):"
+          sed 's/^/  /' "$before"
+          echo "Usage metadata before warm validation:"
+          log_usage_evidence
+
+          start_ns="$(date +%s%N)"
+          pig install --validate-only --json ./extensions/kcode-agent ./extensions/kcode-shell | tee "$RUNNER_TEMP/pig-warm-validation.json"
+          end_ns="$(date +%s%N)"
+          warm_ms=$(( (end_ns - start_ns) / 1000000 ))
+
+          snapshot_ready "$after"
+          if ! diff -u "$before" "$after"; then
+            echo "::error::warm validation republished or rebuilt cell entries instead of reusing them"
+            exit 1
+          fi
+          echo "Warm validation reused all $ready_count cell entries: ready.json hashes and mtimes are unchanged."
+          echo "Usage metadata after warm validation:"
+          log_usage_evidence
+          echo "Durations: first validation ${FIRST_VALIDATE_MS:-unknown} ms, warm validation ${warm_ms} ms."
+
       - name: Show what npm would publish
         run: npm pack --dry-run
+
+      # Cache keys are immutable and an exact hit already holds this key. A
+      # source-only Cargo change hits the exact Cargo key (source is excluded),
+      # so there is nothing to save there; a new PiG cell key from a source
+      # change is saved only on trusted pushes. Pull requests never save an
+      # executable cache.
+      - name: Save PiG cell cache
+        if: github.event_name == 'push' && steps.restore_pig_cells.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.pig-ci/cache/cells
+            ${{ github.workspace }}/.pig-ci/cache/toolchains
+          key: "pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-agent/**', 'extensions/kcode-shell/**', 'pitui/**') }}"
+
+      - name: Save Cargo cache
+        if: github.event_name == 'push' && steps.restore_cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.cache_inputs.outputs.cargo_home }}/registry
+            ${{ steps.cache_inputs.outputs.cargo_home }}/git
+            ${{ github.workspace }}/.pig-ci/cargo-target
+          key: "pig-cargo-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-shell/Cargo.toml', 'extensions/kcode-shell/Cargo.lock', 'extensions/kcode-shell/core/Cargo.toml', 'extensions/kcode-shell/core/Cargo.lock') }}"
