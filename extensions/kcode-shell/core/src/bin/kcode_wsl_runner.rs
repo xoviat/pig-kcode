@@ -149,6 +149,7 @@ fn run(job: &Job) -> i32 {
         argv: vec![shell, "-c".to_string(), job.command.clone()],
         cwd: job.cwd.clone(),
         env_extra: child_env(),
+        runner: kcode_shell_core::runner::RunnerConfig::default(),
         log_path: log_path.clone(),
         request: None,
         // The in-WSL runner never takes the host's MSYS handshake: its

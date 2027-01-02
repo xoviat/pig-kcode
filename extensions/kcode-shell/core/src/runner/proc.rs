@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 use crate::bg::{Exit, ExitState, Handle as TaskHandle};
 use mxc_sdk::v1::{ContainerRequest, MxcProcess, SpawnOptions};
 
-use crate::runner::request;
+use crate::runner::{request, RunnerConfig};
 
 fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -161,6 +161,12 @@ pub struct Spec {
     pub cwd: String,
     /// Extra env pairs merged over the inherited env (LC pins applied here).
     pub env_extra: Vec<(String, String)>,
+    /// Session-scoped runner configuration (shell path, userland, agent
+    /// helpers) captured when this launch was built. The bare backend
+    /// prepends its helper/userland PATH from THIS config, never from
+    /// process-global state, so two extension instances sharing a cell keep
+    /// their own helper directories under gh-839.
+    pub runner: RunnerConfig,
     /// stdout+stderr target (created/truncated).
     pub log_path: String,
     /// `Some` = confined spawn through MXC; `None` = bare.
@@ -333,7 +339,7 @@ impl Handle {
         cmd.args(&spec.argv[1..])
             .current_dir(&spec.cwd)
             .env_clear()
-            .envs(request::bare_env(&spec.env_extra))
+            .envs(request::bare_env_with(&spec.runner, &spec.env_extra))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1313,6 +1319,7 @@ mod tests {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             env_extra: vec![],
+            runner: RunnerConfig::default(),
             log_path: log.to_string_lossy().into_owned(),
             request: None,
             startup: None,
@@ -1330,6 +1337,103 @@ mod tests {
             Ok(_) => panic!("empty argv must be rejected"),
         };
         assert_eq!(err, "proc: empty argv");
+    }
+
+    /// The production bare spawn builds its child environment from the
+    /// Spec's own RunnerConfig: helpers first, userland second, the inherited
+    /// or env_extra PATH after it — exactly one effective PATH key, with two
+    /// sessions' configs never leaking into each other.
+    #[test]
+    fn bare_spawn_uses_the_specs_runner_config_for_path() {
+        let base = std::env::temp_dir().join(format!("pi-proc-bare-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base dir");
+        let dir = |name: &str| {
+            let p = base.join(name);
+            std::fs::create_dir_all(&p).expect("path dir");
+            p.to_string_lossy().into_owned()
+        };
+        let cfg_a = RunnerConfig {
+            shell_path: String::new(),
+            userland_dir: dir("userland-a"),
+            helpers_dir: dir("helpers-a"),
+        };
+        let cfg_b = RunnerConfig {
+            shell_path: String::new(),
+            userland_dir: dir("userland-b"),
+            helpers_dir: dir("helpers-b"),
+        };
+        let path_argv = || -> Vec<String> {
+            if cfg!(windows) {
+                vec![
+                    "cmd.exe".into(),
+                    "/d".into(),
+                    "/c".into(),
+                    "echo %PATH%".into(),
+                ]
+            } else {
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s\\n' \"$PATH\"".into(),
+                ]
+            }
+        };
+        let run = |name: &str, cfg: &RunnerConfig, env_extra: Vec<(String, String)>| -> String {
+            let log = base.join(format!("{name}.log"));
+            let spec = Spec {
+                argv: path_argv(),
+                cwd: base.to_string_lossy().into_owned(),
+                env_extra,
+                runner: cfg.clone(),
+                log_path: log.to_string_lossy().into_owned(),
+                request: None,
+                startup: None,
+                cleanup: vec![],
+            };
+            let h = Handle::start(spec).expect("bare spawn");
+            let exit = h.wait();
+            assert_eq!(exit.code, 0, "{name}: {exit:?}");
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let sep = request::PATH_SEP;
+        let host = std::env::var("PATH").unwrap_or_default();
+        let path_a = run("a", &cfg_a, vec![]);
+        assert_eq!(
+            path_a,
+            format!(
+                "{}{sep}{}{sep}{host}",
+                cfg_a.helpers_dir, cfg_a.userland_dir
+            )
+        );
+        assert!(!path_a.contains("helpers-b") && !path_a.contains("userland-b"));
+        let path_b = run("b", &cfg_b, vec![]);
+        assert_eq!(
+            path_b,
+            format!(
+                "{}{sep}{}{sep}{host}",
+                cfg_b.helpers_dir, cfg_b.userland_dir
+            )
+        );
+        assert!(!path_b.contains("helpers-a") && !path_b.contains("userland-a"));
+        // env_extra PATH replaces the inherited base, then gets the prepend.
+        let extra_base = base.join("extra-only").to_string_lossy().into_owned();
+        let path_extra = run(
+            "extra",
+            &cfg_a,
+            vec![("PATH".to_string(), extra_base.clone())],
+        );
+        assert_eq!(
+            path_extra,
+            format!(
+                "{}{sep}{}{sep}{extra_base}",
+                cfg_a.helpers_dir, cfg_a.userland_dir
+            )
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
@@ -1606,6 +1710,7 @@ mod tests {
             argv: vec!["bash".into(), "-c".into(), "echo hi".into()],
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             env_extra: vec![],
+            runner: RunnerConfig::default(),
             log_path: log.to_string_lossy().into_owned(),
             request: Some(ContainerRequest::new("bash -c \"echo hi\"".to_string())),
             startup: Some(StartupProbe::new(marker, 3)),
@@ -2027,6 +2132,7 @@ mod tests {
             argv,
             cwd,
             env_extra: vec![],
+            runner: RunnerConfig::default(),
             log_path: log.to_string_lossy().into_owned(),
             request: Some(req),
             startup: None,
@@ -2081,6 +2187,7 @@ mod tests {
             argv,
             cwd,
             env_extra: vec![],
+            runner: RunnerConfig::default(),
             log_path: log.to_string_lossy().into_owned(),
             request: Some(req),
             startup: Some(probe.clone()),
@@ -2142,6 +2249,7 @@ mod tests {
                 argv,
                 cwd,
                 env_extra: vec![],
+                runner: RunnerConfig::default(),
                 log_path: log.to_string_lossy().into_owned(),
                 request: Some(req),
                 startup: Some(probe.clone()),
@@ -2216,6 +2324,7 @@ mod tests {
             argv,
             cwd,
             env_extra: vec![],
+            runner: RunnerConfig::default(),
             log_path: log.to_string_lossy().into_owned(),
             request: Some(req),
             startup: Some(probe.clone()),

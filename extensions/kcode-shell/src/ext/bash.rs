@@ -540,7 +540,7 @@ fn build_spec_with(
 ) -> Result<Spec, String> {
     let mut spec = match flavor {
         Flavor::Bash => bash_spec(runner, mode, cwd, command, log_path)?,
-        Flavor::PowerShell => powershell_spec(mode, cwd, command, log_path)?,
+        Flavor::PowerShell => powershell_spec(runner, mode, cwd, command, log_path)?,
     };
     if !crate::policy::is_confined(*mode) {
         // danger-full-access: bare (explicit escape hatch) — but a bare
@@ -610,6 +610,7 @@ fn bash_spec(
         argv: vec![shell, "-c".to_string(), command.to_string()],
         cwd: cwd.to_string(),
         env_extra: credential_env(*mode),
+        runner: runner.clone(),
         log_path: log_path.to_string(),
         request: None,
         startup: None,
@@ -621,7 +622,13 @@ fn bash_spec(
 /// `-Command` payload with the exit-code shim already appended (see
 /// [`powershell::payload`]). Same fail-closed rule as bash: a confined
 /// job whose shell cannot resolve is `SANDBOX_UNAVAILABLE`, never bare.
-fn powershell_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Result<Spec, String> {
+fn powershell_spec(
+    runner: &RunnerConfig,
+    mode: &Mode,
+    cwd: &str,
+    command: &str,
+    log_path: &str,
+) -> Result<Spec, String> {
     let exe = match powershell::resolve() {
         Ok(p) => p,
         Err(e) => {
@@ -635,6 +642,7 @@ fn powershell_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Res
         argv: powershell::argv(&exe, command),
         cwd: cwd.to_string(),
         env_extra: credential_env(*mode),
+        runner: runner.clone(),
         log_path: log_path.to_string(),
         request: None,
         startup: None,
@@ -1427,6 +1435,71 @@ mod tests {
         std::env::remove_var("GH_TOKEN");
     }
 
+    /// Regression (0.6.0): a bare (`danger-full-access`) spawn must use the
+    /// launch's session RunnerConfig for PATH, exactly like a confined spawn:
+    /// agent helpers first, then the userland applets, then the inherited
+    /// PATH. This goes through the production spec builder and the real bare
+    /// child spawn, not `bare_env_with` directly.
+    #[test]
+    fn bare_spawn_prepends_the_sessions_helpers_and_userland() {
+        use crate::bg::Handle as _;
+        if let Err(e) = shell::resolve() {
+            eprintln!("SKIP: no shell/runner on this host: {e}");
+            return;
+        }
+        let tag = std::process::id().to_string();
+        let base = std::env::temp_dir().join(format!("pi-bare-path-{tag}"));
+        let helpers = base.join(format!("helpers-{tag}"));
+        let userland = base.join(format!("userland-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&helpers).expect("helpers dir");
+        std::fs::create_dir_all(&userland).expect("userland dir");
+        let runner = RunnerConfig {
+            shell_path: String::new(),
+            userland_dir: userland.to_string_lossy().into_owned(),
+            helpers_dir: helpers.to_string_lossy().into_owned(),
+        };
+        let cwd = base.to_string_lossy().into_owned();
+        let log = base.join("job.log");
+        let state = ConvergeState {
+            mode: Mode::DangerFullAccess,
+            workspace: crate::policy::canonical(&cwd),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        let spec = build_spec_with(
+            &runner,
+            Flavor::Bash,
+            &Mode::DangerFullAccess,
+            &cwd,
+            "printf '%s\\n' \"$PATH\"",
+            &log.to_string_lossy(),
+            &state,
+            "bare-path",
+        )
+        .expect("spec builds");
+        assert!(spec.request.is_none(), "danger-full-access stays bare");
+        let h = proc::Handle::start(spec).expect("bare spawn");
+        let exit = h.wait();
+        assert_eq!(exit.code, 0, "{exit:?}");
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        let path = body.lines().next().unwrap_or("");
+        // Git Bash rewrites the Windows PATH into POSIX form (and prefixes
+        // its own dirs); the unique temp leaves must still be present, in
+        // helpers-then-userland order.
+        let helpers_at = path
+            .find(&format!("helpers-{tag}"))
+            .unwrap_or_else(|| panic!("helpers dir missing from bare child PATH: {path:?}"));
+        let userland_at = path
+            .find(&format!("userland-{tag}"))
+            .unwrap_or_else(|| panic!("userland dir missing from bare child PATH: {path:?}"));
+        assert!(
+            helpers_at < userland_at,
+            "helpers precede userland: {path:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // ---- MSYS startup handshake (docs/MSYS_DLL_INIT_RETRY.md) ----------
 
     /// Eligibility is exactly "a `bash.exe` on Windows": the handshake is
@@ -1480,6 +1553,7 @@ mod tests {
             argv: argv.iter().map(|s| (*s).to_string()).collect(),
             cwd: "/".to_string(),
             env_extra: Vec::new(),
+            runner: RunnerConfig::default(),
             log_path: "/tmp/pi-handshake.log".to_string(),
             request: None,
             startup: None,

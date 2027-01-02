@@ -36,6 +36,46 @@ fn child_path_with(config: &crate::runner::RunnerConfig, base: &str) -> String {
     p
 }
 
+/// Rewrite `env`'s PATH to helpers;userland;base when the session config
+/// names any helper/userland dir. Case-insensitive duplicates collapse to a
+/// single effective PATH key (the last value is the base, matching the
+/// env-merge last-wins rule); when no PATH is present, `fallback` is the
+/// base. Non-PATH entries keep their order.
+fn prepend_config_path(
+    env: &mut Vec<(String, String)>,
+    config: &crate::runner::RunnerConfig,
+    fallback: &str,
+) {
+    if config.userland_dir.is_empty() && config.helpers_dir.is_empty() {
+        return;
+    }
+    let mut key: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut insert_at: Option<usize> = None;
+    let mut kept = Vec::with_capacity(env.len());
+    for (k, v) in env.drain(..) {
+        if k.eq_ignore_ascii_case("PATH") {
+            if insert_at.is_none() {
+                insert_at = Some(kept.len());
+                key = Some(k);
+            }
+            base = Some(v);
+        } else {
+            kept.push((k, v));
+        }
+    }
+    let base = base.unwrap_or_else(|| fallback.to_string());
+    let entry = (
+        key.unwrap_or_else(|| "PATH".to_string()),
+        child_path_with(config, &base),
+    );
+    match insert_at {
+        Some(i) => kept.insert(i, entry),
+        None => kept.push(entry),
+    }
+    *env = kept;
+}
+
 /// Operational rule (memo E4/E5): broad read of the system root — `C:\` on
 /// Windows (0.16 s measured; makes profile/system reads work on T3-class
 /// tiers, harmless ambient on T1), `/` on Unix hosts EXCEPT Linux (the
@@ -288,17 +328,8 @@ pub fn build_request_for_with(
     // must not carry Windows helper directories.
     if target == Target::Host && (!config.userland_dir.is_empty() || !config.helpers_dir.is_empty())
     {
-        let idx = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH"));
-        match idx {
-            Some(i) => {
-                let base = env[i].1.clone();
-                env[i].1 = child_path_with(config, &base);
-            }
-            None => {
-                let host = std::env::var("PATH").unwrap_or_default();
-                env.push(("PATH".to_string(), child_path_with(config, &host)));
-            }
-        }
+        let host = std::env::var("PATH").unwrap_or_default();
+        prepend_config_path(&mut env, config, &host);
     }
     req.environment = Some(env);
     req.inherit_default_environment = Some(true);
@@ -474,6 +505,10 @@ fn quote_arg(a: &str) -> String {
 ///
 /// Non-UTF-8 env pairs (possible on Unix) are skipped rather than panic —
 /// the spec type carries `String` pairs only.
+///
+/// Legacy default-config wrapper for tests. Production bare spawns use
+/// [`bare_env_with`] with the launch's own [`crate::runner::RunnerConfig`]
+/// so per-session helper/userland directories reach the child.
 pub fn bare_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     bare_env_with(&crate::runner::RunnerConfig::default(), extra)
 }
@@ -504,17 +539,9 @@ pub fn bare_env_with(
     out.retain(|(k, _)| !k.eq_ignore_ascii_case("lc_messages"));
     out.push(("LC_MESSAGES".to_string(), "C".to_string()));
     // Same prepend as the confined path: agent helpers and applets before
-    // the inherited PATH.
-    if !config.userland_dir.is_empty() || !config.helpers_dir.is_empty() {
-        let idx = out.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH"));
-        match idx {
-            Some(i) => {
-                let base = out[i].1.clone();
-                out[i].1 = child_path_with(config, &base);
-            }
-            None => out.push(("PATH".to_string(), child_path_with(config, ""))),
-        }
-    }
+    // the inherited/env_extra PATH, with a single effective PATH key.
+    let host = std::env::var("PATH").unwrap_or_default();
+    prepend_config_path(&mut out, config, &host);
     out
 }
 
@@ -832,6 +859,13 @@ mod tests {
                 .map(|(_, v)| v)
                 .expect("PATH")
         };
+        let bare_path_of = |cfg: &crate::runner::RunnerConfig| {
+            bare_env_with(cfg, &[])
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v)
+                .expect("PATH")
+        };
         let path_a = path_of(&a);
         let path_b = path_of(&b);
         assert!(
@@ -850,8 +884,14 @@ mod tests {
             !path_b.contains("helpers-a") && !path_b.contains("userland-a"),
             "{path_b}"
         );
+        // The bare path carries the same per-config isolation.
+        let bare_a = bare_path_of(&a);
+        let bare_b = bare_path_of(&b);
+        assert_eq!(bare_a, path_a, "bare and confined paths agree for A");
+        assert_eq!(bare_b, path_b, "bare and confined paths agree for B");
         // Building for B must not overwrite A's configuration for a later launch.
         assert_eq!(path_of(&a), path_a);
+        assert_eq!(bare_path_of(&a), bare_a);
     }
 
     #[test]
@@ -1013,6 +1053,35 @@ mod tests {
             "{}",
             paths[0].1
         );
+
+        // bare: an env_extra PATH stays the base and stays a single key
+        let envb_extra = bare_env_with(&cfg, &[("PATH".into(), "D:\\only".into())]);
+        let paths_extra: Vec<_> = envb_extra
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
+            .collect();
+        assert_eq!(paths_extra.len(), 1);
+        assert_eq!(paths_extra[0].1, format!("C:\\ubin{PATH_SEP}D:\\only"));
+
+        // duplicate PATH entries in env_extra collapse to one effective key
+        // (last wins, like every other env_extra override)
+        let req3 = build_request_with(
+            &cfg,
+            &args(&["bash.exe"]),
+            "C:\\ws",
+            &[
+                ("PATH".into(), "D:\\one".into()),
+                ("PATH".into(), "D:\\two".into()),
+            ],
+            &[],
+        );
+        let env3 = req3.environment.expect("env");
+        let paths3: Vec<_> = env3
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
+            .collect();
+        assert_eq!(paths3.len(), 1, "exactly one effective PATH key");
+        assert_eq!(paths3[0].1, format!("C:\\ubin{PATH_SEP}D:\\two"));
 
         // no config: no residue
         let pc = bare_env(&[])

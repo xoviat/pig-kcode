@@ -506,6 +506,10 @@ pub fn build_spec(
         argv,
         cwd: cwd.to_string(),
         env_extra,
+        // The host-side `wsl.exe` spawn runs no host shell command; the
+        // confinement (and command) lives inside the distro, where Windows
+        // helper dirs must not be prepended.
+        runner: crate::runner::RunnerConfig::default(),
         log_path: log_path.to_string(),
         request: None, // ONE confinement, and it is inside WSL
         // No startup probe: the MSYS `0xC0000142` retry is a Windows HOST
