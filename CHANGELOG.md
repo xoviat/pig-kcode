@@ -3,6 +3,23 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.6.2] - 2027-01-02
+
+- **Detached async subagents keep the parent session awake until completion
+  is handed off.** Each parent session now owns a session-generation
+  activity-lease coordinator shared by agent runs, shell tasks, and detached
+  subagent workers, replacing the per-activity keep-awake reasons and worker
+  tokens. A subagent lease is acquired before the child starts, retained until
+  the parent takes over the completion turn (with the existing 30-second grace
+  as a bounded fallback), and released immediately on root shutdown or
+  replacement, so an old session generation can never release or retain a new
+  session's hold.
+- **CI caches package extension builds.** The package CI job caches PiG cells
+  and toolchains plus Cargo registry, git and shared target directories, keyed
+  by the installed PiG and Go/Rust toolchain versions, and a second warm
+  validation proves cached cell entries are reused unchanged. Pull requests
+  restore only and never save an executable cache.
+
 ## [0.6.1] - 2027-01-01
 
 - **Bare `danger-full-access` spawns inherit the session helper PATH.** The
