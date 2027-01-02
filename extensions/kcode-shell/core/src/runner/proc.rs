@@ -1394,6 +1394,10 @@ mod tests {
             let h = Handle::start(spec).expect("bare spawn");
             let exit = h.wait();
             assert_eq!(exit.code, 0, "{name}: {exit:?}");
+            assert!(
+                h.drain_output(Duration::from_secs(2)),
+                "{name}: bare child output pumps did not reach EOF"
+            );
             std::fs::read_to_string(&log)
                 .unwrap_or_default()
                 .trim()

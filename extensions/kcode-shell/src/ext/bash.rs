@@ -1482,6 +1482,13 @@ mod tests {
         let h = proc::Handle::start(spec).expect("bare spawn");
         let exit = h.wait();
         assert_eq!(exit.code, 0, "{exit:?}");
+        // h.wait() reports process exit; the output pumps drain the pipes
+        // asynchronously (as the real output relay does), so wait for them
+        // before reading the log.
+        assert!(
+            h.drain_output(std::time::Duration::from_secs(10)),
+            "bare child output pumps did not reach EOF"
+        );
         let body = std::fs::read_to_string(&log).unwrap_or_default();
         let path = body.lines().next().unwrap_or("");
         // Git Bash rewrites the Windows PATH into POSIX form (and prefixes
