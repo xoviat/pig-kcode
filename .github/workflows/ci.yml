@@ -203,13 +203,11 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     env:
-      # Keep PiG's configuration, staged SDKs and cell cache inside this job's
-      # workspace so the cache actions can key on them. Nothing from this home
-      # is shared with another job or with release.yml, and the staged SDKs
-      # themselves are deliberately not cached.
-      PIG_HOME: "${{ github.workspace }}/.pig-ci"
       # PiG's generated Rust cell compiles into this shared target, so Cargo
       # dependency artifacts stay warm across source edits and cell rebuilds.
+      # PIG_HOME is resolved in the cache-input step below so it matches the
+      # tracked .cargo/config.toml patch; the staged SDKs themselves are
+      # deliberately not cached.
       CARGO_TARGET_DIR: "${{ github.workspace }}/.pig-ci/cargo-target"
     steps:
       - uses: actions/checkout@v7
@@ -251,6 +249,18 @@ jobs:
             } | tr -d '\r' | sha256sum | cut -d' ' -f1
           )"
 
+          # The tracked .cargo/config.toml patches pig-sdk to
+          # `../../.pig/state/pigsdk/sdk-rs-<hash>` relative to the repository
+          # root, and the existing CI convention stages SDKs two directories
+          # above the repo. Resolve PIG_HOME to that exact physical path so the
+          # staged SDK lands where Cargo's tracked patch expects it; moving
+          # PIG_HOME into the workspace makes the Rust cell build fail because
+          # the patch path no longer contains pig-sdk.
+          pig_home="$(cd "$GITHUB_WORKSPACE/../.." && pwd -P)/.pig"
+          # Export the resolved config root before the restore and validation
+          # steps so PiG stages its SDKs and cells under the cached paths.
+          echo "PIG_HOME=$pig_home" >> "$GITHUB_ENV"
+
           # Cargo uses CARGO_HOME when set, else $HOME/.cargo. Resolve the same
           # absolute physical path here rather than assuming ~/.cargo on
           # ubuntu-latest, so the cache action always targets the directory
@@ -269,11 +279,13 @@ jobs:
           {
             echo "pig_version=$pig_version"
             echo "toolchain_digest=$toolchain_digest"
+            echo "pig_home=$pig_home"
             echo "cargo_home=$cargo_home"
           } >> "$GITHUB_OUTPUT"
 
           echo "PiG version: $pig_version"
           echo "toolchain digest: $toolchain_digest"
+          echo "PiG home: $pig_home"
           echo "go: $(go version)"
           echo "rustc: $(rustc --version)"
           echo "cargo: $(cargo --version)"
@@ -289,8 +301,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            ${{ github.workspace }}/.pig-ci/cache/cells
-            ${{ github.workspace }}/.pig-ci/cache/toolchains
+            ${{ steps.cache_inputs.outputs.pig_home }}/cache/cells
+            ${{ steps.cache_inputs.outputs.pig_home }}/cache/toolchains
           key: "pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-agent/**', 'extensions/kcode-shell/**', 'pitui/**') }}"
           restore-keys: |
             pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-
@@ -402,8 +414,8 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            ${{ github.workspace }}/.pig-ci/cache/cells
-            ${{ github.workspace }}/.pig-ci/cache/toolchains
+            ${{ steps.cache_inputs.outputs.pig_home }}/cache/cells
+            ${{ steps.cache_inputs.outputs.pig_home }}/cache/toolchains
           key: "pig-cells-${{ runner.os }}-${{ runner.arch }}-pig-${{ steps.cache_inputs.outputs.pig_version }}-tc-${{ steps.cache_inputs.outputs.toolchain_digest }}-${{ hashFiles('extensions/kcode-agent/**', 'extensions/kcode-shell/**', 'pitui/**') }}"
 
       - name: Save Cargo cache
