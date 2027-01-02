@@ -33,14 +33,20 @@ type taskWatch struct {
 // kcode-shell pushes over the persistent connection, Emit pushes one back
 // over it. There is no host RPC and no request lifetime anywhere on this
 // path, so the subscription's own goroutine may call them freely.
-type bus struct{}
+type bus struct{ sess *link.Session }
 
 func (b bus) On(channel string, handler func(any)) (func(), error) {
-	return link.On(channel, handler), nil
+	if b.sess == nil {
+		return nil, errors.New("the session link is not listening")
+	}
+	return b.sess.On(channel, handler), nil
 }
 
 func (b bus) Emit(channel string, data any) error {
-	return link.Emit(channel, data)
+	if b.sess == nil {
+		return errors.New("the session link is not listening")
+	}
+	return b.sess.Emit(channel, data)
 }
 
 // startTaskWatch subscribes to this session's kcode-shell status and
@@ -51,13 +57,13 @@ func (b bus) Emit(channel string, data any) error {
 // request. Either way Subscribe fails, this watch goes inactive, and only
 // the agent-run reason ever holds — pig-pwr never inspects installs or
 // versions to decide that.
-func startTaskWatch(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons) *taskWatch {
+func startTaskWatch(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons, sess *link.Session) *taskWatch {
 	w := &taskWatch{
 		state:  "connecting",
 		done:   make(chan struct{}),
 		stopCh: make(chan struct{}),
 	}
-	go w.run(ext, ctx, reasons)
+	go w.run(ext, ctx, reasons, sess)
 	return w
 }
 
@@ -100,10 +106,10 @@ func (w *taskWatch) Stop() {
 	})
 }
 
-func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons) {
+func (w *taskWatch) run(ext *sdk.Extension, ctx sdk.Context, reasons *awake.Reasons, sess *link.Session) {
 	defer close(w.done)
 
-	watch, err := bgtasks.Subscribe(bus{}, bgtasks.Options{
+	watch, err := bgtasks.Subscribe(bus{sess: sess}, bgtasks.Options{
 		Stop: w.stopCh,
 		Logf: diag.Logf,
 	})

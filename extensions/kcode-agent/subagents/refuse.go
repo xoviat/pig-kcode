@@ -24,8 +24,9 @@ func refusal(feature string) string {
 // A management or control action the port runs, with the parameters it reads. Every slice that ports an action registers it
 // from its own file, so the refusal below shrinks as the port grows and no slice edits another's lists.
 type action struct {
-	params map[string]bool
-	run    func(ctx sdk.Context, params map[string]any) (any, error)
+	params  map[string]bool
+	run     func(ctx sdk.Context, params map[string]any) (any, error) // default runtime adapter (tests)
+	runWith func(rt *subagentRuntime, ctx sdk.Context, params map[string]any) (any, error)
 }
 
 var (
@@ -49,11 +50,28 @@ func registerRunParams(names ...string) {
 
 // registerAction marks a management or control action as ported; params are the parameters besides `action` it reads.
 func registerAction(name string, params []string, run func(ctx sdk.Context, params map[string]any) (any, error)) {
-	a := &action{params: map[string]bool{"action": true}, run: run}
+	registerRuntimeAction(name, params, func(_ *subagentRuntime, ctx sdk.Context, params map[string]any) (any, error) {
+		return run(ctx, params)
+	})
+}
+
+// registerRuntimeAction registers an action that uses its extension instance's runtime state.
+func registerRuntimeAction(name string, params []string, run func(rt *subagentRuntime, ctx sdk.Context, params map[string]any) (any, error)) {
+	a := &action{params: map[string]bool{"action": true}, runWith: run}
+	a.run = func(ctx sdk.Context, params map[string]any) (any, error) {
+		return run(defaultRuntime, ctx, params)
+	}
 	for _, p := range params {
 		a.params[p] = true
 	}
 	actions[name] = a
+}
+
+func (a *action) runRuntime(rt *subagentRuntime, ctx sdk.Context, params map[string]any) (any, error) {
+	if a.runWith != nil {
+		return a.runWith(rt, ctx, params)
+	}
+	return a.run(ctx, params)
 }
 
 // Inputs that start a workflow (the original's only orchestration: parallel and chained runs are workflow scripts).

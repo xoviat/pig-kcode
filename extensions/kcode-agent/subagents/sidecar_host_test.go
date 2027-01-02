@@ -19,7 +19,7 @@ import (
 // resumeSidecar is a sidecar as a recovered session writes it: one paused run with its child session pinned and its
 // launch recorded — no environment (the restore rebuilds it).
 const resumeSidecar = `{
-  "version": 1,
+  "version": 2,
   "session": "s1",
   "next": 8,
   "runs": [
@@ -34,11 +34,17 @@ const resumeSidecar = `{
       "turnNotice": "Background task",
       "sessionDir": "C:/sessions",
       "sessionId": "child-7",
-      "child": {
-        "bin": "pig",
-        "args": ["--print", "--session-dir", "C:/sessions", "--session-id", "child-7"],
-        "stdin": "Task: the dialogs task",
-        "cwd": "C:/work/dialogs"
+      "sessionFile": "C:/sessions/2026_child-7.jsonl",
+      "launch": {
+        "backend": "sdk",
+        "agent": "delegate",
+        "cwd": "C:/work/dialogs",
+        "tools": ["read", "bash"],
+        "systemPromptMode": "replace",
+        "sessionDir": "C:/sessions",
+        "sessionId": "child-7",
+        "sessionFile": "C:/sessions/2026_child-7.jsonl",
+        "backgroundTasks": true
       },
       "steps": [
         {
@@ -47,7 +53,7 @@ const resumeSidecar = `{
           "state": "paused",
           "startedAt": "2026-11-21T05:17:18Z",
           "endedAt": "2026-11-21T06:18:36Z",
-          "session": "C:/sessions/child-7.jsonl",
+          "session": "C:/sessions/2026_child-7.jsonl",
           "noticeKind": "Background task"
         }
       ]
@@ -95,8 +101,7 @@ func TestResumeCwdWhenTheRunRecordedNone(t *testing.T) {
 		return sub.ChildResult{Stdout: "ok"}, nil
 	})
 	// the same restored run without its recorded cwd: the child request's (last in its object) and the run's
-	noCwd := strings.Replace(resumeSidecar, ",\n        \"cwd\": \"C:/work/dialogs\"", "", 1)
-	noCwd = strings.Replace(noCwd, "      \"cwd\": \"C:/work/dialogs\",\n", "", 1)
+	noCwd := strings.ReplaceAll(strings.ReplaceAll(resumeSidecar, "\"cwd\": \"C:/work/dialogs\",\n", ""), ",\n        \"cwd\": \"C:/work/dialogs\"", "")
 	if strings.Contains(noCwd, "C:/work/dialogs") {
 		t.Fatal("the fixture still records a cwd")
 	}

@@ -113,3 +113,79 @@ func TestAnswerAskAutoApprovesWithoutPrompt(t *testing.T) {
 		t.Fatalf("answerAsk = (%v, %q), want (true, \"\")", allow, reason)
 	}
 }
+
+func TestPermissionSessionsIsolatePolicyState(t *testing.T) {
+	withSandboxConfig(t, `{"mode":"workspace-write"}`)
+	ctx := sdk.Context{}
+	a := &permissionSession{}
+	b := &permissionSession{}
+	a.setParent("parent-a")
+	b.setParent("parent-b")
+
+	// A root override is local to its session.
+	if p, changed := a.setOverride(ModeDangerFullAccess); !changed || p.Mode != ModeDangerFullAccess {
+		t.Fatalf("A override = %+v, %v", p, changed)
+	}
+	if got := b.effectivePolicy(ctx); got.Source != "config" || got.Mode != ModeWorkspaceWrite {
+		t.Fatalf("B saw A's override: %+v", got)
+	}
+	if got := a.effectivePolicy(ctx); got.Source != "override" || got.Mode != ModeDangerFullAccess {
+		t.Fatalf("A override lost: %+v", got)
+	}
+
+	// A mirrored parent policy is local to its session as well.
+	if _, changed := a.applyInherited("parent-a", ModeDangerFullAccess, 2); !changed {
+		t.Fatal("A parent policy did not apply")
+	}
+	if _, changed := b.applyInherited("parent-b", ModeReadonly, 1); !changed {
+		t.Fatal("B parent policy did not apply")
+	}
+	if got := a.effectivePolicy(ctx); got.Mode != ModeDangerFullAccess || got.Source != "parent" {
+		t.Fatalf("A effective = %+v", got)
+	}
+	if got := b.effectivePolicy(ctx); got.Mode != ModeReadonly || got.Source != "parent" {
+		t.Fatalf("B effective = %+v", got)
+	}
+	// Auto-approval uses only the session's own policy.
+	if !a.canAutoApprove(ctx, string(ModeDangerFullAccess), true) {
+		t.Fatal("A should auto-approve its own danger-full-access")
+	}
+	if b.canAutoApprove(ctx, string(ModeDangerFullAccess), true) {
+		t.Fatal("A's danger-full-access leaked into B")
+	}
+
+	// Child refusal and root mutation are session-local too.
+	if _, _, _, err := a.setPolicy(ctx, true, "workspace-write"); err == nil {
+		t.Fatal("child session set was accepted")
+	}
+	if p, changed := b.setOverride(ModeDangerFullAccess); !changed || p.Mode != ModeDangerFullAccess {
+		t.Fatalf("root session override = %+v, %v", p, changed)
+	}
+	if got := a.effectivePolicy(ctx); got.Mode != ModeDangerFullAccess {
+		t.Fatalf("B's root override changed A: %+v", got)
+	}
+
+	// Resetting a replacement session does not reset the other instance.
+	a.resetPolicy()
+	if got := a.effectivePolicy(ctx); got.Source != "config" || got.Mode != ModeWorkspaceWrite {
+		t.Fatalf("A reset = %+v", got)
+	}
+	if got := b.effectivePolicy(ctx); got.Source != "parent" || got.Mode != ModeReadonly {
+		t.Fatalf("B inherited state lost when A reset: %+v", got)
+	}
+	b.clearInherited()
+	if got := b.effectivePolicy(ctx); got.Source != "override" || got.Mode != ModeDangerFullAccess {
+		t.Fatalf("B override lost when A reset: %+v", got)
+	}
+
+	// Generation guards invalidate handlers from a replaced session.
+	gen := a.currentGeneration()
+	if !a.validGeneration(gen) {
+		t.Fatal("current generation not valid")
+	}
+	a.beginSession(nil)
+	if a.validGeneration(gen) {
+		t.Fatal("old generation still valid after beginSession")
+	}
+	a.endSession()
+}

@@ -3,7 +3,7 @@
 `pig-kcode` is one PiG package containing two extensions:
 
 - **`kcode-agent` (Go)** combines keep-awake holds, model identity/policy,
-  sandbox permission prompts, and RPC subagents in one extension factory.
+  sandbox permission prompts, and SDK child-session subagents in one extension factory.
 - **`kcode-shell` (Rust)** provides sandboxed Bash and PowerShell execution,
   foreground/background job control, output logs, and completion notices.
 
@@ -53,7 +53,7 @@ root PiG session
 │  ├─ pwr: agent/shell activity → keep-awake holds
 │  ├─ whoami: active model tier + model identity
 │  ├─ permissions: mode publication + root UI prompts
-│  └─ subagents: run registry, RPC control, completion notices
+│  └─ subagents: run registry, child-session control, completion notices
 ├─ kcode-shell
 │  ├─ bash / powershell tools
 │  ├─ mxc sandbox and escalation requests
@@ -63,8 +63,9 @@ root PiG session
    ├─ shell status snapshots and transitions
    └─ child operations, including completion waits
 
-subagent child PiG process (--mode rpc)
+subagent child session (PiG extension SDK createAgentSession)
 ├─ its own agent, shell, session, and link
+├─ provenance persisted in the session log before extensions bind
 ├─ a persistent child operation link to its parent agent
 └─ parent-bound permission requests, forwarded recursively to the root UI
 ```
@@ -82,11 +83,47 @@ The transport is event-driven:
   disconnect;
 - shell disconnect releases the power hold without liveness probes;
 - a child's completion gate is one operation released by a status event;
-- RPC events settle child runs and deliver their final assistant message.
+- child session events settle runs and deliver their final assistant message.
 
-Timeouts still bound prompts, RPC calls, link operations, and completion
+Timeouts still bound prompts, child-session control, link operations, and completion
 waits. Timer-driven UI repainting only updates elapsed/activity text; it does
 not poll process or job state.
+
+## Shared-cell state (PiG gh-839)
+
+PiG gh-839 may run several logical child sessions' extension instances in one
+cell process, so state that belongs to a session or run is instance-local:
+
+- **kcode-agent**: the subagent fleet, completion notifier, background gate,
+  session identity/directory, child concurrency slots and provenance are owned
+  by one `subagentRuntime` per extension instance. Permission override/inherited
+  policy, waiters and link handlers live on one `permissionSession`. The Go
+  link exposes reference-counted per-session `Session` endpoints; permissions,
+  subagents and pwr acquire their own reference for the same logical session
+  (so one part's shutdown does not close the other's server), and different
+  sessions listen and dispatch independently. On `session_shutdown` the runtime
+  registry entry is removed, the session context is cancelled and host context
+  references are cleared; `session_start` re-arms a fresh generation. Fleet
+  inspector state is runtime-owned too: each logical session has its own
+  inspector-open flag, resolves run ids against its own fleet, and owns the
+  temp inspect snapshots that its plugins create; shutting one session down
+  closes and removes only that runtime's snapshots.
+- **kcode-shell**: each extension instance builds its own job `Registry`, link
+  `Link`, permission `Permission`, status `Events` and policy `Engine`; task IDs,
+  job state, shell status/permission state, event delivery, background-hint
+  refcount and shutdown never cross instances. Each instance's `Engine` carries
+  its own immutable `RunnerConfig` (`shellPath`, `userlandDir`, agent helper
+  PATH) resolved at `session_start`, passed through request construction and
+  runner selection; replacing the session re-arms the engine with the new
+  config and clears the instance's jobs/notifier. Shell executable resolution is
+  cached per configured input, and runner availability is derived for that
+  input rather than pinned process-wide.
+
+Remaining process-global state in the Rust shell crate (documented rather than
+claimed isolated): the input-keyed shell executable resolution cache, PowerShell
+executable cache, the global sandbox config home/cache, and diagnostic trace
+logging. These are host/config mechanical choices; per-session runner
+configuration, policy, jobs, status, hint and link traffic are isolated.
 
 ## Permissions and sandboxing
 
@@ -137,7 +174,7 @@ requesting shell
 A requesting agent whose authoritative policy already grants the requested
 mode approves silently, without showing a dialog: if the parent is already
 `danger-full-access`, a child's stale escalation to `danger-full-access` is
-automatically allowed. Thus hidden RPC children do **not** deny merely
+automatically allowed. Thus delegated child sessions do **not** deny merely
 because they have no UI, and pane/UI behavior is not involved. The root
 dialog can include a denial reason. Prompt work runs off link reader
 goroutines, and actual UI dialogs are serialized so they cannot overlap.
@@ -185,19 +222,25 @@ subagent({
 ```
 
 Every launch is asynchronous. The tool returns an `asyncId` immediately; the
-child runs as `pig --mode rpc`, and completion arrives as a `subagent-notify`
-message that triggers the parent session. Return control instead of sleeping
-or polling for the result.
+child runs as an SDK child session owned by an `AgentSessionRuntime` (through
+the Go extension SDK's `ctx.CreateAgentSession`), and completion arrives as a
+`subagent-notify` message that triggers the parent session. Return control
+instead of sleeping or polling for the result. Active steering and follow-up
+turns reuse the same child session; `resume` opens the child's persisted
+session file. Provenance (run id, parent session id, role, depth) is written
+to the session log as non-model metadata before the child's extensions bind;
+no per-child environment mutation is used.
 
 Each child receives the parent's **exact active tool set**, including an
 explicitly empty set. The agent definition's `tools:` list is a fallback only
-when the parent's active set cannot be read. Unknown tool availability uses
-Pig's defaults; known empty availability passes `--tools ""` and grants none.
+when the parent's active set cannot be read. Unknown tool availability leaves
+Pig's default tool selection; a known empty set is passed as an explicit empty
+structured `tools` allowlist and grants none.
 
-The task travels over RPC rather than as a shell argument. The child receives
-the agent's system prompt plus a contract requiring it to stop its background
-jobs before finishing. A child may delegate up to depth 2
-(`PI_SUBAGENT_MAX_DEPTH`), and one parent runs at most four child processes
+The task is sent as the child session prompt rather than as a shell argument.
+The child receives the agent's system prompt plus a contract requiring it to
+stop its background jobs before finishing. A child may delegate up to depth 2
+(`PI_SUBAGENT_MAX_DEPTH`), and one parent runs at most four child sessions
 concurrently.
 
 ### Parent control surface
@@ -207,7 +250,7 @@ concurrently.
 | `status` | Show the fleet or one run; `view: "transcript"` reads a child's transcript. |
 | `stop` | Cancel the run and terminate its child. A stopped run cannot be resumed. |
 | `interrupt` | Cancel the current turn as paused, preserving a resumable session. |
-| `steer` | Send guidance into the running turn over RPC; if delivery is unavailable, queue a follow-up turn. |
+| `steer` | Send guidance into the running child session turn; if delivery is unavailable, queue a follow-up turn on the same session. |
 | `steer` with `mode: "follow_up"` | Always queue the next turn without interrupting the current one. |
 | `resume` | Start a new run ID on a paused, failed, or completed run's persisted child session. |
 
@@ -221,23 +264,31 @@ subagent({ action: "resume", id: "run-1", message: "Continue with tests" })
 subagent({ action: "stop", id: "run-1" })
 ```
 
-Steering acknowledgements are bounded at three seconds. An unresponsive child
-is stopped before a follow-up is queued, preventing duplicate delivery. RPC
-shutdown is also bounded, and shell link connects/writes have three-second
-timeouts, so control commands cannot wedge behind an unresponsive peer.
-Session shutdown stops all live children. Resumed runs reuse the persisted
-model, output path, output mode, working directory, and launch arguments;
-`resume` therefore rejects a model override. A stopped run, live run, or run
-without a pinned session cannot be resumed.
+Steering acknowledgements are bounded, and shell link connects/writes have
+three-second timeouts, so control commands cannot wedge behind an unresponsive
+peer. Session shutdown stops all live children and disposes their SDK sessions
+concurrently under a bounded deadline. Resumed runs reuse the persisted
+model, output path, output mode, working directory, and structured launch
+spec; `resume` therefore rejects a model override. A stopped run, live run,
+legacy v1 sidecar run, or run without a pinned session cannot be resumed.
 
 ### Run options
 
-- `model`: `default` uses Pig's default model; `reasoning` uses the configured
+- `model`: `default` selects the host's configured default provider/model
+  (even when `context: "fork"`); `reasoning` uses the configured
   `reasoningModel`. Arbitrary provider/model names are rejected.
 - `thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
 - `timeoutMs` / `maxRuntimeMs`: wall-clock deadline; launches and resumes
   default to 30 minutes, so no child run is unbounded.
-- `checkpointBeforeDeadlineMs`: best-effort steering request before the hard
+- `checkpointBeforeDeadlineMs`: busy-run handoff lead before the hard deadline,
+  defaulting to `180000` (3 minutes) when omitted; an explicit positive value
+  is preserved (the short-timeout guard still skips a checkpoint that would
+  fall less than a second after launch). At the checkpoint the runtime asks the
+  child's shell to terminate all of that logical child's jobs over the link,
+  then steers the child to stop work, make **no further tool calls**, and reply
+  with a concise handoff covering changed files, build/test state, remaining
+  work, and commit/PR state. A returned handoff is kept as the run's answer and
+  completion notification; an unresponsive child still times out at the hard
   deadline.
 - `context`: `fresh` or `fork`; fork continues a branched parent transcript.
 - `includeProgress`: include the detached progress record in the receipt.
@@ -254,16 +305,22 @@ subagent calls, scripted fan-out, or Herdr pane integration.
 
 ### Background-job completion gate
 
-If the child's effective tools include `bash` or `powershell`, RPC settlement
-does not immediately produce the parent's completion notice. The parent sends
-one `bg-tasks-wait` operation. The child waits on shell status events until its
-running count reaches zero, then replies; the parent stops the RPC process and
-publishes the result.
+If the child's effective tools include `bash` or `powershell`, child-session
+settlement does not immediately produce the parent's completion notice. The
+parent sends one `bg-tasks-wait` operation. The child waits on shell status
+events until its running count reaches zero, then replies; the parent then
+disposes the child session and publishes the result.
+
+At a deadline checkpoint the child runtime stops its shell's running jobs
+directly over the link (a bounded child operation paired with a shell event and
+acknowledgement), records the empty task set, and steers the child to hand off
+without making more tool calls; the model does not spend the remaining lead
+time listing and stopping tasks with tools.
 
 An unknown status is not treated as zero. Cancellation closes the operation
 connection, and both sides have deadlines (the completion wait is capped at
 ten minutes). A shell-free child skips this gate. An unreachable child is
-considered gone; RPC shutdown then terminates its remaining process tree.
+considered gone; child-session disposal then terminates its remaining jobs.
 
 ## `kcode-shell`
 
@@ -319,7 +376,12 @@ events drive the task hold; there are no steady-state liveness requests.
 
 Before each agent start, `whoami` keeps only the active model tier's
 `# Model policy` section and appends a `# Model identity` section naming the
-running model.
+running model. This recomputes from the current session's resolved model (never
+a forked parent's saved model), and replaces any stale identity section. A
+`default`-tier subagent explicitly selects the host's configured default
+provider/model, even when forked from a session with another saved model; the
+`reasoning` tier selects `reasoningModel` from the config below, and `resume`
+reuses the persisted child model.
 
 Configure tiers in
 `<config-home>/agent/extensions/pig-whoami/config.json`:
@@ -384,7 +446,7 @@ extensions/kcode-agent/
   whoami/                           model policy and identity
   permissions/                      mode, prompt routing, root dialog
   link/                             persistent local transport
-  subagents/                        agents, RPC runner, control, fleet, sidecar
+  subagents/                        agents, SDK child runner, control, fleet, sidecar
 extensions/kcode-shell/
   src/ext/                          PiG tools, commands, link, permissions
   core/                             sandbox/process/job engine

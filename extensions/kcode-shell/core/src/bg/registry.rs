@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -200,12 +201,8 @@ impl Job {
             *d = true;
             self.done_cv.notify_all();
         }
-        // This task just stopped: this session may be idle now. The
-        // event-bus listener hears about it (a no-op without one). Called
-        // with NO lock held — the busy-state read locks the registry, and
-        // no path may hold a job-state lock while waiting for the
-        // registry's (lock order: registry → job state).
-        crate::bg::status::notify();
+        // Terminal marking is reported by the lifecycle caller, which owns the
+        // Registry whose busy listener should hear about the flip.
         true
     }
 
@@ -286,6 +283,18 @@ pub type Snapshot = (Vec<Arc<Job>>, Vec<Arc<Job>>, Vec<Arc<Job>>);
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<Mutex<RegInner>>,
+    // The busy-flip listener belongs to this registry instance, not a process
+    // singleton, so two logical sessions sharing a cell never see each other's
+    // task status events.
+    status: Arc<Mutex<RegistryStatus>>,
+    // Per-session below-editor hint refcount: a sibling session's foreground
+    // command cannot clear this session's widget or suppress showing it.
+    active_hint: Arc<AtomicUsize>,
+}
+
+struct RegistryStatus {
+    listener: Option<crate::bg::status::BusyListener>,
+    last: Option<bool>,
 }
 
 /// A reserved running-job slot — the RAII half of
@@ -313,6 +322,11 @@ impl Drop for JobSlot {
 impl Registry {
     pub fn new() -> Self {
         Registry {
+            active_hint: Arc::new(AtomicUsize::new(0)),
+            status: Arc::new(Mutex::new(RegistryStatus {
+                listener: None,
+                last: None,
+            })),
             inner: Arc::new(Mutex::new(RegInner {
                 jobs: HashMap::new(),
                 foreground: HashMap::new(),
@@ -327,10 +341,64 @@ impl Registry {
         }
     }
 
-    /// The process registry (Go `bg.Default()`).
+    /// The process registry (Go `bg.Default()`). Retained for core tests and
+    /// legacy helpers; the extension builds one Registry per instance.
     pub fn shared() -> &'static Registry {
         static SHARED: OnceLock<Registry> = OnceLock::new();
         SHARED.get_or_init(Registry::new)
+    }
+
+    /// Increment this registry's foreground hint refcount and return the new
+    /// count (1 = caller must show the widget).
+    pub fn increment_active_hint(&self) -> usize {
+        self.active_hint.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Decrement this registry's foreground hint refcount. Returns true on the
+    /// last 1 -> 0 transition; a no-op (false) at zero.
+    pub fn decrement_active_hint(&self) -> bool {
+        loop {
+            let n = self.active_hint.load(Ordering::SeqCst);
+            if n == 0 {
+                return false;
+            }
+            if self
+                .active_hint
+                .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return n == 1;
+            }
+        }
+    }
+
+    /// Install (or clear) this registry's busy-flip listener.
+    pub fn set_listener(&self, listener: Option<crate::bg::status::BusyListener>) {
+        let mut st = glock(&self.status);
+        st.listener = listener;
+        st.last = None;
+    }
+
+    /// Notify this registry's listener when its busy state flips. Called after
+    /// job start/terminal transitions, never with the registry lock held.
+    pub fn notify_status(&self) {
+        let mut st = glock(&self.status);
+        let Some(listener) = st.listener.clone() else {
+            return;
+        };
+        let (running, _, _) = self.snapshot();
+        let busy = !running.is_empty();
+        if st.last == Some(busy) {
+            return;
+        }
+        st.last = Some(busy);
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(busy))).is_err();
+        if panicked {
+            crate::bg::dbg::trace(serde_json::json!({
+                "phase": "status_listener_panicked", "busy": busy
+            }));
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RegInner> {
@@ -342,6 +410,28 @@ impl Registry {
     /// notifications.
     pub fn set_notifier(&self, port: Arc<dyn SdkPort>) {
         self.lock().notifier = Some(port);
+    }
+
+    /// Release the retained notifier at session_shutdown so a replacement
+    /// session cannot receive notifications through an old context.
+    pub fn clear_notifier(&self) {
+        self.lock().notifier = None;
+    }
+
+    /// Drop every job/foreground/recent entry and counter: used at
+    /// session_shutdown after the instance's jobs are killed, so a replacement
+    /// session sharing the extension instance starts with an empty registry.
+    pub fn clear(&self) {
+        let mut g = self.lock();
+        g.jobs.clear();
+        g.foreground.clear();
+        g.recent_terminal.clear();
+        g.completed_count = 0;
+        g.failed_count = 0;
+        g.killed_count = 0;
+        g.total_started = 0;
+        g.reserved = 0;
+        g.notifier = None;
     }
 
     pub fn notifier(&self) -> Option<Arc<dyn SdkPort>> {
@@ -489,7 +579,7 @@ impl Registry {
     /// registry guard already released: the busy-state read takes one
     /// (lock order: registry → job state).
     fn announce_started(&self) {
-        crate::bg::status::notify();
+        self.notify_status();
     }
 
     /// Atomically take one running-job slot: the cap check and the
@@ -863,5 +953,43 @@ mod tests {
         // second kill cannot resurrect
         h.finish(Exit::code(0));
         assert!(h.wait().killed);
+    }
+
+    #[test]
+    fn two_registries_keep_separate_jobs_ids_and_status_listeners() {
+        let a = Registry::new();
+        let b = Registry::new();
+        let a_id = a.new_job_id();
+        assert!(a.find_job(&a_id).is_none());
+        let j = a.new_running_job(&a_id, "echo a", None, "/tmp/a.log", "tc", "", false);
+        assert!(a.find_job(&j.id).is_some());
+        assert!(b.find_job(&j.id).is_none(), "A's job leaked into B");
+        let (running_a, _, _) = a.snapshot();
+        let (running_b, _, _) = b.snapshot();
+        assert_eq!(running_a.len(), 1);
+        assert!(running_b.is_empty());
+        let seen_a = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen_b = Arc::new(Mutex::new(Vec::<bool>::new()));
+        a.set_listener(Some(Arc::new({
+            let seen = seen_a.clone();
+            move |busy| seen.lock().unwrap().push(busy)
+        })));
+        b.set_listener(Some(Arc::new({
+            let seen = seen_b.clone();
+            move |busy| seen.lock().unwrap().push(busy)
+        })));
+        a.notify_status();
+        assert_eq!(*seen_a.lock().unwrap(), vec![true]);
+        // A flip in B must not reach A's listener.
+        let jb = b.new_running_job("bash-b", "echo b", None, "/tmp/b.log", "tc", "", false);
+        assert_eq!(*seen_a.lock().unwrap(), vec![true]);
+        assert_eq!(*seen_b.lock().unwrap(), vec![true]);
+        jb.mark_terminal(JobStatus::Completed, Some(0));
+        b.notify_status();
+        assert_eq!(*seen_a.lock().unwrap(), vec![true]);
+        assert_eq!(*seen_b.lock().unwrap(), vec![true, false]);
+        j.mark_terminal(JobStatus::Completed, Some(0));
+        a.notify_status();
+        assert_eq!(*seen_a.lock().unwrap(), vec![true, false]);
     }
 }

@@ -71,6 +71,7 @@ fn complete_job(reg: &Registry, job: &Arc<Job>, exit: Exit, should_notify: bool)
     }
     let (status, code) = status_from_exit(&exit);
     job.mark_terminal(status, code);
+    reg.notify_status();
     crate::bg::dbg::trace(json!({
         "phase": "bg_exit",
         "id": job.id,
@@ -98,6 +99,7 @@ pub fn finish_foreground_job(reg: &Registry, job: &Arc<Job>, exit: Exit) {
     }
     let (status, code) = status_from_exit(&exit);
     job.mark_terminal(status, code);
+    reg.notify_status();
     job.set_notified();
     reg.forget(job);
     let mut rec = json!({
@@ -180,6 +182,7 @@ pub fn terminate_job_silently(reg: &Registry, job: &Arc<Job>, reason: &str) -> R
     job.set_notified();
     terminate_job(job, reason);
     job.mark_terminal(JobStatus::Killed, None);
+    reg.notify_status();
     reg.forget(job);
     let (tx, rx) = mpsc::channel();
     let reg = reg.clone();
@@ -195,6 +198,18 @@ pub fn terminate_job_silently(reg: &Registry, job: &Arc<Job>, reason: &str) -> R
         render_status_pill(&reg);
     });
     rx
+}
+
+/// Kill every still-running job in this registry (deadline checkpoint / session
+/// shutdown). Marks each terminal and suppresses its completion notification;
+/// returns how many jobs were targeted. The caller's registry instance bounds
+/// the scope: another logical session's registry is never touched.
+pub fn terminate_all_running(reg: &Registry, reason: &str) -> usize {
+    let (running, _terminal, _recent) = reg.snapshot();
+    for job in &running {
+        let _ = terminate_job_silently(reg, job, reason);
+    }
+    running.len()
 }
 
 /// Count process-output events and kill once the log crosses

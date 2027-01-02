@@ -35,6 +35,10 @@ type InspectorTarget struct {
 type InspectorContext struct {
 	Cwd    string
 	Target InspectorTarget
+
+	// rt is the extension runtime that dispatched this action; plugins use it
+	// for runtime-owned resources such as temp snapshot snapshots.
+	rt *subagentRuntime
 }
 
 // InspectorLaunch is how a plugin opens the target: an executable and its arguments, the display form of the same
@@ -76,9 +80,14 @@ func registerInspectorPlugin(p InspectorPlugin) {
 	inspectorPlugins = append(inspectorPlugins, p)
 }
 
-// resolveInspectorTarget is the original's resolveTarget over the fleet: id (or runId) names the run, index picks
-// one of its children, and every error text is the original's.
+// resolveInspectorTarget is the default runtime's target resolver (package tests).
 func resolveInspectorTarget(params map[string]any) (InspectorTarget, string) {
+	return defaultRuntime.resolveInspectorTarget(params)
+}
+
+// resolveInspectorTarget is the original's resolveTarget over THIS runtime's fleet: id (or runId) names the run,
+// index picks one of its children, and every error text is the original's.
+func (rt *subagentRuntime) resolveInspectorTarget(params map[string]any) (InspectorTarget, string) {
 	requested, _ := params["id"].(string)
 	if requested == "" {
 		requested, _ = params["runId"].(string)
@@ -90,7 +99,7 @@ func resolveInspectorTarget(params map[string]any) (InspectorTarget, string) {
 	if requested == "" {
 		return InspectorTarget{}, "Inspector actions require id or dir."
 	}
-	run := runByID(requested)
+	run := rt.runByID(requested)
 	if run == nil {
 		return InspectorTarget{}, fmt.Sprintf("No subagent run found for '%s'.", requested)
 	}
@@ -140,6 +149,10 @@ func runInspectorSession(run *runRecord, index int) string {
 // that continues the child's session, with the display command a user can paste into any terminal (the original
 // formats its node inspector-runner the same way).
 func inspectorLaunchFor(t InspectorTarget) InspectorLaunch {
+	return defaultRuntime.inspectorLaunchFor(t)
+}
+
+func (rt *subagentRuntime) inspectorLaunchFor(t InspectorTarget) InspectorLaunch {
 	pig := pigBinary()
 	argv := []string{"--session", t.Session}
 	return InspectorLaunch{
@@ -148,14 +161,18 @@ func inspectorLaunchFor(t InspectorTarget) InspectorLaunch {
 		DisplayCommand: shellJoin(append([]string{pig}, argv...)),
 		AllowSteer:     true,
 		AllowStop:      true,
-		SessionRoots:   inspectorSessionRoots(),
+		SessionRoots:   rt.inspectorSessionRoots(),
 	}
 }
 
 // inspectorSessionRoots are the directories a plugin may read sessions from (the original passes its trusted
-// session roots): the child session directory this session pins.
+// session roots): the child session directory this runtime pins.
 func inspectorSessionRoots() []string {
-	if dir := childSessionDirFor(); dir != "" {
+	return defaultRuntime.inspectorSessionRoots()
+}
+
+func (rt *subagentRuntime) inspectorSessionRoots() []string {
+	if dir := rt.childSessionDirFor(); dir != "" {
 		return []string{dir}
 	}
 	return nil
@@ -179,16 +196,20 @@ func shellJoin(argv []string) string {
 // plugin, open goes to the first available plugin, and status/close to the plugin that owns the run — with the
 // original's texts at every miss.
 func handleInspectorAction(action string, params map[string]any) (any, error) {
-	target, errMsg := resolveInspectorTarget(params)
+	return defaultRuntime.handleInspectorAction(action, params)
+}
+
+func (rt *subagentRuntime) handleInspectorAction(action string, params map[string]any) (any, error) {
+	target, errMsg := rt.resolveInspectorTarget(params)
 	if errMsg != "" {
 		return nil, sdk.NewToolError(errMsg)
 	}
-	ctx := InspectorContext{Cwd: target.Cwd, Target: target}
+	ctx := InspectorContext{Cwd: target.Cwd, Target: target, rt: rt}
 	switch action {
 	case "inspector.command":
-		return controlOK(inspectorLaunchFor(target).DisplayCommand), nil
+		return controlOK(rt.inspectorLaunchFor(target).DisplayCommand), nil
 	case "inspector.open":
-		launch := inspectorLaunchFor(target)
+		launch := rt.inspectorLaunchFor(target)
 		for _, p := range inspectorPlugins {
 			if p.Available(ctx) {
 				text, err := p.Open(ctx, launch, params)
@@ -237,8 +258,8 @@ func init() {
 	// the original's INSPECTOR_ACTIONS, over its InspectorParams (id/runId, dir, index, focus)
 	for _, name := range []string{"inspector.open", "inspector.command", "inspector.status", "inspector.close"} {
 		name := name
-		registerAction(name, []string{"id", "runId", "dir", "index", "focus"}, func(_ sdk.Context, params map[string]any) (any, error) {
-			return handleInspectorAction(name, params)
+		registerRuntimeAction(name, []string{"id", "runId", "dir", "index", "focus"}, func(rt *subagentRuntime, _ sdk.Context, params map[string]any) (any, error) {
+			return rt.handleInspectorAction(name, params)
 		})
 	}
 	registerInspectorPlugin(terminalInspector{})

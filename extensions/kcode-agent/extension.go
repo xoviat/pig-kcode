@@ -5,7 +5,7 @@
 // mode published to the Package's shell extension over the Package's
 // link and
 // the escalation prompts, which originate here) and pi-subagents
-// (specialist agents through child pig processes).
+// (specialist agents through SDK child sessions).
 //
 // Each keeps its own package, tests and identity under this directory;
 // this file is the single factory the Package loads: one *sdk.Extension

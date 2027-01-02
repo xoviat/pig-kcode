@@ -4,49 +4,10 @@
 //! ProcessContainer a `CreateProcess` line), POSIX `/bin/sh -c` rules on
 //! Unix (mxc feeds Bubblewrap/Seatbelt `sh -c` — `mxc_common::cmdline`).
 
-use std::sync::Mutex;
-
 use mxc_sdk::v1::{
     ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
     NetworkIngressPolicy, NetworkPolicy, UiPolicy,
 };
-
-/// The userland applets dir (settings `userlandDir`, or the drop-in
-/// `<configHome>/agent/userland`), prepended to the child PATH in both
-/// confined and bare spawns. Busybox applets supply `sed`/`grep`/`awk`/… for
-/// shells that ship no built-ins. Cached per process, like the configured shell.
-static USERLAND: Mutex<String> = Mutex::new(String::new());
-
-/// The agent `bin` dir (the extension API's `get_agent_dir()` + `/bin`),
-/// prepended ahead of the userland applets in both confined and bare
-/// spawns. It holds PiG's downloaded helpers (`rg`, `fd`), which the host
-/// PATH does not carry, so shell commands resolve them. Cached per
-/// process, like the configured shell.
-static HELPERS: Mutex<String> = Mutex::new(String::new());
-
-fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Record the userland dir ("" = none) — called from session_start.
-pub fn set_userland_dir(p: &str) {
-    *g(&USERLAND) = p.to_string();
-}
-
-/// The configured userland dir ("" = none).
-pub fn userland_dir() -> String {
-    g(&USERLAND).clone()
-}
-
-/// Record the agent `bin` dir ("" = none) — called from session_start.
-pub fn set_helpers_dir(p: &str) {
-    *g(&HELPERS) = p.to_string();
-}
-
-/// The configured agent `bin` dir ("" = none).
-pub fn helpers_dir() -> String {
-    g(&HELPERS).clone()
-}
 
 /// `PATH` separator for this platform: `;` on Windows, `:` on POSIX.
 pub const PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
@@ -63,13 +24,13 @@ fn prepend_path(userland: &str, path_val: &str) -> String {
 /// The PATH a spawn gets over `base`: agent `bin` helpers first, then the
 /// userland applets, then `base` — each empty dir drops out. Used by both
 /// spawn paths so confined and bare children resolve helpers identically.
-fn child_path(base: &str) -> String {
+fn child_path_with(config: &crate::runner::RunnerConfig, base: &str) -> String {
     let mut p = base.to_string();
     // prepend order is reversed: userland lands directly over `base`, the
     // helpers ahead of it — final order helpers;userland;base
-    for dir in [userland_dir(), helpers_dir()] {
+    for dir in [config.userland_dir.as_str(), config.helpers_dir.as_str()] {
         if !dir.is_empty() {
-            p = prepend_path(&dir, &p);
+            p = prepend_path(dir, &p);
         }
     }
     p
@@ -207,6 +168,18 @@ pub fn build_request(
     build_request_for(Target::Host, argv, cwd, env_extra, write_roots)
 }
 
+/// Build a request with this session's runner configuration (shellPath and
+/// helper PATH do not depend on process-global mutable state).
+pub fn build_request_with(
+    config: &crate::runner::RunnerConfig,
+    argv: &[String],
+    cwd: &str,
+    env_extra: &[(String, String)],
+    write_roots: &[String],
+) -> ContainerRequest {
+    build_request_for_with(Target::Host, config, argv, cwd, env_extra, write_roots)
+}
+
 /// Build the confined spawn request for `argv` under `target`'s rules.
 ///
 /// - filesystem: `write_roots` read-write + the target's read-only roots
@@ -228,6 +201,24 @@ pub fn build_request(
 /// - cwd: explicit (E8 quirk: backend default is not the caller's dir).
 pub fn build_request_for(
     target: Target,
+    argv: &[String],
+    cwd: &str,
+    env_extra: &[(String, String)],
+    write_roots: &[String],
+) -> ContainerRequest {
+    build_request_for_with(
+        target,
+        &crate::runner::RunnerConfig::default(),
+        argv,
+        cwd,
+        env_extra,
+        write_roots,
+    )
+}
+
+pub fn build_request_for_with(
+    target: Target,
+    config: &crate::runner::RunnerConfig,
     argv: &[String],
     cwd: &str,
     env_extra: &[(String, String)],
@@ -295,16 +286,17 @@ pub fn build_request_for(
     // (callers today pass none) stays the base — child_path prepends to it
     // instead of being replaced. Host-side dirs only: a Linux guest's PATH
     // must not carry Windows helper directories.
-    if target == Target::Host && (!userland_dir().is_empty() || !helpers_dir().is_empty()) {
+    if target == Target::Host && (!config.userland_dir.is_empty() || !config.helpers_dir.is_empty())
+    {
         let idx = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH"));
         match idx {
             Some(i) => {
                 let base = env[i].1.clone();
-                env[i].1 = child_path(&base);
+                env[i].1 = child_path_with(config, &base);
             }
             None => {
                 let host = std::env::var("PATH").unwrap_or_default();
-                env.push(("PATH".to_string(), child_path(&host)));
+                env.push(("PATH".to_string(), child_path_with(config, &host)));
             }
         }
     }
@@ -483,6 +475,13 @@ fn quote_arg(a: &str) -> String {
 /// Non-UTF-8 env pairs (possible on Unix) are skipped rather than panic —
 /// the spec type carries `String` pairs only.
 pub fn bare_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    bare_env_with(&crate::runner::RunnerConfig::default(), extra)
+}
+
+pub fn bare_env_with(
+    config: &crate::runner::RunnerConfig,
+    extra: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in std::env::vars_os() {
         let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else {
@@ -506,14 +505,14 @@ pub fn bare_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     out.push(("LC_MESSAGES".to_string(), "C".to_string()));
     // Same prepend as the confined path: agent helpers and applets before
     // the inherited PATH.
-    if !userland_dir().is_empty() || !helpers_dir().is_empty() {
+    if !config.userland_dir.is_empty() || !config.helpers_dir.is_empty() {
         let idx = out.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH"));
         match idx {
             Some(i) => {
                 let base = out[i].1.clone();
-                out[i].1 = child_path(&base);
+                out[i].1 = child_path_with(config, &base);
             }
-            None => out.push(("PATH".to_string(), child_path(""))),
+            None => out.push(("PATH".to_string(), child_path_with(config, ""))),
         }
     }
     out
@@ -522,6 +521,7 @@ pub fn bare_env(extra: &[(String, String)]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     /// Serializes the USERLAND-mutating tests with the env-reading ones.
     static TEST_MU: Mutex<()> = Mutex::new(());
@@ -742,11 +742,15 @@ mod tests {
     #[test]
     fn linux_target_request_shape() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
-        set_userland_dir(r"C:\ubin");
-        set_helpers_dir(r"C:\agent\bin");
+        let cfg = crate::runner::RunnerConfig {
+            userland_dir: r"C:\ubin".to_string(),
+            helpers_dir: r"C:\agent\bin".to_string(),
+            ..crate::runner::RunnerConfig::default()
+        };
         let roots = vec!["/mnt/c/ws".to_string(), "/tmp".to_string()];
-        let req = build_request_for(
+        let req = build_request_for_with(
             Target::Linux,
+            &cfg,
             &args(&["/bin/bash", "-c", "echo hi"]),
             "/mnt/c/ws",
             &[("FOO".into(), "bar".into())],
@@ -800,14 +804,59 @@ mod tests {
         );
         assert!(env.contains(&("FOO".into(), "bar".into())));
         assert!(env.contains(&("LC_MESSAGES".into(), "C".into())));
-        set_userland_dir("");
-        set_helpers_dir("");
+    }
+
+    #[test]
+    fn runner_configs_keep_separate_helper_paths() {
+        let a = crate::runner::RunnerConfig {
+            shell_path: String::new(),
+            userland_dir: "/tmp/userland-a".to_string(),
+            helpers_dir: "/tmp/helpers-a".to_string(),
+        };
+        let b = crate::runner::RunnerConfig {
+            shell_path: String::new(),
+            userland_dir: "/tmp/userland-b".to_string(),
+            helpers_dir: "/tmp/helpers-b".to_string(),
+        };
+        let path_of = |cfg: &crate::runner::RunnerConfig| {
+            let req = build_request_with(
+                cfg,
+                &args(&["/bin/bash", "-c", "echo hi"]),
+                "/tmp/ws",
+                &[],
+                &[],
+            );
+            let env = req.environment.expect("env");
+            env.into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v)
+                .expect("PATH")
+        };
+        let path_a = path_of(&a);
+        let path_b = path_of(&b);
+        assert!(
+            path_a.contains("helpers-a") && path_a.contains("userland-a"),
+            "{path_a}"
+        );
+        assert!(
+            !path_a.contains("helpers-b") && !path_a.contains("userland-b"),
+            "{path_a}"
+        );
+        assert!(
+            path_b.contains("helpers-b") && path_b.contains("userland-b"),
+            "{path_b}"
+        );
+        assert!(
+            !path_b.contains("helpers-a") && !path_b.contains("userland-a"),
+            "{path_b}"
+        );
+        // Building for B must not overwrite A's configuration for a later launch.
+        assert_eq!(path_of(&a), path_a);
     }
 
     #[test]
     fn request_shape() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
-        set_userland_dir("");
         let roots = vec!["C:\\ws".to_string(), "C:\\Temp".to_string()];
         let req = build_request(
             &args(&["C:\\bin\\bash.exe", "-c", "echo hi"]),
@@ -886,7 +935,6 @@ mod tests {
     #[test]
     fn bare_env_parity() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
-        set_userland_dir("");
         let env = bare_env(&[("FOO".into(), "1".into()), ("lc_all".into(), "X".into())]);
         assert!(env.iter().any(|(k, _)| k == "FOO"));
         assert!(env.iter().any(|(k, v)| k == "LC_MESSAGES" && v == "C"));
@@ -913,11 +961,15 @@ mod tests {
     #[test]
     fn userland_prepends_to_child_path() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
-        set_userland_dir(r"C:\ubin");
+        let cfg = crate::runner::RunnerConfig {
+            userland_dir: r"C:\ubin".to_string(),
+            ..crate::runner::RunnerConfig::default()
+        };
         let host = std::env::var("PATH").unwrap_or_default();
 
         // confined: PATH = userland first, then the full host PATH
-        let req = build_request(
+        let req = build_request_with(
+            &cfg,
             &args(&["bash.exe", "-c", "x"]),
             "C:\\ws",
             &[],
@@ -935,7 +987,8 @@ mod tests {
         );
 
         // env_extra-carried PATH stays the base — prepend, don't replace
-        let req2 = build_request(
+        let req2 = build_request_with(
+            &cfg,
             &args(&["bash.exe"]),
             "C:\\ws",
             &[("PATH".into(), "D:\\only".into())],
@@ -949,7 +1002,7 @@ mod tests {
         assert_eq!(p2.1, format!("C:\\ubin{PATH_SEP}D:\\only"));
 
         // bare: inherited PATH gets the prepend, exactly one PATH key
-        let envb = bare_env(&[]);
+        let envb = bare_env_with(&cfg, &[]);
         let paths: Vec<_> = envb
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
@@ -961,8 +1014,7 @@ mod tests {
             paths[0].1
         );
 
-        // reset: no residue
-        set_userland_dir("");
+        // no config: no residue
         let pc = bare_env(&[])
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("path"))
@@ -978,12 +1030,16 @@ mod tests {
     #[test]
     fn agent_bin_prepends_to_child_path() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
-        set_userland_dir(r"C:\ubin");
-        set_helpers_dir(r"C:\agent\bin");
+        let cfg = crate::runner::RunnerConfig {
+            userland_dir: r"C:\ubin".to_string(),
+            helpers_dir: r"C:\agent\bin".to_string(),
+            ..crate::runner::RunnerConfig::default()
+        };
         let host = std::env::var("PATH").unwrap_or_default();
 
         // confined: helpers;userland;host
-        let req = build_request(
+        let req = build_request_with(
+            &cfg,
             &args(&["bash.exe", "-c", "x"]),
             "C:\\ws",
             &[],
@@ -1000,7 +1056,7 @@ mod tests {
         );
 
         // bare: same order, exactly one PATH key
-        let envb = bare_env(&[]);
+        let envb = bare_env_with(&cfg, &[]);
         let paths: Vec<_> = envb
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
@@ -1014,9 +1070,7 @@ mod tests {
             paths[0].1
         );
 
-        // reset: no residue
-        set_userland_dir("");
-        set_helpers_dir("");
+        // no config: no residue
         let pc = bare_env(&[])
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("path"))

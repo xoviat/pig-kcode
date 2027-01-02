@@ -163,3 +163,49 @@ func TestNotifyRendererDrawsOneCompactLine(t *testing.T) {
 		t.Errorf("narrow line not marked cut: %q", lines[0])
 	}
 }
+
+func TestCompletionNotifierResetCancelsOldSessionBatch(t *testing.T) {
+	oldDebounce, oldWait := completionDebounce, completionMaxWait
+	completionDebounce, completionMaxWait = 25*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { completionDebounce, completionMaxWait = oldDebounce, oldWait })
+
+	var mu sync.Mutex
+	var fromOld, fromNew []string
+	c := &completionNotifier{}
+	c.reset(func(content string, _ bool) error {
+		mu.Lock()
+		fromOld = append(fromOld, content)
+		mu.Unlock()
+		return nil
+	})
+	c.deliver(completionNotice{kind: "Background task", status: "completed", agent: "old", preview: "old answer", display: true})
+	// Session shutdown/replacement resets the notifier before the debounce fires.
+	c.reset(func(content string, _ bool) error {
+		mu.Lock()
+		fromNew = append(fromNew, content)
+		mu.Unlock()
+		return nil
+	})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(fromOld) != 0 || len(fromNew) != 0 {
+		t.Fatalf("old held completion reached a sender after reset: old=%v new=%v", fromOld, fromNew)
+	}
+	mu.Unlock()
+	c.deliver(completionNotice{kind: "Background task", status: "completed", agent: "new", preview: "new answer", display: true})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(fromNew)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(fromNew) != 1 || !strings.Contains(fromNew[0], "new answer") || strings.Contains(fromNew[0], "old answer") {
+		t.Fatalf("replacement session notices = %v (old=%v)", fromNew, fromOld)
+	}
+}

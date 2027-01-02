@@ -3,6 +3,7 @@ package pig_whoami
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -76,6 +77,40 @@ mimo-v2.6-flash
 	if got := rewriteModelPolicy(input, "default", "xiaomi/mimo-v2.6-flash"); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+func TestRewriteModelPolicyReplacesAStaleIdentity(t *testing.T) {
+	const input = `# Model policy: reasoning
+
+Reasoning rules.
+
+# Model policy: default
+
+Default rules.
+
+# Model identity
+
+kimi-k3.1-pro
+`
+	want := `# Model policy
+
+Default rules.
+
+# Model identity
+
+deepseek-v4.1-flash-1214
+`
+	got := rewriteModelPolicy(input, "default", "openrouter/deepseek/deepseek-v4.1-flash-1214")
+	if strings.Contains(strings.ToLower(got), "kimi") || strings.Contains(got, "Reasoning rules.") {
+		t.Errorf("stale policy or identity survived:\n%s", got)
+	}
+	if !strings.Contains(got, "# Model identity") || !strings.Contains(got, "deepseek-v4.1-flash-1214") {
+		t.Errorf("actual model identity missing:\n%s", got)
+	}
+	if strings.Count(got, "# Model identity") != 1 {
+		t.Errorf("identity section duplicated:\n%s", got)
+	}
+	_ = want
 }
 
 func TestModelShortName(t *testing.T) {

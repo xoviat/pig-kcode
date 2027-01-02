@@ -15,10 +15,10 @@ import (
 	"unicode/utf8"
 )
 
-// Running a subagent is an addition of the Go port. The original runs child Pi sessions through its executor and its
-// scripted workflows; the port starts a child `pig --mode rpc` process per agent, as PiG's own subagents do, and
-// drives it with PiG's rpcclient (rpc.go): the prompt and the steer are RPC commands, the answer is the run's last
-// assistant message, and the process is stopped once the run settles.
+// Running a subagent is an addition of the Go port. New runs create an SDK child
+// session (sdkrun.go); the legacy childRequest/argv helpers remain for the test
+// runner seam and the v1 sidecar compatibility path. The answer is the run's last
+// assistant message and the child session is disposed once the run settles.
 
 const (
 	// maxChildren is the original's MAX_CONCURRENCY: no more children run at once, whatever the model asks for in one turn.
@@ -32,10 +32,9 @@ const (
 	stderrTail = 8 * 1024
 )
 
-// childRequest is one child process: the program, its arguments, what it reads on stdin, where it runs and its whole
-// environment. OnOutput (optional) is called with the answer so far when the child produces output: the fleet views
-// show it live and as activity. OnSteerer (optional) is called with the child's steer channel while it runs: a steer
-// joins the child's running turn through it, and it is cleared when the child ends.
+// childRequest is the legacy/test child runner request: the program, its arguments, what it reads on stdin, where it
+// runs and its environment. SDK runs use launchSpec instead. OnOutput (optional) is called with the answer so far;
+// OnSteerer (optional) is called with the child's steer channel while it runs.
 type childRequest struct {
 	Bin             string
 	Args            []string
@@ -65,9 +64,9 @@ type childSteerer interface {
 	Steer(message string) error
 }
 
-var runChild = func(done <-chan struct{}, req childRequest) (childResult, error) {
-	return rpcChild(done, req)
-}
+// runChild is the legacy/test runner seam: nil in production, where every new run uses
+// the SDK ctx.CreateAgentSession backend. Package tests replace it with a fake child.
+var runChild func(done <-chan struct{}, req childRequest) (childResult, error)
 
 // headWriter keeps the first max bytes and counts the whole stream.
 type headWriter struct {
@@ -262,6 +261,12 @@ func childPrompt(task string) string { return "Task: " + task }
 // harness argument file are not the child's), and with who the child is: a subagent, how deep, which agent, and which
 // session delegated it (parent.go's PIG_PARENT_SESSION).
 func childEnv(base []string, depth int, role string) []string {
+	return childEnvFor(parentSessionIDFor(), base, depth, role)
+}
+
+// childEnvFor is childEnv with an explicit immediate parent session id (the runtime's
+// session-instance state, not a package global).
+func childEnvFor(parentID string, base []string, depth int, role string) []string {
 	out := []string{}
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
@@ -271,7 +276,7 @@ func childEnv(base []string, depth int, role string) []string {
 		}
 		out = append(out, kv)
 	}
-	if id := parentSessionIDFor(); id != "" {
+	if id := parentID; id != "" {
 		out = append(out, "PIG_PARENT_SESSION="+id)
 	}
 	return append(out, "PIG_SUBAGENT=1", "PIG_SUBAGENT_DEPTH="+strconv.Itoa(depth+1), "PIG_AGENT_ROLE="+role)
@@ -303,6 +308,10 @@ func nestedBlocked(getenv func(string) string) string {
 	if depth < max {
 		return ""
 	}
+	return nestedBlockedText(depth, max)
+}
+
+func nestedBlockedText(depth, max int) string {
 	return fmt.Sprintf("Nested subagent call blocked (depth=%d, max=%d). You are running at the maximum subagent nesting depth. Complete your current task directly without delegating to further subagents.", depth, max)
 }
 
@@ -354,7 +363,9 @@ func eitherDone(a, b <-chan struct{}) (<-chan struct{}, func()) {
 	return out, func() { once.Do(func() { close(stop) }) }
 }
 
-// childSlots holds one token per running child.
+// childSlots is the default runtime's concurrency semaphore (extension instances own
+// their own in subagentRuntime.slots; this alias keeps package tests and the legacy
+// path using the default runtime).
 var childSlots = make(chan struct{}, maxChildren)
 
 // childExit is a child that ended with a non-zero code.
@@ -368,40 +379,56 @@ func (e *childExit) Error() string {
 	return fmt.Sprintf("%s exited with code %d: %s", e.agent, e.code, e.detail)
 }
 
+// runAgent runs one child on the default runtime for package tests and the legacy path.
+func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, parents ...*runRecord) (string, *stepRecord, error) {
+	return defaultRuntime.runAgent(done, cwd, a, task, model, parents...)
+}
+
 // runAgent runs one child. With a parent run (one a caller registered) the child is that run's next step;
 // without one it is its own single run. The registry feeds the fleet inspector and the async agents view, and the run's
 // control channel stops, interrupts and steers the child (async.go).
-func runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, parents ...*runRecord) (string, *stepRecord, error) {
+func (rt *subagentRuntime) runAgent(done <-chan struct{}, cwd string, a *AgentConfig, task, model string, parents ...*runRecord) (string, *stepRecord, error) {
 	var run *runRecord
 	if len(parents) > 0 && parents[0] != nil {
 		run = parents[0]
 	} else {
-		run = fleet.beginRun("single", a.Name, task, cwd)
+		run = rt.fleet.beginRun("single", a.Name, task, cwd)
 	}
 	run.armDeadline()        // the call's timeoutMs: the deadline kills this run's child when it passes
 	defer run.stopDeadline() // and a run that settles keeps no timer
 	st := run.addStep(a.Name, task, thinkingLevelFor(a))
-	depth, _ := subagentDepth(os.Getenv)
+	depth := rt.depthForChild()
 	parentTools := run.getParentTools() // the parent session's active tools: the child gets exactly them (runopts.go)
 	// The record keeps the task as the call wrote it; only the child's prompt carries the original's output-path
 	// instruction (runopts.go), as the original keeps its authoredTask apart from the effective prompt.
-	req := childRequest{Bin: pigBinary(), Args: buildChildArgs(a, model, parentTools),
-		Stdin: childPrompt(injectSingleOutputInstruction(task, run.outputFile(), cwd, a, parentTools)), Cwd: cwd,
-		Env: childEnv(os.Environ(), depth, a.Name), BackgroundTasks: hasBackgroundTaskCapability(a, parentTools)}
-	dir, id := "", ""
-	// Pin the child's session so steering, resume, and background-task
-	// verification all address the same child.
-	if dir = childSessionDirFor(); dir != "" {
-		var args []string
-		args, id = sessionArgs(dir)
+	dir := rt.childSessionDirFor()
+	id, sessionPath, fork := "", "", false
+	if dir != "" {
 		if fid := run.getForkID(); fid != "" {
 			// `context: "fork"`: the launch continues the branch forkParentSession created in dir (fork.go)
 			id = fid
-			args = []string{"--session-dir", dir, "--session-id", id}
+			sessionPath = run.getForkSessionFile()
+			fork = true
+		} else {
+			id = uuidV4()
 		}
-		req.Args = append(req.Args, args...)
-		req.SessionID = id // the parent link's bg-tasks query names this child (childtasks.go)
 	}
+	modelRef, modelObj := run.getResolvedModel()
+	if modelRef == nil && model != "" {
+		if ref, ok := parseModelRef(model); ok {
+			modelRef = &ref
+			if ctx, ok := rt.context(); ok {
+				modelObj = modelObject(ctx, ref)
+			}
+			run.setResolvedModel(modelRef, modelObj)
+		}
+	}
+	spec := buildLaunchSpec(a, modelRef, parentTools, cwd, dir, id, sessionPath, fork)
+	prompt := childPrompt(injectSingleOutputInstruction(task, run.outputFile(), cwd, a, parentTools))
+	req := childRequest{Bin: pigBinary(), Args: spec.legacyArgs(), Stdin: prompt, Cwd: cwd,
+		Env: childEnvFor(rt.parentSessionIDFor(), os.Environ(), depth, a.Name), SessionID: id,
+		BackgroundTasks: spec.BackgroundTasks}
+	run.setLaunchSpec(spec)
 	run.setLaunch(req, dir, id)
 	merged, stop := eitherDone(done, run.currentDone())
 	defer stop()
@@ -419,8 +446,12 @@ func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequ
 	if _, dir, id := run.getLaunch(); dir != "" {
 		st.pinSession(dir, id)
 	}
+	slots := run.ownerRuntime().slots
+	if slots == nil {
+		slots = childSlots
+	}
 	select {
-	case childSlots <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-done:
 		if run.didTimeout() { // the deadline fired while the step waited for a slot: it failed, it was not cancelled
 			message := run.timeoutMessage()
@@ -430,16 +461,27 @@ func runStep(done <-chan struct{}, run *runRecord, st *stepRecord, req childRequ
 		st.finish(run.terminatedState(), "", fmt.Sprintf("%s was cancelled", st.agent), "", 0)
 		return "", fmt.Errorf("%s was cancelled", st.agent)
 	}
-	defer func() { <-childSlots }()
+	defer func() { <-slots }()
+	owner := run.ownerFleet()
 	st.begin()
-	fleet.changed()
-	defer fleet.changed()
+	owner.changed()
+	defer owner.changed()
 	outputPath := run.outputFile()
 	snapshot := captureOutputSnapshot(outputPath) // a file the child writes itself is read back, not overwritten
-	res, err := runChild(done, req)
+	var res childResult
+	var err error
+	if runChild != nil {
+		res, err = runChild(done, req)
+	} else {
+		res, err = runSDKChild(done, run, st, req)
+	}
 	session := res.Session
-	if session == "" && run.sessionID != "" {
-		session = sessionFile(run.sessionDir, run.sessionID)
+	if session == "" {
+		if f := run.getSessionFile(); f != "" {
+			session = f
+		} else if run.sessionID != "" {
+			session = sessionFile(run.sessionDir, run.sessionID)
+		}
 	}
 	switch {
 	case errors.Is(err, errCancelled) && run.didTimeout():

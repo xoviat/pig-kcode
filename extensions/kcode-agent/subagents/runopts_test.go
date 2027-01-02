@@ -5,11 +5,15 @@ package pi_subagents
 // before the code in runopts.go, like the rest of the running addition.
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/xoviat/pig-kcode/link"
 )
 
 func TestRunTimeoutParamIsTheOriginals(t *testing.T) {
@@ -42,14 +46,24 @@ func TestRunTimeoutParamIsTheOriginals(t *testing.T) {
 	}
 }
 
+func TestCheckpointDefaultLeadIsThreeMinutesAndExplicitValueWins(t *testing.T) {
+	if defaultCheckpointBeforeDeadlineMs != 180_000 {
+		t.Fatalf("default checkpoint lead = %d, want 180000", defaultCheckpointBeforeDeadlineMs)
+	}
+	got, msg := checkpointParam(map[string]any{})
+	eq(t, []any{got, msg}, []any{180_000, ""}, "default lead")
+	got, msg = checkpointParam(map[string]any{"checkpointBeforeDeadlineMs": 12_345})
+	eq(t, []any{got, msg}, []any{12_345, ""}, "explicit override")
+}
+
 func TestCheckpointParamIsBoundedLikeTheOriginal(t *testing.T) {
 	for _, c := range []struct {
 		params map[string]any
 		want   int
 		err    string
 	}{
-		{map[string]any{}, 0, ""},
-		{map[string]any{"checkpointBeforeDeadlineMs": nil}, 0, ""},
+		{map[string]any{}, defaultCheckpointBeforeDeadlineMs, ""},
+		{map[string]any{"checkpointBeforeDeadlineMs": nil}, defaultCheckpointBeforeDeadlineMs, ""},
 		{map[string]any{"checkpointBeforeDeadlineMs": 5_000}, 5_000, ""},
 		{map[string]any{"checkpointBeforeDeadlineMs": 2_147_483_647}, 2_147_483_647, ""},
 		{map[string]any{"checkpointBeforeDeadlineMs": 0}, 0, "checkpointBeforeDeadlineMs must be a positive integer no larger than 2147483647."},
@@ -247,9 +261,10 @@ func TestCheckpointDelayIsTheOriginalsGuard(t *testing.T) {
 	eq(t, checkpointDelay(800*time.Millisecond, 100*time.Millisecond), time.Duration(0), "a short lead is not")
 	eq(t, checkpointDelay(time.Second, time.Millisecond), time.Duration(0), "the guard is on the launch, not the lead")
 	eq(t, checkpointMessage(30),
-		"Deadline checkpoint from the runner: this run is killed in about 30 seconds. Finish the current tool call only, "+
-			"then stop and reply with a handoff: changed files, build/test state, remaining work, and commit/PR state. Do not start new work.",
-		"the original's steer text")
+		"Deadline checkpoint from the runner: this run is killed in about 30 seconds. "+
+			"The runtime has stopped your background tasks. Stop work now and make NO further tool calls. "+
+			"Reply with a concise handoff containing: changed files, build/test state, remaining work, and commit/PR state.",
+		"the handoff steer text")
 }
 
 // A run with a deadline ends at it, with the original's terminal timeout text — not as a cancellation.
@@ -292,9 +307,9 @@ func TestAsyncDeadlineCheckpointSteersTheRunningChild(t *testing.T) {
 		for _, want := range []string{
 			"Deadline checkpoint from the runner",
 			"this run is killed in about 1 seconds",
-			"Finish the current tool call only",
+			"The runtime has stopped your background tasks",
+			"NO further tool calls",
 			"changed files, build/test state, remaining work, and commit/PR state",
-			"Do not start new work",
 		} {
 			if !strings.Contains(message, want) {
 				t.Errorf("checkpoint %q is missing %q", message, want)
@@ -349,4 +364,149 @@ func runTimersStopped(run *runRecord) bool {
 	run.ctrlMu.Lock()
 	defer run.ctrlMu.Unlock()
 	return run.deadlineStopped
+}
+
+// At the deadline checkpoint the runtime stops the child's kcode-shell jobs
+// itself (over the child link) before steering the child, and a handoff the
+// child returns in time is preserved as the run's completed answer/notification
+// instead of being lost to the fallback timeout.
+func TestCheckpointStopsChildTasksBeforeSteerAndPreservesHandoff(t *testing.T) {
+	fleet.reset()
+	t.Cleanup(fleet.reset)
+	notices := captureCompletions(t)
+	oldParent := parentSessionIDFor()
+	setParentSessionID("checkpoint-parent")
+	t.Cleanup(func() { setParentSessionID(oldParent) })
+	oldWait, oldTransport := childStopAllWait, childStopAllTransportLimit
+	childStopAllWait, childStopAllTransportLimit = 500*time.Millisecond, time.Second
+	t.Cleanup(func() {
+		childStopAllWait, childStopAllTransportLimit = oldWait, oldTransport
+	})
+
+	var mu sync.Mutex
+	var order []string
+	record := func(what string) {
+		mu.Lock()
+		order = append(order, what)
+		mu.Unlock()
+	}
+	var steered string
+	steerCh := make(chan string, 1)
+	oldRunChild := runChild
+	t.Cleanup(func() { runChild = oldRunChild })
+	runChild = func(done <-chan struct{}, req childRequest) (childResult, error) {
+		if req.OnSteerer != nil {
+			req.OnSteerer(fakeSteerer{steerCh})
+		}
+		select {
+		case msg := <-steerCh:
+			record("steer")
+			mu.Lock()
+			steered = msg
+			mu.Unlock()
+			return childResult{
+				Stdout:  "Handoff: changed files: a.go\nbuild/test state: passing\nremaining work: none\ncommit/PR state: none",
+				Session: req.SessionID,
+			}, nil
+		case <-done:
+			return childResult{}, errCancelled
+		}
+	}
+
+	run := fleet.beginRun("single", "scout", "t", "/work")
+	run.setLaunchOptions(2_200, 1_200, "")
+	startAsyncRunOn(run, "/work", &AgentConfig{Name: "scout"}, "t", "")
+	waitState(t, run, stateRunning)
+	childID := ""
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for childID == "" && time.Now().Before(deadline) {
+		childID = run.runningChildSession()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if childID == "" {
+		t.Fatal("run never pinned a child session id")
+	}
+	childSess, err := link.StartSession(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(childSess.Stop)
+	off := childSess.OnOperation(bgStopAllOperation, func(string, map[string]any) (any, error) {
+		record("stop")
+		return map[string]any{"stopped": 1, "known": true}, nil
+	})
+	t.Cleanup(off)
+
+	got := waitNotices(t, notices, 1)
+	if state := run.state(); state != stateComplete {
+		t.Fatalf("run state = %s, want complete with preserved handoff", state)
+	}
+	mu.Lock()
+	gotOrder, gotSteered := append([]string(nil), order...), steered
+	mu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != "stop" || gotOrder[1] != "steer" {
+		t.Fatalf("checkpoint order = %v, want [stop steer]", gotOrder)
+	}
+	for _, want := range []string{"NO further tool calls", "changed files, build/test state, remaining work, and commit/PR state"} {
+		if !strings.Contains(gotSteered, want) {
+			t.Errorf("checkpoint steer %q is missing %q", gotSteered, want)
+		}
+	}
+	if len(got) == 0 || !strings.Contains(got[0].content, "Handoff: changed files: a.go") {
+		t.Fatalf("completion notification lost the handoff: %v", got)
+	}
+}
+
+// If the child ignores the checkpoint steer, the hard deadline still ends the
+// run as a timeout after the configured deadline.
+func TestDeadlineCheckpointFallsBackToHardTimeoutWhenChildIgnoresSteer(t *testing.T) {
+	fleet.reset()
+	t.Cleanup(fleet.reset)
+	blockingRunner(t)
+	run := fleet.beginRun("single", "scout", "t", "/work")
+	run.setLaunchOptions(1_100, 100, "") // checkpoint at 1s, hard deadline at 1.1s
+	start := time.Now()
+	_, _, err := runAgent(nil, "/work", &AgentConfig{Name: "scout"}, "t", "", run)
+	if err == nil || err.Error() != "Subagent timed out after 1100ms." {
+		t.Fatalf("error = %v, want hard-deadline timeout", err)
+	}
+	if run.state() != stateFailed || !run.didTimeout() {
+		t.Fatalf("state = %s didTimeout=%v, want failed timeout", run.state(), run.didTimeout())
+	}
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Fatalf("deadline fired too early: %v", elapsed)
+	}
+	select {
+	case msg := <-steeredMessages:
+		if !strings.Contains(msg, "NO further tool calls") {
+			t.Errorf("checkpoint steer missing no-tool instruction: %q", msg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("checkpoint steer was not sent before the fallback timeout")
+	}
+}
+
+func TestDeadlineHandoffReturnedRequiresANormalAnswer(t *testing.T) {
+	last := rpcAssistant{StopReason: "stop"}
+	if !deadlineHandoffReturned(true, nil, "handoff", last) {
+		t.Fatal("a normal answer returned at the deadline was not preserved")
+	}
+	for _, c := range []struct {
+		timedOut bool
+		err      error
+		answer   string
+		reason   string
+	}{
+		{timedOut: false, answer: "handoff", reason: "stop"},
+		{timedOut: true, err: errors.New("prompt failed"), answer: "handoff", reason: "stop"},
+		{timedOut: true, answer: "", reason: "stop"},
+		{timedOut: true, answer: "partial", reason: stopReasonAborted},
+		{timedOut: true, answer: "partial", reason: stopReasonError},
+		{timedOut: true, answer: "partial", reason: stopReasonLength},
+	} {
+		last.StopReason = c.reason
+		if deadlineHandoffReturned(c.timedOut, c.err, c.answer, last) {
+			t.Errorf("deadlineHandoffReturned(%v, %v, %q, %q) = true, want false", c.timedOut, c.err, c.answer, c.reason)
+		}
+	}
 }

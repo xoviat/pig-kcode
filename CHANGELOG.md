@@ -3,6 +3,59 @@
 All notable changes to the **pig-kcode** Package. The component extensions
 keep their own release histories in git (see README, *Provenance*).
 
+## [0.6.0] - 2027-01-01
+
+- **Session-instance isolation for PiG gh-839 shared cells.** The Go link now
+  has reference-counted per-session endpoints (permissions, subagents and pwr
+  share the same logical session safely; different sessions never close or
+  dispatch into each other), permission policy/override state is per-session,
+  and the subagent runtime unregisters and clears its host context on shutdown
+  and re-arms a fresh generation on replacement. Child disposal is bounded and
+  concurrent during parent shutdown, completion-notifier batches are cancelled
+  on reset/replacement, same-session reload preserves a root permission override
+  while a new logical session resets it, and async permission operations are
+  fenced by session generation. The Rust kcode-shell extension scopes its job
+  registry, link, permission state, status events, background-hint refcount,
+  runner configuration (`shellPath`/userland/helpers) and policy engine per
+  extension instance; its status event worker exits on uninstall so reinstalling
+  starts exactly one fresh worker. Fleet inspector open state, run lookup and
+  inspect temp-snapshot ownership/cleanup are scoped to the owning runtime so
+  sibling sessions cannot block, resolve into, or clean up each other's
+  inspector state.
+
+- **Deadline handoff is useful by default.** `checkpointBeforeDeadlineMs` now
+  defaults to `180000` (3 minutes) when omitted while preserving explicit valid
+  values and the existing short-timeout guard. At the checkpoint the runtime
+  stops the child's kcode-shell jobs itself through a bounded child link
+  operation/event path (generation- and instance-safe), then steers the child
+  to make no further tool calls and return a concise handoff (changed files,
+  build/test state, remaining work, commit/PR state). A returned handoff is
+  preserved as the run result/notification; an unresponsive child still times
+  out at the hard deadline. Applies to launches and resumes.
+- **Subagents run as SDK child sessions.** New runs create child sessions with
+  the Go extension SDK's `ctx.CreateAgentSession`, owned by an
+  `AgentSessionRuntime`; no new `pig --mode rpc` process is started. Active
+  steering and follow-ups reuse one child session, `resume` opens its persisted
+  session, and live children are disposed with `session_shutdown`. The public
+  subagent tool action surface and completion notices are unchanged.
+- **Structured launch spec and sidecar v2.** Agent model/thinking/tools/system
+  prompt/extensions translate into structured session and resource options
+  (nil and explicitly empty tool sets stay distinct). The sidecar persists a
+  backend-neutral launch spec; legacy v1 RPC runs remain viewable but `resume`
+  refuses them explicitly rather than silently changing their semantics.
+- **Session-log provenance replaces per-child environment mutation** for SDK
+  children: run id, immediate parent session id, role and depth are persisted
+  as SessionManager parent metadata plus a non-model custom entry before
+  BindExtensions, and read at child session initialization (environment
+  provenance remains for legacy RPC children). Fleet, notifier, background
+  gate, session identity and concurrency state are scoped per extension
+  instance for PiG gh-839 shared-cell compatibility.
+- **Default-tier subagents select the host's configured default model**, even
+  when forked from a session with another saved model; reasoning-tier and
+  resume's persisted-child-model behavior are preserved. `whoami` now recomputes
+  the policy and identity from the child's resolved model and replaces stale
+  identity sections.
+
 ## [0.5.7] - 2027-01-01
 
 - **Completion gates wait for the child to settle cleanly.** A background task

@@ -10,32 +10,11 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-// childSessionDir is the directory children pin their session files to (steer and resume continue them). The extension
-// sets it at session start; without it a child has no session file and cannot be resumed.
-var childSessionDir sync.Map // key "dir" -> string
-
-func setChildSessionDir(dir string) {
-	if dir == "" {
-		childSessionDir.Delete("dir")
-		return
-	}
-	childSessionDir.Store("dir", dir)
-}
-
-func childSessionDirFor() string {
-	if v, ok := childSessionDir.Load("dir"); ok {
-		s, _ := v.(string)
-		return s
-	}
-	return ""
-}
-
-// sessionArgs pins a child's session file: the transcript lands in dir under id, so a later turn can continue it.
+// sessionArgs pins a child's session file for tests and the legacy RPC compatibility path.
 func sessionArgs(dir string) (args []string, id string) {
 	if dir == "" {
 		return nil, ""
@@ -57,18 +36,26 @@ func continuationRequest(base childRequest, message string) childRequest {
 // completion is delivered to the session as a completion notification that wakes the model (the original's tool
 // guidance: "ordinary async subagent runs do not need a wait call because their completion is delivered natively").
 func startAsyncRun(cwd string, a *AgentConfig, task, model string) *runRecord {
-	run := fleet.beginRun("single", a.Name, task, cwd)
-	startAsyncRunOn(run, cwd, a, task, model)
+	return defaultRuntime.startAsyncRun(cwd, a, task, model)
+}
+
+func (rt *subagentRuntime) startAsyncRun(cwd string, a *AgentConfig, task, model string) *runRecord {
+	run := rt.fleet.beginRun("single", a.Name, task, cwd)
+	rt.startAsyncRunOn(run, cwd, a, task, model)
 	return run
 }
 
 // startAsyncRunOn launches the caller's own run (the tool call resolves the run's deadline, checkpoint lead and
 // output file before it exists, so the call registers the run itself).
 func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string) {
+	run.ownerRuntime().startAsyncRunOn(run, cwd, a, task, model)
+}
+
+func (rt *subagentRuntime) startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model string) {
 	run.setTurnNotice("Background task")
 	go func() {
-		_, _, _ = runAgent(nil, cwd, a, task, model, run) // its drain runs queued steer turns and settles the run
-		fleet.changed()
+		_, _, _ = rt.runAgent(nil, cwd, a, task, model, run) // its drain runs queued steer turns and settles the run
+		rt.fleet.changed()
 	}()
 }
 
@@ -78,25 +65,31 @@ func startAsyncRunOn(run *runRecord, cwd string, a *AgentConfig, task, model str
 // Every turn end also repaints the widget: the ticker idles when nothing is live, so a settle that only woke the
 // ticker would leave the finished run showing "active now".
 func notifyTurnEnd(run *runRecord) {
-	fleet.changed()
-	fleet.mu.Lock()
+	f := run.ownerFleet()
+	rt := run.ownerRuntime()
+	if rt != nil && rt.currentGeneration() != run.sessionGen {
+		run.disposeChild()
+		return // a replaced or shut-down session must not receive the old run's notice
+	}
+	f.changed()
+	f.mu.Lock()
 	for _, s := range run.steps {
 		if s.state == stateRunning || s.state == stateQueued {
-			fleet.mu.Unlock()
+			f.mu.Unlock()
 			return // the run continues
 		}
 	}
 	if run.noticeSent || len(run.steps) == 0 {
-		fleet.mu.Unlock()
+		f.mu.Unlock()
 		return
 	}
 	last := *run.steps[len(run.steps)-1]
+	run.noticeSent = true
+	f.mu.Unlock()
+	run.disposeChild()
 	if last.noticeKind == "" {
-		fleet.mu.Unlock()
 		return // a turn its tool call reports itself
 	}
-	run.noticeSent = true
-	fleet.mu.Unlock()
 	status := "stopped"
 	switch last.state {
 	case stateComplete:
@@ -125,13 +118,17 @@ func notifyTurnEnd(run *runRecord) {
 	// display rule, which keeps a plain background success out of it): each background completion shows as the compact
 	// ● line notifyRenderer draws.
 	n.display = true
-	completions.deliver(n)
+	if rt != nil && rt.completions != nil {
+		rt.completions.deliver(n)
+	} else {
+		completions.deliver(n)
+	}
 }
 
 // steerMessage delivers the model's message to a run's child (the original's steer action). A child that is running
-// is steered over its own RPC channel (rpc.go): the message joins its running turn at the host's next safe point, so
-// the turn is never interrupted and nothing in flight is lost — what the parent link's steer op used to ask the
-// child's extension to do for it. mode "follow_up" always queues the message for the run's next turn instead; so
+// is steered through its SDK AgentSession: the message joins its running turn at the host's next safe point, so
+// the turn is never interrupted and nothing in flight is lost. mode "follow_up" always queues the message for the
+// run's next turn instead; so
 // does a child that cannot be reached. The receipt states which happened, as the original's does. A run with no child
 // running and no pinned session is refused up front: a queued message there could only fail when it drained,
 // overwriting the completion notice on the way.
@@ -185,7 +182,7 @@ func drainSteers(run *runRecord) {
 			// no pinned session (an in-memory run): a follow-up turn would be a fresh contextless child
 			// with none of the run's context — say so instead of launching one
 			st.finish(stateFailed, "", "this run has no child session file to continue, so its queued message cannot run as a follow-up turn", "", 0)
-			fleet.changed()
+			run.ownerFleet().changed()
 			continue
 		}
 		runStep(run.currentDone(), run, st, continuationRequest(base, msg))
@@ -225,6 +222,10 @@ func steeringReceipt(message, receipt string) string {
 // resume action resolved: the old run's recorded one, or the call's when it recorded none (the original's
 // effectiveCwd = target.cwd ?? requestCwd).
 func resumeRun(old *runRecord, message string, timeoutMs, checkpointMs int, cwd string) *runRecord {
+	return old.ownerRuntime().resumeRun(old, message, timeoutMs, checkpointMs, cwd)
+}
+
+func (rt *subagentRuntime) resumeRun(old *runRecord, message string, timeoutMs, checkpointMs int, cwd string) *runRecord {
 	base, dir, id := old.getLaunch()
 	req := continuationRequest(base, message)
 	if req.SessionID == "" {
@@ -233,8 +234,29 @@ func resumeRun(old *runRecord, message string, timeoutMs, checkpointMs int, cwd 
 	if cwd != old.cwd {
 		req.Cwd = cwd // only ever fills the empty case: a run that recorded a cwd keeps launching there
 	}
-	run := fleet.beginRun("single", old.name, message, cwd)
+	spec := cloneSpec(old.launchSpec())
+	if spec != nil {
+		if spec.Cwd == "" {
+			spec.Cwd = cwd
+		}
+		// Resuming an existing session (even a forked one) is a session_start
+		// with reason resume; only the original branch launch is a fork.
+		spec.Fork = false
+		if spec.SessionFile == "" && spec.SessionDir != "" && spec.SessionID != "" {
+			spec.SessionFile = sessionFile(spec.SessionDir, spec.SessionID)
+		}
+	}
+	run := rt.fleet.beginRun("single", old.name, message, cwd)
 	run.setResumedFrom(old.id)
+	// Resume keeps the persisted child model: it never re-resolves the tier or accepts an override.
+	if spec != nil {
+		var object map[string]any
+		if ctx, ok := rt.context(); ok {
+			object = refreshModelObject(ctx, spec.Model)
+		}
+		run.setResolvedModel(spec.Model, object)
+		run.setLaunchSpec(spec)
+	}
 	run.setLaunch(req, dir, id)
 	run.setLaunchOptions(timeoutMs, checkpointMs, old.outputFile())
 	run.setOutputMode(old.outputMode())
@@ -274,6 +296,10 @@ func followUpStartedMessage(id string) string {
 
 // controlTarget resolves the run a control action names, or returns the action's error text.
 func controlTarget(params map[string]any, action string) (*runRecord, string) {
+	return defaultRuntime.controlTarget(params, action)
+}
+
+func (rt *subagentRuntime) controlTarget(params map[string]any, action string) (*runRecord, string) {
 	id, _ := params["id"].(string)
 	if id == "" {
 		id, _ = params["runId"].(string)
@@ -281,7 +307,7 @@ func controlTarget(params map[string]any, action string) (*runRecord, string) {
 	if id == "" {
 		return nil, fmt.Sprintf("Specify 'id' for %s.", action)
 	}
-	run := fleet.findLive(id)
+	run := rt.fleet.findLive(id)
 	if run == nil {
 		return nil, fmt.Sprintf("Async run '%s' was not found in the active session.", id)
 	}
@@ -293,8 +319,8 @@ func init() {
 	// `message` is accepted and read by nothing: the original's shared params schema carries it on every action (its
 	// schemas.ts describes it as resume/steer guidance) and its stopAsyncRun takes no message — stop ignores it, so the
 	// port ignores it too, and the key never falls through to the install refusal.
-	registerAction("stop", []string{"id", "runId", "message"}, func(_ sdk.Context, params map[string]any) (any, error) {
-		run, msg := controlTarget(params, "stop")
+	registerRuntimeAction("stop", []string{"id", "runId", "message"}, func(rt *subagentRuntime, _ sdk.Context, params map[string]any) (any, error) {
+		run, msg := rt.controlTarget(params, "stop")
 		if msg != "" {
 			return nil, sdk.NewToolError(msg)
 		}
@@ -304,8 +330,8 @@ func init() {
 		run.terminate(stateStopped)
 		return controlOK(fmt.Sprintf("Stop requested for run %s.", run.id)), nil
 	})
-	registerAction("interrupt", []string{"id", "runId"}, func(_ sdk.Context, params map[string]any) (any, error) {
-		run, msg := controlTarget(params, "interrupt")
+	registerRuntimeAction("interrupt", []string{"id", "runId"}, func(rt *subagentRuntime, _ sdk.Context, params map[string]any) (any, error) {
+		run, msg := rt.controlTarget(params, "interrupt")
 		if msg != "" {
 			return nil, sdk.NewToolError(msg)
 		}
@@ -315,8 +341,8 @@ func init() {
 		run.terminate(statePaused)
 		return controlOK(fmt.Sprintf("Interrupt requested for async run %s.", run.id)), nil
 	})
-	registerAction("steer", []string{"id", "runId", "message", "mode"}, func(_ sdk.Context, params map[string]any) (any, error) {
-		run, msg := controlTarget(params, "steer")
+	registerRuntimeAction("steer", []string{"id", "runId", "message", "mode"}, func(rt *subagentRuntime, _ sdk.Context, params map[string]any) (any, error) {
+		run, msg := rt.controlTarget(params, "steer")
 		if msg != "" {
 			return nil, sdk.NewToolError(msg)
 		}
@@ -333,7 +359,7 @@ func init() {
 		}
 		return controlOK(receipt), nil
 	})
-	registerAction("resume", []string{"id", "runId", "message", "task", "timeoutMs", "maxRuntimeMs", "checkpointBeforeDeadlineMs", "model", "cwd"}, func(ctx sdk.Context, params map[string]any) (any, error) {
+	registerRuntimeAction("resume", []string{"id", "runId", "message", "task", "timeoutMs", "maxRuntimeMs", "checkpointBeforeDeadlineMs", "model", "cwd"}, func(rt *subagentRuntime, ctx sdk.Context, params map[string]any) (any, error) {
 		// the original's order in resumeAsyncRun: the follow-up, then the deadline, then the model refusal, and only
 		// then the run it resumes — its own test resumes a missing id with an over-long timeout and expects the
 		// timeout error, so every input is read before the target is looked up.
@@ -359,9 +385,12 @@ func init() {
 		if has(params, "model") { // the original refuses the override with this text, not with a port refusal
 			return nil, sdk.NewToolError("action='resume' reuses the persisted child model and does not accept a model override.")
 		}
-		run, msg := controlTarget(params, "resume")
+		run, msg := rt.controlTarget(params, "resume")
 		if msg != "" {
 			return nil, sdk.NewToolError(msg)
+		}
+		if run.legacy || (run.launchSpec() == nil && run.childReq.Bin == "") {
+			return nil, sdk.NewToolError(fmt.Sprintf("Run '%s' was recorded by an earlier extension version (legacy RPC sidecar) and cannot be resumed safely; start a new subagent run.", run.id))
 		}
 		if run.isLive() {
 			return nil, sdk.NewToolError(fmt.Sprintf("Async run '%s' is still running; steer it or stop it first.", run.id))
@@ -369,10 +398,9 @@ func init() {
 		if run.state() == stateStopped {
 			return nil, sdk.NewToolError(fmt.Sprintf("Run '%s' is stopped and cannot be resumed.", run.id))
 		}
+		spec := run.launchSpec()
 		_, dir, id := run.getLaunch()
-		if dir == "" || id == "" {
-			// Bin is always set (it is the binary we launch); the session dir/id is what a continuation needs, and
-			// in-memory runs carry none
+		if spec == nil || (spec.SessionFile == "" && (dir == "" || id == "")) {
 			return nil, sdk.NewToolError(fmt.Sprintf("Run '%s' has no child session file to resume.", run.id))
 		}
 		// The effective cwd (the original's effectiveCwd = target.cwd ?? requestCwd): the run's recorded cwd wins and is
@@ -391,7 +419,7 @@ func init() {
 			}
 			effective = cwd
 		}
-		next := resumeRun(run, jsTrim(message), timeoutMs, checkpointMs, effective)
+		next := rt.resumeRun(run, jsTrim(message), timeoutMs, checkpointMs, effective)
 		return controlOK(followUpStartedMessage(next.id)), nil
 	})
 }

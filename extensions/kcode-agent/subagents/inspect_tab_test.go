@@ -115,9 +115,9 @@ func TestSnapshotSessionForInspect(t *testing.T) {
 		t.Fatal(err)
 	}
 	eq(t, string(data), body, "the copy holds the transcript")
-	inspectMu.Lock()
-	_, held := inspectHeld[copyPath]
-	inspectMu.Unlock()
+	defaultRuntime.inspectMu.Lock()
+	_, held := defaultRuntime.inspectHeld[copyPath]
+	defaultRuntime.inspectMu.Unlock()
 	if !held {
 		t.Error("the copy is not held open")
 	}
@@ -144,9 +144,9 @@ func TestCloseInspectTempFilesRemovesTheCopies(t *testing.T) {
 			t.Errorf("the copy was not removed: %s", path)
 		}
 	}
-	inspectMu.Lock()
-	remaining := len(inspectHeld)
-	inspectMu.Unlock()
+	defaultRuntime.inspectMu.Lock()
+	remaining := len(defaultRuntime.inspectHeld)
+	defaultRuntime.inspectMu.Unlock()
 	eq(t, remaining, 0, "the registry is empty")
 	closeInspectTempFiles() // idempotent
 }
@@ -262,9 +262,9 @@ func TestInspectReportsASpawnFailure(t *testing.T) {
 	if len(*spawned) != 0 {
 		t.Error("the spawn error path must not record a spawn")
 	}
-	inspectMu.Lock()
-	remaining := len(inspectHeld)
-	inspectMu.Unlock()
+	defaultRuntime.inspectMu.Lock()
+	remaining := len(defaultRuntime.inspectHeld)
+	defaultRuntime.inspectMu.Unlock()
 	eq(t, remaining, 0, "the copy is discarded when the tab never opened")
 }
 

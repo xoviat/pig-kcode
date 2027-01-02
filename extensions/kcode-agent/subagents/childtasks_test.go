@@ -12,11 +12,11 @@ import (
 )
 
 func setBackgroundStatusForTest(running int, active bool) {
-	bgStatusMu.Lock()
-	bgStatusRunning, bgStatusActive = running, active
-	bgAgentActive, bgSettledClean, bgSettledUnknown = false, false, false
-	signalBackgroundStatusLocked()
-	bgStatusMu.Unlock()
+	defaultBackground.mu.Lock()
+	defaultBackground.running, defaultBackground.active = running, active
+	defaultBackground.agentActive, defaultBackground.settledClean, defaultBackground.settledUnknown = false, false, false
+	defaultBackground.signalLocked()
+	defaultBackground.mu.Unlock()
 }
 
 func TestBackgroundStatusWaitIsEventDriven(t *testing.T) {
@@ -282,5 +282,185 @@ func TestChildBackgroundGateSkipsMissingSessionAndUnreachableChild(t *testing.T)
 	}
 	if time.Since(start) > time.Second {
 		t.Fatal("unreachable child held the completion gate")
+	}
+}
+
+func connectFakeShell(t *testing.T, sessionID string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	path, err := link.Path(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte(`{"hello":{"session":"shell-` + sessionID + `","role":"shell"}}` + "\n")); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	return conn, bufio.NewReader(conn)
+}
+
+func TestChildStopAllShellTasksEmitsEventAndWaitsForBoundedAck(t *testing.T) {
+	const childID = "stop-child-event"
+	sess, err := link.StartSession(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Stop()
+	rt := &subagentRuntime{bg: newBackgroundGate()}
+	rt.mu.Lock()
+	rt.linkSess = sess
+	rt.mu.Unlock()
+	conn, rd := connectFakeShell(t, childID)
+	defer conn.Close()
+
+	events := make(chan map[string]any, 1)
+	go func() {
+		line, err := rd.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var frame map[string]any
+		if json.Unmarshal(line, &frame) != nil {
+			return
+		}
+		events <- frame
+	}()
+	answered := make(chan map[string]any, 1)
+	go func() { answered <- rt.stopAllShellBackgroundTasks(childID) }()
+	var frame map[string]any
+	select {
+	case frame = <-events:
+	case <-time.After(time.Second):
+		t.Fatal("shell never received the stop-all event")
+	}
+	event, _ := frame["event"].(map[string]any)
+	if event["channel"] != bgStopAllChannel {
+		t.Fatalf("event channel = %v, want %s", event["channel"], bgStopAllChannel)
+	}
+	data, _ := event["data"].(map[string]any)
+	if data["session"] != childID || data["reason"] != "deadline_checkpoint" {
+		t.Fatalf("stop-all event data = %v", data)
+	}
+	requestID, _ := data["requestId"].(string)
+	if requestID == "" {
+		t.Fatal("stop-all event carried no request id")
+	}
+	ack, _ := json.Marshal(map[string]any{"event": map[string]any{
+		"channel": bgStopAllDoneChannel,
+		"data": map[string]any{
+			"session": childID, "requestId": requestID, "stopped": 3,
+		},
+	}})
+	if _, err := conn.Write(append(ack, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-answered:
+		if got["known"] != true || got["stopped"] != 3 {
+			t.Fatalf("stop-all result = %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shell ack did not release the stop-all wait")
+	}
+	if got := rt.bg.count(); got != 0 {
+		t.Fatalf("background gate count after forced stop = %d, want 0", got)
+	}
+}
+
+func TestChildStopAllShellTasksIsBoundedWhenShellDoesNotAck(t *testing.T) {
+	oldWait := childStopAllWait
+	childStopAllWait = 80 * time.Millisecond
+	t.Cleanup(func() { childStopAllWait = oldWait })
+	const childID = "stop-child-timeout"
+	sess, err := link.StartSession(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Stop()
+	rt := &subagentRuntime{bg: newBackgroundGate()}
+	rt.mu.Lock()
+	rt.linkSess = sess
+	rt.mu.Unlock()
+	conn, _ := connectFakeShell(t, childID)
+	defer conn.Close()
+	start := time.Now()
+	got := rt.stopAllShellBackgroundTasks(childID)
+	if got["timedOut"] != true || got["known"] != false {
+		t.Fatalf("unacknowledged stop-all = %v, want bounded timeout", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("stop-all wait was not bounded: %v", elapsed)
+	}
+}
+
+func TestChildLinkStopAllOperationIsParentAndGenerationFenced(t *testing.T) {
+	const parentID = "stop-parent"
+	const childID = "stop-child-link"
+	childSess, err := link.StartSession(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer childSess.Stop()
+	rt := &subagentRuntime{bg: newBackgroundGate()}
+	rt.mu.Lock()
+	rt.linkSess = childSess
+	rt.mu.Unlock()
+	rt.setParentSessionID(childID)
+	rt.setDelegatedParentID(parentID)
+	rt.bindLinkOperations()
+	t.Cleanup(func() {
+		rt.mu.Lock()
+		off := rt.linkOpOff
+		rt.linkOpOff = nil
+		rt.mu.Unlock()
+		if off != nil {
+			off()
+		}
+	})
+	conn, rd := connectFakeShell(t, childID)
+	defer conn.Close()
+	go func() {
+		line, err := rd.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var frame map[string]any
+		if json.Unmarshal(line, &frame) != nil {
+			return
+		}
+		event, _ := frame["event"].(map[string]any)
+		data, _ := event["data"].(map[string]any)
+		requestID, _ := data["requestId"].(string)
+		ack, _ := json.Marshal(map[string]any{"event": map[string]any{
+			"channel": bgStopAllDoneChannel,
+			"data": map[string]any{
+				"session": childID, "requestId": requestID, "stopped": 2,
+			},
+		}})
+		_, _ = conn.Write(append(ack, '\n'))
+	}()
+	data, err := link.RequestChild(childID, parentID, bgStopAllOperation, nil, time.Second)
+	if err != nil {
+		t.Fatalf("parent stop-all operation failed: %v", err)
+	}
+	answer, _ := data.(map[string]any)
+	if answer["known"] != true || answer["stopped"] != float64(2) {
+		t.Fatalf("parent stop-all answer = %v", answer)
+	}
+	if _, err := link.RequestChild(childID, "other-parent", bgStopAllOperation, nil, time.Second); err == nil {
+		t.Fatal("stop-all accepted a request from a non-parent session")
+	}
+	if _, err := link.RequestChild(childID, "", bgStopAllOperation, nil, time.Second); err == nil {
+		t.Fatal("stop-all accepted a request without a parent session")
+	}
+	rt.mu.Lock()
+	rt.generation++
+	rt.mu.Unlock()
+	if _, err := link.RequestChild(childID, parentID, bgStopAllOperation, nil, time.Second); err == nil {
+		t.Fatal("stop-all accepted a request after generation replacement")
 	}
 }

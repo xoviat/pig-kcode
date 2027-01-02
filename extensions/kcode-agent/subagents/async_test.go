@@ -470,14 +470,14 @@ func TestResumeArmsTheCallDeadline(t *testing.T) {
 	_, err = actions["resume"].run(sdkContext(), map[string]any{"id": sources[1].id, "message": "again", "maxRuntimeMs": 45_000})
 	eq(t, err, nil, "resume with the alias")
 	next = resumedOf(t, sources[1])
-	eq(t, []any{next.deadlineArmed, next.timeoutMs}, []any{true, 45_000}, "the alias is the deadline")
+	eq(t, []any{next.deadlineArmed, next.timeoutMs, next.checkpointMs}, []any{true, 45_000, defaultCheckpointBeforeDeadlineMs}, "the alias is the deadline and the default checkpoint lead applies")
 	waitState(t, next, stateComplete)
 
 	// no deadline params → the same finite default as a launch, never an unbounded child
 	_, err = actions["resume"].run(sdkContext(), map[string]any{"id": sources[2].id, "message": "bare"})
 	eq(t, err, nil, "resume without a deadline")
 	next = resumedOf(t, sources[2])
-	eq(t, []any{next.deadlineArmed, next.timeoutMs}, []any{true, defaultRunTimeoutMs}, "the default deadline")
+	eq(t, []any{next.deadlineArmed, next.timeoutMs, next.checkpointMs}, []any{true, defaultRunTimeoutMs, defaultCheckpointBeforeDeadlineMs}, "the default deadline and checkpoint lead")
 	waitState(t, next, stateComplete)
 
 	// task stands in for message (the original's message ?? task)

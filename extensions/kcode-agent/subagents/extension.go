@@ -7,12 +7,12 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
 	"github.com/xoviat/pig-kcode/link"
+	"github.com/xoviat/pig-kcode/provenance"
 )
 
 const (
@@ -49,7 +49,7 @@ func init() {
 
 // extensionHooks add what a slice registers (tools, commands, events, flags) to the extension. A slice appends its hook from
 // an init() in its own file, so no slice edits the factory for another.
-var extensionHooks []func(e *sdk.Extension)
+var extensionHooks []func(e *sdk.Extension, rt *subagentRuntime)
 
 // manageOutcome is the tool result of a management action.
 func manageOutcome(r manageResult) (any, error) {
@@ -65,15 +65,20 @@ func manageOutcome(r manageResult) (any, error) {
 // pi-subagents still registers itself under its own name.
 func Register(e *sdk.Extension) {
 	defs := toolDefs()
+	rt := newSubagentRuntime()
 
 	e.RegisterTool(sdk.ToolDefinition{
 		Name: subagentName, Label: "Subagent", Description: defs[subagentName].Description, Parameters: defs[subagentName].Parameters,
 		PromptSnippet:    promptSnippet,
 		PromptGuidelines: []string{"Do not invoke subagents unless the operator requested delegation directly or through applicable instructions."},
-		Execute:          executeSubagent,
+		Execute: func(ctx sdk.Context, params map[string]any) (any, error) {
+			return rt.executeSubagent(ctx, params)
+		},
 	})
 
-	e.Command("subagents-fleet", "Show the subagent fleet inspector (Go port: the original's SubagentFleetComponent; its text view without a UI): /subagents-fleet", fleetCommand)
+	e.Command("subagents-fleet", "Show the subagent fleet inspector (Go port: the original's SubagentFleetComponent; its text view without a UI): /subagents-fleet", func(ctx sdk.Context, args string) error {
+		return rt.fleetCommand(ctx, args)
+	})
 
 	// completion notices render in the transcript as one compact ● line (notify.go)
 	e.MessageRenderer(subagentNotifyType, notifyRenderer)
@@ -85,25 +90,30 @@ func Register(e *sdk.Extension) {
 		if f, err := ctx.GetSessionFile(); err == nil && f != nil {
 			dir, _ = ctx.SessionManager().GetSessionDir()
 		}
-		setChildSessionDir(dir)
 		id := ""
 		if sid, err := ctx.SessionManager().GetSessionID(); err == nil {
 			id = sid
-			setParentSessionID(id)
-			link.Start(id) // this session's children and its shell talk over the Package's link (link/)
 		}
-		if parent := os.Getenv("PIG_PARENT_SESSION"); parent != "" {
-			// this process is a delegated child: serve the parent link's operations on its own session. A steer is not
-			// one of them — a running child is steered over its own RPC channel (rpc.go) — so the link is a generic
+		// Provenance: SDK children carry it in a non-model custom entry read from the
+		// log; legacy RPC children still carry the PIG_PARENT_SESSION environment.
+		prov := provenance.ReadOrEnv(ctx)
+		// A replacement session may reuse this extension instance: re-arm the runtime
+		// generation, session context, link reference and notifier first.
+		rt.beginSession(ctx, dir, id, prov)
+		if parent := rt.delegatedParent(); parent != "" {
+			// this session is a delegated child: serve the parent link's operations on its own session. A steer is not
+			// one of them — a running child is steered through its own child session — so the link is a generic
 			// channel and any operation it does not know is refused by name.
-			go link.ServeAsChild(parent, parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
+			go link.ServeAsChild(parent, rt.parentSessionIDFor(), func(op string, req map[string]any) (any, error) {
 				switch op {
 				case "bg-tasks":
-					return map[string]any{"running": backgroundTaskCount()}, nil
+					return map[string]any{"running": rt.bg.count()}, nil
 				case "bg-tasks-wait":
 					// One operation waits on this session's shell status events;
 					// the parent does not poll for completion.
-					return waitForBackgroundTasks(childTasksWait), nil
+					return rt.bg.wait(childTasksWait), nil
+				case bgStopAllOperation:
+					return rt.stopAllShellBackgroundTasks(rt.parentSessionIDFor()), nil
 				default:
 					return nil, fmt.Errorf("unknown link operation %q", op)
 				}
@@ -111,41 +121,36 @@ func Register(e *sdk.Extension) {
 		}
 		// kcode-shell's status snapshot for this session (childtasks.go): what a parent's `bg-tasks` query answers
 		// from, in a child, and what seeds a parent's own view.
-		bindBackgroundStatus()
-		setCompletionSender(func(content string, display bool) error {
+		rt.bg.bind(rt.linkSession())
+		setCompletionSenderFor(rt, func(content string, display bool) error {
 			// the original's pi.sendMessage for its completion notifications: triggerTurn wakes the model
 			return ctx.SendMessage(subagentNotifyType, content, display, sdk.SendMessageOptions{TriggerTurn: sdk.Bool(true)})
 		})
-		fleet.reset()
+		rt.fleet.reset()
 		// The fleet this session had re-attaches from its sidecar (sidecar.go): the runs it showed before the process
 		// exited, a run that had not finished paused — and from here every transition is written back to it.
-		fleet.restore(dir, id)
-		fleet.bindPersist(dir, id)
-		fleet.setSink(func(rows []string) { _ = ctx.SetWidget(asyncWidget, rows) })
+		rt.fleet.restore(dir, id)
+		rt.fleet.bindPersist(dir, id)
+		rt.fleet.setSink(func(rows []string) { _ = ctx.SetWidget(asyncWidget, rows) })
 		return nil, nil
 	})
 	e.OnEvent(sdk.EventSessionShutdown, func(ctx sdk.Context, _ map[string]any) (any, error) {
-		// the last snapshot of the session's fleet — a run still going is recorded paused — before stopAll cancels
-		// its child; it also silences every later write, so those cancellations cannot rewrite it as `stopped`
-		fleet.finalizePersist()
-		fleet.stopAll()
-		setChildSessionDir("")
-		setParentSessionID("")
-		link.Stop()
-		setCompletionSender(nil)
-		releaseBackgroundStatus() // the status snapshot dies with the session's bus
-		closeInspectTempFiles()   // the inspect snapshots' blocking handles close, then the copies are removed
-		fleet.setSink(nil)
+		// The last snapshot of the session's fleet, stopAll, concurrent bounded
+		// disposal of live SDK sessions, notifier/link release and the runtime
+		// registry removal all happen in shutdown.
+		rt.shutdown() // closes this runtime's inspect snapshots too (never another session's)
+		rt.fleet.setSink(nil)
 		_ = ctx.SetWidget(asyncWidget, nil)
 		return nil, nil
 	})
 	for _, hook := range extensionHooks {
-		hook(e)
+		hook(e, rt)
 	}
 }
 
 // executeSubagent runs a management action (list, get) or one agent; every other input is refused (refuse.go).
-func executeSubagent(ctx sdk.Context, params map[string]any) (any, error) {
+func (rt *subagentRuntime) executeSubagent(ctx sdk.Context, params map[string]any) (any, error) {
+	rt.ensureSessionContext(ctx)
 	action := ""
 	if v := params["action"]; v != nil {
 		s, isString := v.(string)
@@ -158,9 +163,14 @@ func executeSubagent(ctx sdk.Context, params map[string]any) (any, error) {
 		return nil, sdk.NewToolError(msg)
 	}
 	if action == "" {
-		return runOne(ctx, params)
+		return rt.runOne(ctx, params)
 	}
-	return actions[action].run(ctx, params)
+	return actions[action].runRuntime(rt, ctx, params)
+}
+
+// executeSubagent is the default-runtime adapter (tests and legacy paths).
+func executeSubagent(ctx sdk.Context, params map[string]any) (any, error) {
+	return defaultRuntime.executeSubagent(ctx, params)
 }
 
 // explicitOK is a successful result that says so (the original's tool results carry isError: false).
@@ -189,6 +199,10 @@ func cancellation(ctx sdk.Context) (<-chan struct{}, func()) {
 
 // runOne is the single-agent run: {agent, task}, the original's one-child form.
 func runOne(ctx sdk.Context, params map[string]any) (any, error) {
+	return defaultRuntime.runOne(ctx, params)
+}
+
+func (rt *subagentRuntime) runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if params["agent"] == nil && params["task"] == nil {
 		return nil, sdk.NewToolError("Execution requires { agent, task? } for one child.")
 	}
@@ -215,7 +229,7 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if msg != "" {
 		return nil, sdk.NewToolError(msg)
 	}
-	if msg := nestedBlocked(os.Getenv); msg != "" {
+	if msg := rt.nestedBlocked(); msg != "" {
 		return nil, sdk.NewToolError(msg)
 	}
 	scope := ResolveExecutionAgentScope(params["agentScope"])
@@ -251,9 +265,13 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	if err != nil {
 		return nil, sdk.NewToolError(err.Error())
 	}
-	model, err := concreteModel(ctx, tier)
+	modelRef, modelObj, err := resolveTierModelIn(ctx, tier, cwd)
 	if err != nil {
 		return nil, sdk.NewToolError(err.Error())
+	}
+	model := ""
+	if modelRef != nil {
+		model = modelRef.Spec()
 	}
 	// The parent's `thinking` overrides the agent's own for this run.
 	if v := params["thinking"]; v != nil {
@@ -277,19 +295,20 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	// options any more (runopts.go binds what the definition declares).
 	outputFile := a.Output
 	outputMode := a.OutputMode
-	var forkID string
+	var forkID, forkFile string
 	if contextMode == "fork" || (params["context"] == nil && a.DefaultContext == "fork") {
 		// explicit fork is strict with the original's errors; the agent's implicit `defaultContext: fork` prefers a
 		// branch and falls back to fresh when the parent session cannot make one (the original's canUseImplicitFork)
-		id, ferr := forkParentSession(ctx, childSessionDirFor())
+		id, file, ferr := forkParentSession(ctx, rt.childSessionDirFor())
 		switch {
 		case ferr == nil:
-			forkID = id
+			forkID, forkFile = id, file
 		case params["context"] != nil:
 			return nil, sdk.NewToolError(ferr.Error())
 		}
 	}
-	run := fleet.beginRun("single", a.Name, task, cwd)
+	run := rt.fleet.beginRun("single", a.Name, task, cwd)
+	run.setResolvedModel(modelRef, modelObj)
 	run.setOutputMode(outputMode)
 	// The child runs with exactly this session's active tools (buildChildArgs
 	// passes them on). A session whose tool set cannot be read leaves the run
@@ -299,13 +318,14 @@ func runOne(ctx sdk.Context, params map[string]any) (any, error) {
 	}
 	if forkID != "" {
 		run.setForkID(forkID)
+		run.setForkSession(forkID, forkFile)
 	}
-	outputPath := singleOutputPath(outputFile, run.id, childSessionDirFor())
+	outputPath := singleOutputPathFor(rt.parentSessionIDFor(), outputFile, run.id, rt.childSessionDirFor())
 	run.setLaunchOptions(timeoutMs, checkpointMs, outputPath) // the child's prompt gets the output instruction (run.go)
 	// Every run is a background run: the child detaches, the call returns the
 	// async receipt, and the completion arrives as a notification that wakes
 	// this session (async.go). A foreground run is not supported.
-	startAsyncRunOn(run, cwd, a, task, model)
+	rt.startAsyncRunOn(run, cwd, a, task, model)
 	details := map[string]any{"mode": "single", "results": []any{}, "asyncId": run.id}
 	if includeProgress {
 		details["progress"] = []any{detachedProgressRecord(a, task, model)}

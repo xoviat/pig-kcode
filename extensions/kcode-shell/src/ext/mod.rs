@@ -13,6 +13,7 @@ pub mod port;
 pub mod resolve;
 pub mod tasks;
 
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::bg::registry::Registry;
@@ -53,41 +54,98 @@ fn summary_line(message: Value, width: u32) -> Result<Vec<String>, String> {
 pub fn build() -> Extension {
     let mut ext = Extension::new("kcode-shell");
 
+    // One extension instance's coherent, session-instance-local state. PiG
+    // gh-839 can run several logical sessions' extension instances in one
+    // cell process: none of the registry, link, permission/engine or event
+    // state below may be static.
+    let registry = Registry::new();
+    let engine = Arc::new(Engine::new());
+    let link = Arc::new(link::Link::new());
+    let active_session: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    {
+        // Deadline-checkpoint stop-all: the Go child runtime sends an event on
+        // this instance's link; the handler kills only this instance's jobs
+        // and only while the event names the current logical session.
+        let stop_registry = registry.clone();
+        let stop_session = Arc::clone(&active_session);
+        let stop_link = Arc::clone(&link);
+        let _ = link.on(tasks::TASK_STOP_ALL_CHANNEL, move |data| {
+            tasks::handle_stop_all_event(&stop_registry, &stop_session, &stop_link, data);
+        });
+    }
+    let permission = Arc::new(permission::Permission::new(
+        Some(Arc::clone(&link)),
+        Some(Arc::clone(&engine)),
+    ));
+    let events = Arc::new(events::Events::new(
+        registry.clone(),
+        Some(Arc::clone(&link)),
+    ));
+    {
+        let events = Arc::clone(&events);
+        let permission = Arc::clone(&permission);
+        link.add_connected_hook(Arc::new(move || {
+            events.publish_on_connect();
+            permission.request_mode();
+        }));
+    }
+    let command_state = Arc::new(commands::CommandState {
+        registry: registry.clone(),
+        engine: Arc::clone(&engine),
+        permission: Arc::clone(&permission),
+    });
+
     // ── Tools ────────────────────────────────────────────────────────
     // Same-name registration replaces the earlier definition in place (host
     // Map.set semantics) — `bash` is occupied by this composed definition,
     // so no unconfined built-in bash can be reached.
-    ext.register_tool(bash::bash_definition());
+    ext.register_tool(bash::bash_definition_with(
+        registry.clone(),
+        Arc::clone(&engine),
+        Arc::clone(&permission),
+    ));
     // Windows only: the `powershell` tool shares bash's options, guidelines
     // and execute path, minus `run_in_wsl` (see `bash::Flavor`).
     #[cfg(windows)]
-    ext.register_tool(bash::powershell_definition());
-    ext.register_tool(tasks::bg_list_definition());
-    ext.register_tool(tasks::bg_output_definition());
-    ext.register_tool(tasks::bg_stop_definition());
+    ext.register_tool(bash::powershell_definition_with(
+        registry.clone(),
+        Arc::clone(&engine),
+        Arc::clone(&permission),
+    ));
+    ext.register_tool(tasks::bg_list_definition_with(registry.clone()));
+    ext.register_tool(tasks::bg_output_definition_with(registry.clone()));
+    ext.register_tool(tasks::bg_stop_definition_with(registry.clone()));
 
     // ── Commands / completions ───────────────────────────────────────
-    ext.command(
-        "permissions",
-        commands::SANDBOX_DESC,
-        commands::sandbox_handler,
-    );
+    {
+        let state = Arc::clone(&command_state);
+        ext.command("permissions", commands::SANDBOX_DESC, move |ctx, args| {
+            commands::sandbox_handler(ctx, args, &state)
+        });
+    }
     ext.command_argument_completions("permissions", commands::sandbox_completions);
-    ext.command("bg", commands::BG_DESC, commands::bg_handler);
-    ext.command(
-        "bg-tasks",
-        commands::BG_TASKS_DESC,
-        commands::bg_tasks_handler,
-    );
+    {
+        let state = Arc::clone(&command_state);
+        ext.command("bg", commands::BG_DESC, move |ctx, args| {
+            commands::bg_handler(ctx, args, &state)
+        });
+    }
+    {
+        let state = Arc::clone(&command_state);
+        ext.command("bg-tasks", commands::BG_TASKS_DESC, move |ctx, args| {
+            commands::bg_tasks_handler(ctx, args, &state)
+        });
+    }
 
     // Ctrl+Shift+B (Ctrl+B itself is the editor's cursor-left and must not
     // be claimed).
+    let shortcut_registry = registry.clone();
     ext.shortcut(
         "ctrl+shift+b",
         "Background the current foreground process",
-        |ctx| {
+        move |ctx| {
             crate::bg::ui::background_active_foreground(
-                Registry::shared(),
+                &shortcut_registry,
                 Some(&|msg: &str, level: &str| ctx.notify(msg, level)),
             );
             CommandResult::Ok
@@ -110,7 +168,8 @@ pub fn build() -> Extension {
     // command so the message is delivered at the natural turn boundary
     // instead of queueing behind a long command. Deliberately NOT an abort:
     // aborting would kill the very process we are backgrounding.
-    let _ = ext.on_event("input", |_ctx, data: &mut Value| {
+    let input_registry = registry.clone();
+    let _ = ext.on_event("input", move |_ctx, data: &mut Value| {
         let behavior = data
             .get("streamingBehavior")
             .and_then(Value::as_str)
@@ -118,7 +177,7 @@ pub fn build() -> Extension {
         let deliver_as = data.get("deliverAs").and_then(Value::as_str).unwrap_or("");
         if behavior == "steer" || deliver_as == "steer" {
             crate::bg::ui::pause_all_foreground(
-                Registry::shared(),
+                &input_registry,
                 crate::bg::BackgroundReason::Steer,
             );
         }
@@ -126,8 +185,16 @@ pub fn build() -> Extension {
     });
 
     // ── Session lifecycle ────────────────────────────────────────────
-    let _ = ext.on_event("session_start", |ctx, _data: &mut Value| {
-        let reg = Registry::shared();
+    let start_registry = registry.clone();
+    let start_engine = Arc::clone(&engine);
+    let start_permission = Arc::clone(&permission);
+    let start_events = Arc::clone(&events);
+    let start_link = Arc::clone(&link);
+    let start_session = Arc::clone(&active_session);
+    let _ = ext.on_event("session_start", move |ctx, _data: &mut Value| {
+        let reg = &start_registry;
+        *start_session.lock().unwrap_or_else(|e| e.into_inner()) =
+            ctx.get_session_id().unwrap_or_default();
         reg.set_notifier(port_for(ctx));
         crate::bg::registry::sweep_stale_logs(SystemTime::now());
         // …and the long-command payload scripts (same 24 h window): a
@@ -148,7 +215,7 @@ pub fn build() -> Extension {
             .ok()
             .and_then(|s| s.get("shellPath").and_then(Value::as_str).map(String::from))
             .unwrap_or_default();
-        crate::runner::shell::set_configured_shell(&configured);
+
         // Userland applets on the child PATH (E3-bis gap): settings'
         // `userlandDir` names a busybox-applet dir (sed/grep/awk/…), prepended
         // in both confined and bare spawns — the applets supply the tools a
@@ -168,7 +235,7 @@ pub fn build() -> Extension {
                 .join("userland");
             p.is_dir().then(|| p.to_string_lossy().into_owned())
         });
-        crate::runner::request::set_userland_dir(userland.as_deref().unwrap_or(""));
+
         // Agent helpers on the child PATH: `<agentDir>/bin` from the
         // extension API (host_info `agentDir`) holds PiG's downloaded
         // `rg`/`fd`, which the host PATH does not carry — prepended in both
@@ -183,35 +250,36 @@ pub fn build() -> Extension {
                     .into_owned()
             })
             .unwrap_or_default();
-        crate::runner::request::set_helpers_dir(&helpers);
+        start_engine.set_runner_config(crate::runner::RunnerConfig {
+            shell_path: configured,
+            userland_dir: userland.unwrap_or_default(),
+            helpers_dir: helpers,
+        });
         // The agent extension owns permissions: the mode every spawn runs
         // under and every escalation prompt belong to it, and they travel
         // over the Package's link (permission.rs over ext/link.rs). The
         // link's connection event requests one snapshot, and the agent
         // publishes subsequent mode changes.
-        crate::ext::permission::install();
+        start_permission.install(ctx);
         // CONVERGENCE: synchronous now — initial epoch = startup policy state
         // (there is no background thread to spawn; only bash binds, and the
         // bind is a `stat` inside the call's duration).
         let cfg = resolve::config_for(ctx);
-        Engine::shared().start(ConvergeState {
-            mode: crate::ext::permission::effective(cfg.mode),
+        start_engine.reset();
+        start_engine.start(ConvergeState {
+            mode: start_permission.effective(cfg.mode),
             workspace: crate::policy::canonical(ctx.cwd()),
             temp: std::env::temp_dir().to_string_lossy().into_owned(),
             extras: cfg.extra_writable_dirs,
         });
         crate::bg::lifecycle::render_status_pill(reg);
         // ── The status events over the Package's link ───────────────
-        // How the agent half observes this session's task busy state: we
-        // push flips, the session-start status and any requested status on
-        // `kcode-shell:status`, and we listen on
-        // `kcode-shell:status.request` for a request to push one.
-        events::install(ctx);
+        start_events.install(ctx);
         // The link itself: its supervisor dials this session's kcode-agent
         // (750ms after start, then every 15s while disconnected) and
         // reconnects after later disconnects. Started AFTER the emitter is
         // armed so the connect's own status lands.
-        crate::ext::link::start(ctx.get_session_id().unwrap_or_default());
+        start_link.start(ctx.get_session_id().unwrap_or_default());
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this
         // line is the last thing it wrote and bounds the death window.
@@ -223,35 +291,34 @@ pub fn build() -> Extension {
         None
     });
 
-    let _ = ext.on_event("session_shutdown", |ctx, _data: &mut Value| {
-        let reg = Registry::shared();
+    let stop_registry = registry.clone();
+    let stop_permission = Arc::clone(&permission);
+    let stop_events = Arc::clone(&events);
+    let stop_link = Arc::clone(&link);
+    let stop_session = Arc::clone(&active_session);
+    let _ = ext.on_event("session_shutdown", move |ctx, _data: &mut Value| {
+        let reg = &stop_registry;
         // Kill ALL running tasks on ANY shutdown reason so no orphans
-        // outlive the session; the silent-kill path latches `notified`, so
-        // no <task-notification> fires on the way out. Logs stay on disk for
-        // the next session's 24h sweep.
-        //
-        // NOTE (ported intentionally, differs from the Go build): Go binds
-        // `_, running, _ := reg.Snapshot()` — the *second* slot, which is
-        // `terminalInMap` — so the Go shutdown loop killed nothing while its
-        // comment promises "Kill ALL running tasks". We take the FIRST slot
-        // (running) as the comment and the shutdown contract require.
-        let (running, _terminal, _recent) = reg.snapshot();
-        for j in running {
-            crate::bg::lifecycle::terminate_job_silently(reg, &j, "session_shutdown");
-        }
+        // outlive the session; the registry is this extension instance's own.
+        crate::bg::lifecycle::terminate_all_running(reg, "session_shutdown");
         // The permission bridge goes down with the session: its
         // subscriptions are released, the published mode is forgotten, and
         // every ask still waiting fails closed through its disconnected
         // channel.
-        crate::ext::permission::uninstall();
+        stop_permission.uninstall();
         // The emitter goes down AFTER the kill loop above so the final
-        // flips (busy → not busy) are still pushed to whoever is listening,
-        // and AFTER the permission side so nothing writes to a closed
-        // connection.
-        events::uninstall();
+        // flips (busy → not busy) are still pushed to whoever is listening.
+        stop_events.uninstall();
         // The link closes last: every subscription above is already
         // released, so nothing else writes to it.
-        crate::ext::link::stop();
+        stop_link.stop();
+        stop_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Release this generation's jobs/context so a replacement session
+        // sharing the extension instance starts clean.
+        reg.clear();
         crate::bg::dbg::trace(serde_json::json!({
             "phase": "ext_session_shutdown_done",
             "session": ctx.get_session_id().unwrap_or_default(),

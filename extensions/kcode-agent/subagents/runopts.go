@@ -7,7 +7,8 @@ package pi_subagents
 // (runs/foreground/subagent-executor.ts, runs/background/subagent-runner.ts, runs/shared/single-output.ts); the rules
 // and texts below are those. The extension config file's defaults (`config.timeoutMs`,
 // `config.checkpointBeforeDeadlineMs`, `singleRunOutputBaseDir`) are not ported: the port reads no such file, so a
-// single run's deadline falls back to the built-in 30 minutes as the original does when its config sets nothing.
+// single run's deadline falls back to the built-in 30 minutes and its handoff checkpoint to 3 minutes when calls
+// set nothing.
 
 import (
 	"errors"
@@ -26,8 +27,13 @@ const (
 	// defaultRunTimeoutMs is the original's DEFAULT_FOREGROUND_TIMEOUT_MS and DEFAULT_ASYNC_TIMEOUT_MS: every single
 	// run has a deadline — the call's timeoutMs, else this.
 	defaultRunTimeoutMs = 30 * 60 * 1000
+	// defaultCheckpointBeforeDeadlineMs is the built-in deadline handoff lead:
+	// a run gets a 3-minute handoff checkpoint by default unless the call
+	// supplies its own valid lead. The existing short-timeout guard still
+	// skips a checkpoint that would fall less than a second after launch.
+	defaultCheckpointBeforeDeadlineMs = 180 * 1000
 	// maxTimerDelayMs is the original's MAX_TIMER_DELAY_MS: a timer cannot hold a longer delay (it would overflow and
-	// fire at once), so a longer deadline is refused rather than run.
+	// fire at once), so a longer timeout is refused rather than run.
 	maxTimerDelayMs = 2147483647
 )
 
@@ -92,13 +98,14 @@ func runTimeoutParam(params map[string]any) (int, string) {
 	return defaultRunTimeoutMs, ""
 }
 
-// checkpointParam resolves `checkpointBeforeDeadlineMs`: a positive integer no larger than the timer ceiling, else
-// none. The original's schema bounds the call value the same way (the host rejects one outside it before the
-// extension runs); this is its config loader's text for the same bound, since the original has no call-level message.
+// checkpointParam resolves `checkpointBeforeDeadlineMs`: an explicitly supplied positive integer no larger than the
+// timer ceiling is preserved, missing/null resolves to the built-in 3-minute handoff lead. The original's schema
+// bounds the call value the same way (the host rejects one outside it before the extension runs); this is its config
+// loader's text for the same bound, since the original has no call-level message.
 func checkpointParam(params map[string]any) (int, string) {
 	v, ok := params["checkpointBeforeDeadlineMs"]
 	if !ok || v == nil {
-		return 0, ""
+		return defaultCheckpointBeforeDeadlineMs, ""
 	}
 	n, isInteger := jsInteger(v)
 	if !isInteger || n <= 0 || n > maxTimerDelayMs {
@@ -127,13 +134,17 @@ func contextParam(params map[string]any) (string, string) {
 // `singleRunOutputBaseDir` is not ported; the root is the original's shape, `.../artifacts`, without its temp-scope
 // id). An output of "" (none, false or true without an agent default) resolves to no path.
 func singleOutputPath(output, runID, sessionDir string) string {
+	return singleOutputPathFor(parentSessionIDFor(), output, runID, sessionDir)
+}
+
+func singleOutputPathFor(parentSessionID, output, runID, sessionDir string) string {
 	if output == "" || output == "false" || output == "true" {
 		return ""
 	}
 	if filepath.IsAbs(output) {
 		return filepath.Clean(output)
 	}
-	return filepath.Join(singleOutputBase(runID, sessionDir), filepath.FromSlash(output))
+	return filepath.Join(singleOutputBaseFor(parentSessionID, runID, sessionDir), filepath.FromSlash(output))
 }
 
 // pathWithinDir reports whether path is dir or inside it. A pair it cannot relate (another volume, an unparsable
@@ -153,8 +164,12 @@ func pathWithinDir(path, dir string) bool {
 // that share a session directory (run-N repeats per registry; the original's sanitizeRunPathSegment keeps each id
 // one segment).
 func singleOutputBase(runID, sessionDir string) string {
+	return singleOutputBaseFor(parentSessionIDFor(), runID, sessionDir)
+}
+
+func singleOutputBaseFor(parentSessionID, runID, sessionDir string) string {
 	base := filepath.Join(artifactsDirFor(sessionDir), "outputs")
-	if sid := parentSessionIDFor(); sid != "" {
+	if sid := parentSessionID; sid != "" {
 		base = filepath.Join(base, sanitizeRunPathSegment(sid))
 	}
 	return filepath.Join(base, sanitizeRunPathSegment(runID))
@@ -519,8 +534,9 @@ func (r *runRecord) timeoutMessage() string {
 
 // stepRunning is whether one of the run's steps is running — the original's guard before it steers the checkpoint.
 func (r *runRecord) stepRunning() bool {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, s := range r.steps {
 		if s.state == stateRunning {
 			return true
@@ -557,7 +573,16 @@ func (r *runRecord) deadlineCheckpoint(timeout, lead time.Duration, stop <-chan 
 	if seconds < 0 {
 		seconds = 0
 	}
-	if r.runningChildSession() == "" {
+	sessionID := r.runningChildSession()
+	if sessionID == "" {
+		return
+	}
+	// The runtime stops the child's kcode-shell jobs itself before steering:
+	// the model must not spend the remaining lead time calling bg_list/bg_stop.
+	if rt := r.ownerRuntime(); rt != nil {
+		_ = rt.stopChildBackgroundTasks(sessionID)
+	}
+	if r.didTimeout() || !r.stepRunning() {
 		return
 	}
 	_, _ = steerMessage(r, checkpointMessage(seconds), "steer") // a run that cannot continue never queues one (steerMessage refuses)
@@ -574,9 +599,12 @@ func checkpointDelay(timeout, lead time.Duration) time.Duration {
 	return delay
 }
 
-// checkpointMessage is the original's deadline-checkpoint steer text.
+// checkpointMessage is the deadline-checkpoint steer text: the runtime has
+// already requested termination of the child's background tasks, so the child
+// is told to stop work, make no further tool calls, and hand off its state.
 func checkpointMessage(seconds int) string {
 	return fmt.Sprintf("Deadline checkpoint from the runner: this run is killed in about %d seconds. "+
-		"Finish the current tool call only, then stop and reply with a handoff: changed files, build/test state, "+
-		"remaining work, and commit/PR state. Do not start new work.", seconds)
+		"The runtime has stopped your background tasks. Stop work now and make NO further tool calls. "+
+		"Reply with a concise handoff containing: changed files, build/test state, remaining work, and commit/PR state.",
+		seconds)
 }

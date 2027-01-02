@@ -35,9 +35,20 @@ func updateAppendSystem(ctx sdk.Context, data map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	model := ctx.Model()
+	// Recompute from this session's actual active model, never the parent's: a forked
+	// or delegated child runs whoami in its own extension instance with its own state.
+	model := currentModel(ctx)
 	options["appendSystemPrompt"] = rewriteModelPolicy(current, cfg.tierFor(model), model)
 	return nil, nil
+}
+
+// currentModel is the resolved model identity whoami describes: the provider-qualified
+// model when the host knows the provider, else the bare model id.
+func currentModel(ctx sdk.Context) string {
+	if qualified := ctx.ModelQualified(); qualified != "" {
+		return qualified
+	}
+	return ctx.Model()
 }
 
 // policyHeader is the level-one header of the per-tier sections this
@@ -56,6 +67,16 @@ func rewriteModelPolicy(appendSystem, tier, model string) string {
 	out := make([]string, 0, len(lines)+4)
 	for i := 0; i < len(lines); i++ {
 		header := strings.TrimSpace(lines[i])
+		if header == identityHeader {
+			// A stale identity section (for example one inherited from the parent's
+			// already-rewritten prompt) is dropped; the actual model's is appended below.
+			end := i + 1
+			for end < len(lines) && !strings.HasPrefix(lines[end], "# ") {
+				end++
+			}
+			i = end - 1
+			continue
+		}
 		if header != policyHeader && !strings.HasPrefix(header, policyHeader+": ") {
 			out = append(out, lines[i])
 			continue

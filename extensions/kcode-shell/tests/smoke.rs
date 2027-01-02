@@ -151,8 +151,7 @@ fn user_home() -> Option<PathBuf> {
 /// would refuse.
 fn native_shell() -> Option<String> {
     kcode_shell::runner::shell::reset_shell_cache();
-    kcode_shell::runner::shell::set_configured_shell("");
-    kcode_shell::runner::shell::resolve().ok()
+    kcode_shell::runner::shell::resolve_for("").ok()
 }
 
 /// Run one script confined in the workspace, returning (exit, log body).

@@ -29,10 +29,12 @@
 package pwr
 
 import (
+	"sync"
 	"sync/atomic"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 
+	"github.com/xoviat/pig-kcode/link"
 	"github.com/xoviat/pig-kcode/pwr/internal/awake"
 	"github.com/xoviat/pig-kcode/pwr/internal/diag"
 )
@@ -57,8 +59,23 @@ func Register(ext *sdk.Extension) {
 	// alike, and it owns the status line both report through.
 	var reasons atomic.Pointer[awake.Reasons]
 	var watcher atomic.Pointer[taskWatch]
+	var linkMu sync.Mutex
+	var linkSess *link.Session
 
 	ext.OnSessionStart(func(ctx sdk.Context, _ map[string]any) (any, error) {
+		var sess *link.Session
+		if sid, err := ctx.SessionManager().GetSessionID(); err == nil && sid != "" {
+			if s, err := link.StartSession(sid); err == nil {
+				sess = s
+			}
+		}
+		linkMu.Lock()
+		old := linkSess
+		linkSess = sess
+		linkMu.Unlock()
+		if old != nil {
+			old.Stop()
+		}
 		reasons.Store(awake.NewReasons(engine, func(held bool) {
 			if held {
 				ctx.SetStatus(statusKey, statusIcon)
@@ -81,7 +98,7 @@ func Register(ext *sdk.Extension) {
 		// too old for the status events) leaves this watch inactive and
 		// the agent-run reason alone. Nothing else inspects installs or
 		// versions.
-		watcher.Store(startTaskWatch(ext, ctx, reasons.Load()))
+		watcher.Store(startTaskWatch(ext, ctx, reasons.Load(), sess))
 		return nil, nil
 	})
 
@@ -119,6 +136,13 @@ func Register(ext *sdk.Extension) {
 			r.Clear()
 		}
 		engine.Stop()
+		linkMu.Lock()
+		sess := linkSess
+		linkSess = nil
+		linkMu.Unlock()
+		if sess != nil {
+			sess.Stop()
+		}
 		ctx.ClearStatus(statusKey)
 		return nil, nil
 	})

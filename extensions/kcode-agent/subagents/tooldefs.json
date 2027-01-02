@@ -24,7 +24,7 @@
           "type": "boolean"
         },
         "checkpointBeforeDeadlineMs": {
-          "description": "Best-effort checkpoint steer this long before the run deadline.",
+          "description": "Best-effort deadline handoff lead in milliseconds; defaults to 180000 (3 minutes). At the checkpoint the runtime stops the child's background tasks and steers it to reply with a concise handoff and make no further tool calls; the hard deadline remains the fallback.",
           "maximum": 2147483647,
           "minimum": 1,
           "type": "integer"

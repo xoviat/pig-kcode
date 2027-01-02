@@ -17,7 +17,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -80,6 +79,8 @@ func fleetItems(runs []*runRecord) []fleetItem {
 
 // fleetInspector is the original's SubagentFleetComponent.
 type fleetInspector struct {
+	fleet   *fleetState
+	rt      *subagentRuntime
 	theme   func() fleetTheme
 	tone    func(level string) func(string) string // runningTone; nil falls back to accent
 	rows    func() int
@@ -100,11 +101,15 @@ type fleetInspector struct {
 	stopRefreshOne sync.Once
 }
 
-var fleetInspectorOpen atomic.Bool
-
 // newFleetInspector builds the component over the live registry and host.
-func newFleetInspector(ctx sdk.Context) *fleetInspector {
+func newFleetInspector(ctx sdk.Context, fleets ...*fleetState) *fleetInspector {
+	f := fleet
+	if len(fleets) > 0 && fleets[0] != nil {
+		f = fleets[0]
+	}
 	c := &fleetInspector{
+		fleet:            f,
+		rt:               f.runtime(),
 		theme:            func() fleetTheme { return ctx.UITheme() },
 		rows:             func() int { return ctx.Height() },
 		refresh:          fleetRefreshMs * time.Millisecond,
@@ -113,8 +118,22 @@ func newFleetInspector(ctx sdk.Context) *fleetInspector {
 			return ctx.UITheme().GetThinkingBorderColor(level)
 		},
 	}
-	c.items = fleetItems(fleet.snapshot())
+	c.items = fleetItems(c.fleetState().snapshot())
 	return c
+}
+
+func (c *fleetInspector) fleetState() *fleetState {
+	if c.fleet != nil {
+		return c.fleet
+	}
+	return fleet
+}
+
+func (c *fleetInspector) runtime() *subagentRuntime {
+	if c.rt != nil {
+		return c.rt
+	}
+	return c.fleetState().runtime()
 }
 
 // SetInvalidate is sdk.RemoteComponentInvalidator: the host's render request (tui.requestRender).
@@ -233,7 +252,7 @@ func (c *fleetInspector) HandleInput(data string) (sdk.RemoteComponentResult, er
 			break
 		}
 		item := c.items[c.selected]
-		out, err := handleInspectorAction("inspector.open", map[string]any{"id": item.runID, "index": item.step})
+		out, err := c.runtime().handleInspectorAction("inspector.open", map[string]any{"id": item.runID, "index": item.step})
 		if err != nil {
 			c.notice = err.Error()
 			break
@@ -275,7 +294,7 @@ func (c *fleetInspector) controlNotice(action string) string {
 		return ""
 	}
 	id := c.items[c.selected].runID
-	out, err := actions[action].run(sdk.Context{}, map[string]any{"id": id})
+	out, err := actions[action].runRuntime(c.runtime(), sdk.Context{}, map[string]any{"id": id})
 	if err != nil {
 		return err.Error()
 	}
@@ -296,7 +315,7 @@ func (c *fleetInspector) handleSteerDraft(data string) {
 		c.steerDraft = nil
 		if message != "" {
 			id := c.items[c.selected].runID
-			out, err := actions["steer"].run(sdk.Context{}, map[string]any{"id": id, "message": message})
+			out, err := actions["steer"].runRuntime(c.runtime(), sdk.Context{}, map[string]any{"id": id, "message": message})
 			if err != nil {
 				c.notice = err.Error()
 			} else if ok, isOK := out.(explicitOK); isOK {
@@ -317,7 +336,7 @@ func (c *fleetInspector) handleSteerDraft(data string) {
 
 func (c *fleetInspector) refreshSnapshotLocked() {
 	previous := c.selectedKey
-	c.items = fleetItems(fleet.snapshot())
+	c.items = fleetItems(c.fleetState().snapshot())
 	kept := -1
 	for i, it := range c.items {
 		if previous != "" && fleetItemKey(it) == previous {

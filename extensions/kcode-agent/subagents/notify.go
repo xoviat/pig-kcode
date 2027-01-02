@@ -114,28 +114,44 @@ type completionNotifier struct {
 	pending []completionNotice
 	timer   *time.Timer
 	firstAt time.Time
+	epoch   uint64
 }
 
-// completions is this session's notifier.
+// reset cancels held successes and installs send for the next notifier
+// generation: a previous session's debounced batch can never reach a
+// replacement session's sender.
+func (c *completionNotifier) reset(send func(content string, display bool) error) {
+	c.mu.Lock()
+	c.epoch++
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.pending = nil
+	c.firstAt = time.Time{}
+	c.send = send
+	c.mu.Unlock()
+}
+
+// completions is the default runtime's notifier (runtime.go owns per-instance notifiers).
 var completions completionNotifier
-
-// setCompletionSender binds the session's delivery (extension.go: the original's pi.sendMessage with triggerTurn) or
-// clears it when the session ends.
-func setCompletionSender(send func(content string, display bool) error) {
-	completions.mu.Lock()
-	defer completions.mu.Unlock()
-	completions.send = send
-}
 
 // deliver records one settled turn. A success waits briefly for siblings; anything else flushes held successes and
 // sends at once (the original: failures and attention signals never wait behind a batch).
 func (c *completionNotifier) deliver(n completionNotice) {
+	c.mu.Lock()
+	epoch := c.epoch
+	c.mu.Unlock()
 	if n.status != "completed" {
-		c.flush()
-		c.emit([]completionNotice{n})
+		c.flushEpoch(epoch)
+		c.emitFor(epoch, []completionNotice{n})
 		return
 	}
 	c.mu.Lock()
+	if c.epoch != epoch {
+		c.mu.Unlock()
+		return // the session was replaced or shut down while this notice was queued
+	}
 	if len(c.pending) == 0 {
 		c.firstAt = time.Now()
 	}
@@ -148,11 +164,11 @@ func (c *completionNotifier) deliver(n completionNotice) {
 		held := c.pending
 		c.pending = nil
 		c.mu.Unlock()
-		c.emit(held)
+		c.emitFor(epoch, held)
 		return
 	}
 	if c.timer == nil {
-		c.timer = time.AfterFunc(wait, func() { c.flush() })
+		c.timer = time.AfterFunc(wait, func() { c.flushEpoch(epoch) })
 	}
 	c.mu.Unlock()
 }
@@ -160,6 +176,17 @@ func (c *completionNotifier) deliver(n completionNotice) {
 // flush delivers any held successes at once (its batcher's flush).
 func (c *completionNotifier) flush() {
 	c.mu.Lock()
+	epoch := c.epoch
+	c.mu.Unlock()
+	c.flushEpoch(epoch)
+}
+
+func (c *completionNotifier) flushEpoch(epoch uint64) {
+	c.mu.Lock()
+	if c.epoch != epoch {
+		c.mu.Unlock()
+		return
+	}
 	held := c.pending
 	c.pending = nil
 	if c.timer != nil {
@@ -167,11 +194,18 @@ func (c *completionNotifier) flush() {
 		c.timer = nil
 	}
 	c.mu.Unlock()
-	c.emit(held)
+	c.emitFor(epoch, held)
 }
 
 // emit sends one message for the group.
 func (c *completionNotifier) emit(items []completionNotice) {
+	c.mu.Lock()
+	epoch := c.epoch
+	c.mu.Unlock()
+	c.emitFor(epoch, items)
+}
+
+func (c *completionNotifier) emitFor(epoch uint64, items []completionNotice) {
 	if len(items) == 0 {
 		return
 	}
@@ -184,6 +218,10 @@ func (c *completionNotifier) emit(items []completionNotice) {
 		}
 	}
 	c.mu.Lock()
+	if c.epoch != epoch {
+		c.mu.Unlock()
+		return // a replacement session owns the notifier now
+	}
 	send := c.send
 	c.mu.Unlock()
 	if send == nil {

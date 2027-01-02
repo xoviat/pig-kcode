@@ -20,7 +20,8 @@ var (
 	WithTempHome = withTempHome
 	// SingleOutputPath is the output file a run with `output` binds (runopts.go): an external test derives the
 	// path from the async receipt's run id the way the run itself does.
-	SingleOutputPath = singleOutputPath
+	SingleOutputPath    = singleOutputPath
+	SingleOutputPathFor = singleOutputPathFor
 	// SetChildSessionDir pins the directory a launch gives its child's session (the start hook derives it from the
 	// host's session, which the fake reports without one); fork_host_test.go needs it set before a forked launch.
 	// ChildSessionDirFor reads it back so a test can restore what it replaced.
@@ -47,9 +48,24 @@ func SetRunChild(t *testing.T, f func(done <-chan struct{}, req ChildRequest) (C
 
 // waitForRunsToSettle waits for the runs still in the registry to end, or for a second.
 func waitForRunsToSettle() {
-	deadline := time.Now().Add(time.Second)
-	for len(fleet.active()) > 0 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(fleet.active()) > 0 || anyRuntimeActive() || anyRuntimeHasChildren() || defaultRuntime.hasChildren() {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		// A settle persists its sidecar after publishing the completed state; wait
+		// for in-flight writers so a test's TempDir cleanup cannot race a write.
+		fleet.persistMu.Lock()
+		fleet.persistMu.Unlock()
+		runtimeRegistry.Range(func(key, _ any) bool {
+			if rt, ok := key.(*subagentRuntime); ok && rt.fleet != nil {
+				rt.fleet.persistMu.Lock()
+				rt.fleet.persistMu.Unlock()
+			}
+			return true
+		})
+		return
 	}
 }
 
@@ -86,3 +102,11 @@ var (
 	ParentSessionIDForTest    = parentSessionIDFor
 	SetParentSessionIDForTest = setParentSessionID
 )
+
+// RuntimeCountForTest reports how many extension runtimes remain registered;
+// shutdown removes its runtime so hosted tests can assert cleanup.
+func RuntimeCountForTest() int {
+	n := 0
+	runtimeRegistry.Range(func(any, any) bool { n++; return true })
+	return n
+}

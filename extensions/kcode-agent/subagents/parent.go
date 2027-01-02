@@ -6,23 +6,5 @@ package pi_subagents
 // the child: its system socket, its approval relay, its workspace policy. Nested children re-declare at every level:
 // the marker names the immediate parent's session, and childEnv drops an inherited value.
 
-import "sync"
-
-// parentSession is this session's id (sdk.Context.SessionManager().GetSessionID()), captured at session start.
-var parentSession sync.Map // key "id" -> string
-
-func setParentSessionID(id string) {
-	if id == "" {
-		parentSession.Delete("id")
-		return
-	}
-	parentSession.Store("id", id)
-}
-
-func parentSessionIDFor() string {
-	if v, ok := parentSession.Load("id"); ok {
-		s, _ := v.(string)
-		return s
-	}
-	return ""
-}
+// The session-instance state lives in subagentRuntime (runtime.go); the package-level
+// setParentSessionID/parentSessionIDFor wrappers address the default test runtime.

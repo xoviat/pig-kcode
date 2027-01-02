@@ -17,55 +17,56 @@ import (
 )
 
 // forkParentSession creates the branched session for one `context: "fork"` launch and returns the branch's session
-// id, which pins the child instead of a fresh id. childDir is the run's session directory (childSessionDirFor).
-func forkParentSession(ctx sdk.Context, childDir string) (string, error) {
+// id and file, which the child session opens instead of a fresh session. childDir is the run's session directory
+// (childSessionDirFor).
+func forkParentSession(ctx sdk.Context, childDir string) (string, string, error) {
 	file, err := ctx.GetSessionFile()
 	if err != nil || file == nil || *file == "" {
-		return "", errors.New("Forked subagent context requires a persisted parent session.")
+		return "", "", errors.New("Forked subagent context requires a persisted parent session.")
 	}
 	if childDir == "" {
 		// the port pins a child's session only where the parent's own session gave it a directory; without one there
 		// is nowhere for a branch to live that the child would continue
-		return "", errors.New("Forked subagent context requires a persisted parent session.")
+		return "", "", errors.New("Forked subagent context requires a persisted parent session.")
 	}
 	// the wrapped region: everything below the two precondition checks is the original's resolveFork
 	wrap := func(cause error) error {
 		return fmt.Errorf("Failed to create forked subagent session: %s", cause.Error())
 	}
 	if _, statErr := os.Stat(*file); statErr != nil {
-		return "", wrap(fmt.Errorf("Parent session file does not exist: %s. Pi has not persisted enough history to fork yet.", *file))
+		return "", "", wrap(fmt.Errorf("Parent session file does not exist: %s. Pi has not persisted enough history to fork yet.", *file))
 	}
 	opened, err := sdk.SessionManagerOpen(ctx, *file, &childDir, nil)
 	if err != nil {
-		return "", wrap(err)
+		return "", "", wrap(err)
 	}
 	leaf, err := opened.GetLeafID()
 	if err != nil {
-		return "", wrap(err)
+		return "", "", wrap(err)
 	}
 	if leaf == nil || *leaf == "" {
-		return "", errors.New("Forked subagent context requires a current leaf to fork from.")
+		return "", "", errors.New("Forked subagent context requires a current leaf to fork from.")
 	}
 	branch, err := opened.CreateBranchedSession(*leaf)
 	if err != nil {
-		return "", wrap(err)
+		return "", "", wrap(err)
 	}
 	if branch == nil || *branch == "" {
-		return "", wrap(errors.New("Session manager did not return a forked session file."))
+		return "", "", wrap(errors.New("Session manager did not return a forked session file."))
 	}
 	if _, statErr := os.Stat(*branch); statErr != nil {
 		// the manager kept the branch in memory: rebuild the file from its header and entries, as the original's
 		// fallback write does
 		header, err := opened.GetHeader()
 		if err != nil {
-			return "", wrap(err)
+			return "", "", wrap(err)
 		}
 		entries, err := opened.GetEntries()
 		if err != nil {
-			return "", wrap(err)
+			return "", "", wrap(err)
 		}
 		if header == nil {
-			return "", wrap(errors.New("Session manager returned a forked session file that does not exist and cannot be persisted by fallback: " + *branch))
+			return "", "", wrap(errors.New("Session manager returned a forked session file that does not exist and cannot be persisted by fallback: " + *branch))
 		}
 		sanitizeUnsafeThinkingBlocks(entries)
 		var b strings.Builder
@@ -74,24 +75,24 @@ func forkParentSession(ctx sdk.Context, childDir string) (string, error) {
 			writeLine(&b, e)
 		}
 		if err := os.MkdirAll(childDir, 0o755); err != nil {
-			return "", wrap(err)
+			return "", "", wrap(err)
 		}
 		if err := os.WriteFile(*branch, []byte(b.String()), 0o644); err != nil {
-			return "", wrap(err)
+			return "", "", wrap(err)
 		}
 	} else if err := rewriteForkSanitized(*branch); err != nil {
-		return "", wrap(err)
+		return "", "", wrap(err)
 	}
 	id, err := opened.GetSessionID()
 	if err != nil || id == "" {
 		// the branch's id is the file's own: <prefix>_<id>.jsonl in the run's session directory
 		base := strings.TrimSuffix(*branch, ".jsonl")
 		if i := strings.LastIndex(base, "_"); i >= 0 && i+1 < len(base) {
-			return base[i+1:], nil
+			return base[i+1:], *branch, nil
 		}
-		return "", wrap(errors.New("Session manager did not return a forked session file."))
+		return "", "", wrap(errors.New("Session manager did not return a forked session file."))
 	}
-	return id, nil
+	return id, *branch, nil
 }
 
 // rewriteForkSanitized drops the thinking blocks a branch may not carry from the written file (the original reads the

@@ -1,6 +1,9 @@
 package pi_subagents
 
-// A child runs as `pig --mode rpc`, driven by PiG's rpcclient (coding/rpcclient): the prompt, the steer and the abort
+// Legacy/test RPC runner: new subagent runs use the SDK child-session backend
+// (sdkrun.go), while these helpers remain for the legacy RPC compatibility tests
+// and the old child environment. The old child ran as `pig --mode rpc`, driven
+// by PiG's rpcclient (coding/rpcclient): the prompt, the steer and the abort
 // are RPC commands on the child's stdin/stdout. RPC mode's stdout is the protocol, so the answer is not what the child
 // prints — it is the run's last assistant message, read from the events the run emits, with the stop reason that
 // decides between an answer, a failed run and a truncated one: the same three cases print mode's writePrintModeResult

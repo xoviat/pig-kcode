@@ -56,6 +56,8 @@ type HostOptions struct {
 	// text_delta events ending in a done or error event). The host sends `started`, the events, and
 	// then the call result, in the order the SDK requires.
 	ModelStream func(model, request map[string]any) []map[string]any
+	// State merges extra members into the ready state snapshot (for example settings, model and session).
+	State map[string]any
 }
 
 // ModelText is a model stream that answers text and stops normally.
@@ -166,7 +168,11 @@ func StartHost(t *testing.T, ext *sdk.Extension, opts HostOptions) *Host {
 		h.cmds[c.Name] = true
 	}
 	h.resolvers = first.Register.ToolRenderers
-	state, _ := json.Marshal(map[string]any{"hasUI": hasUI})
+	stateMap := map[string]any{"hasUI": hasUI}
+	for k, v := range opts.State {
+		stateMap[k] = v
+	}
+	state, _ := json.Marshal(stateMap)
 	h.write(map[string]any{"type": "ready", "ready": map[string]any{
 		"session_name": "", "cwd": opts.Cwd, "mode": opts.Mode, "width": 80, "state": json.RawMessage(state),
 	}})

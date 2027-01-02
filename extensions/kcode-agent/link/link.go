@@ -104,6 +104,9 @@ type parentLink struct {
 	requests   map[*linkConn]struct{} // independent child→parent request connections
 	shell      *linkConn              // the kcode-shell peer (role "shell")
 	policySubs map[string]*linkConn   // child agents subscribed to parent policy pushes, by child session id
+	// owner is the session endpoint that started this listener (nil for a bare
+	// listenParentLink in tests); events and operations route only through it.
+	owner *Session
 }
 
 // listenParentLink starts the session's link at the agreed path.
@@ -263,14 +266,14 @@ func (l *parentLink) serve(c *linkConn) {
 		if event, _ := msg["event"].(map[string]any); event != nil {
 			channel, _ := event["channel"].(string)
 			if channel != "" {
-				dispatch(channel, event["data"])
+				l.dispatchEvent(channel, event["data"])
 				continue
 			}
 		}
 		op, _ := msg["op"].(string)
 		id, hasID := msg["id"].(float64)
 		if op != "" && hasID {
-			data, err := dispatchOperation(c.session, op, msg)
+			data, err := l.dispatchOperation(c.session, op, msg)
 			reply := map[string]any{"id": id, "ok": err == nil}
 			if err != nil {
 				reply["error"] = err.Error()
@@ -334,8 +337,28 @@ func (l *parentLink) forget(c *linkConn) {
 	l.mu.Unlock()
 	_ = c.conn.Close()
 	if shellDisconnected {
-		dispatch(ShellDisconnectedChannel, map[string]any{"session": c.session})
+		l.dispatchEvent(ShellDisconnectedChannel, map[string]any{"session": c.session})
 	}
+}
+
+func (l *parentLink) ownerSession() *Session {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.owner
+}
+
+func (l *parentLink) dispatchEvent(channel string, data any) {
+	if owner := l.ownerSession(); owner != nil {
+		owner.dispatchEvent(channel, data)
+	}
+}
+
+func (l *parentLink) dispatchOperation(childSession, op string, request map[string]any) (any, error) {
+	owner := l.ownerSession()
+	if owner == nil {
+		return nil, fmt.Errorf("unknown link operation %q", op)
+	}
+	return owner.dispatchOperation(childSession, op, request)
 }
 
 // op sends one operation to the named child and waits for its reply: the reply's `data` (nil when the operation
@@ -470,7 +493,19 @@ func ServeAsChild(parentSession, ownSession string, apply func(op string, reques
 // that connection retain a single reply reader. Permission forwarding uses
 // this path recursively until the session with the UI answers.
 func RequestParent(parentSession, ownSession, op string, request map[string]any, timeout time.Duration) (any, error) {
-	path, err := Path(parentSession)
+	return requestAt(parentSession, ownSession, op, request, timeout)
+}
+
+// RequestChild sends one parent→child operation on a dedicated request
+// connection to the child's own session link. Keeping it off the parent's
+// shared child operation connection means a slow operation on that connection
+// cannot delay a bounded checkpoint control call.
+func RequestChild(childSession, parentSession, op string, request map[string]any, timeout time.Duration) (any, error) {
+	return requestAt(childSession, parentSession, op, request, timeout)
+}
+
+func requestAt(targetSession, callerSession, op string, request map[string]any, timeout time.Duration) (any, error) {
+	path, err := Path(targetSession)
 	if err != nil {
 		return nil, err
 	}
@@ -482,10 +517,13 @@ func RequestParent(parentSession, ownSession, op string, request map[string]any,
 		return nil, err
 	}
 	defer conn.Close()
+	if timeout <= 0 {
+		timeout = linkAckTimeout
+	}
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
-	hello, _ := json.Marshal(map[string]any{"hello": map[string]any{"session": ownSession, "role": "request"}})
+	hello, _ := json.Marshal(map[string]any{"hello": map[string]any{"session": callerSession, "role": "request"}})
 	if _, err := conn.Write(append(hello, '\n')); err != nil {
 		return nil, err
 	}
@@ -548,6 +586,20 @@ func (s *PolicySubscription) Close() {
 // the local link.On registry (channel parentPolicyUpdateChannel). The returned
 // subscription stays open until Close or the parent/connection ends.
 func SubscribeParentPolicy(parentSession, ownSession string) (*PolicySubscription, error) {
+	legacyMu.Lock()
+	local := legacyCurrent
+	legacyMu.Unlock()
+	if local != nil {
+		return local.SubscribeParentPolicy(parentSession, ownSession)
+	}
+	return subscribeParentPolicy(parentSession, ownSession, legacyPending.dispatchEvent)
+}
+
+func (s *Session) SubscribeParentPolicy(parentSession, ownSession string) (*PolicySubscription, error) {
+	return subscribeParentPolicy(parentSession, ownSession, s.dispatchEvent)
+}
+
+func subscribeParentPolicy(parentSession, ownSession string, dispatchFn func(string, any)) (*PolicySubscription, error) {
 	path, err := Path(parentSession)
 	if err != nil {
 		return nil, err
@@ -600,7 +652,7 @@ func SubscribeParentPolicy(parentSession, ownSession string) (*PolicySubscriptio
 				signalReady(nil)
 				continue
 			}
-			dispatch(frame.Event.Channel, frame.Event.Data)
+			dispatchFn(frame.Event.Channel, frame.Event.Data)
 		}
 	}()
 	select {
@@ -624,38 +676,184 @@ type operationSub struct {
 	fn OperationHandler
 }
 
+// sub is one subscription: an id, so an unsubscribe removes its own registration exactly even after others came
+// and went, and the handler itself.
+type sub struct {
+	id uint64
+	fn func(any)
+}
+
+// Session is one logical session's link endpoint: its listener, its local event
+// subscriptions and its operation handlers. Permissions and subagents of the
+// same logical session share one Session through reference-counted
+// StartSession/Stop; different sessions own independent endpoints and never see
+// each other's events or operations.
+type Session struct {
+	id   string
+	mu   sync.Mutex
+	link *parentLink
+	// refs is guarded by sessionsMu.
+	refs   int
+	closed bool
+
+	subMu     sync.Mutex
+	subs      map[string][]sub
+	nextSubID uint64
+
+	opMu     sync.Mutex
+	ops      map[string][]operationSub
+	nextOpID uint64
+}
+
 var (
-	opMu       sync.Mutex
-	operations = map[string][]operationSub{}
-	nextOpID   uint64
+	sessionsMu sync.Mutex
+	sessions   = map[string]*Session{}
 )
 
-// OnOperation registers a server-side operation and returns an idempotent
-// unsubscribe function. Multiple handlers for one name run in registration
-// order until one succeeds; normally each operation has exactly one owner.
-func OnOperation(op string, fn OperationHandler) func() {
-	opMu.Lock()
-	nextOpID++
-	id := nextOpID
-	operations[op] = append(operations[op], operationSub{id: id, fn: fn})
-	opMu.Unlock()
+// StartSession opens (or joins) the link endpoint for one logical session and
+// takes one reference. The same session id returns the running endpoint without
+// touching other sessions; a different session id listens on its own socket.
+func StartSession(sessionID string) (*Session, error) {
+	sessionsMu.Lock()
+	if existing := sessions[sessionID]; existing != nil && sessionID != "" {
+		existing.refs++
+		sessionsMu.Unlock()
+		return existing, nil
+	}
+	l, err := listenParentLink(sessionID)
+	if err != nil {
+		sessionsMu.Unlock()
+		return nil, err
+	}
+	s := &Session{
+		id: sessionID, link: l, refs: 1,
+		subs: map[string][]sub{}, ops: map[string][]operationSub{},
+	}
+	l.mu.Lock()
+	l.owner = s
+	l.mu.Unlock()
+	sessions[sessionID] = s
+	sessionsMu.Unlock()
+	return s, nil
+}
+
+// ID is the logical session id this endpoint serves.
+func (s *Session) ID() string { return s.id }
+
+// Stop releases one reference; the listener and its handlers close when the
+// last part of the logical session releases it. Safe to call more than once.
+func (s *Session) Stop() {
+	if s == nil {
+		return
+	}
+	sessionsMu.Lock()
+	if sessions[s.id] != s {
+		sessionsMu.Unlock()
+		return
+	}
+	s.refs--
+	last := s.refs <= 0
+	if last {
+		delete(sessions, s.id)
+	}
+	sessionsMu.Unlock()
+	if last {
+		s.close()
+	}
+}
+
+func (s *Session) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	l := s.link
+	s.link = nil
+	s.mu.Unlock()
+	s.subMu.Lock()
+	s.subs = map[string][]sub{}
+	s.subMu.Unlock()
+	s.opMu.Lock()
+	s.ops = map[string][]operationSub{}
+	s.opMu.Unlock()
+	if l != nil {
+		l.close()
+	}
+}
+
+func (s *Session) linkRef() *parentLink {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.link
+}
+
+// On subscribes a local handler to this session's events on channel.
+func (s *Session) On(channel string, fn func(data any)) func() {
+	if s == nil {
+		return func() {}
+	}
+	s.subMu.Lock()
+	s.nextSubID++
+	id := s.nextSubID
+	s.subs[channel] = append(s.subs[channel], sub{id: id, fn: fn})
+	s.subMu.Unlock()
 	return func() {
-		opMu.Lock()
-		defer opMu.Unlock()
-		list := operations[op]
+		s.subMu.Lock()
+		defer s.subMu.Unlock()
+		list := s.subs[channel]
 		for i, held := range list {
 			if held.id == id {
-				operations[op] = append(list[:i], list[i+1:]...)
+				s.subs[channel] = append(list[:i], list[i+1:]...)
 				return
 			}
 		}
 	}
 }
 
-func dispatchOperation(childSession, op string, request map[string]any) (any, error) {
-	opMu.Lock()
-	list := append([]operationSub(nil), operations[op]...)
-	opMu.Unlock()
+func (s *Session) dispatchEvent(channel string, data any) {
+	s.subMu.Lock()
+	list := append([]sub{}, s.subs[channel]...)
+	s.subMu.Unlock()
+	for _, held := range list {
+		held.fn(data)
+	}
+}
+
+// OnOperation registers a server-side operation on this session.
+func (s *Session) OnOperation(op string, fn OperationHandler) func() {
+	if s == nil {
+		return func() {}
+	}
+	s.opMu.Lock()
+	s.nextOpID++
+	id := s.nextOpID
+	s.ops[op] = append(s.ops[op], operationSub{id: id, fn: fn})
+	s.opMu.Unlock()
+	return func() {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		list := s.ops[op]
+		for i, held := range list {
+			if held.id == id {
+				s.ops[op] = append(list[:i], list[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) dispatchOperation(childSession, op string, request map[string]any) (any, error) {
+	s.opMu.Lock()
+	list := append([]operationSub(nil), s.ops[op]...)
+	s.opMu.Unlock()
 	if len(list) == 0 {
 		return nil, fmt.Errorf("unknown link operation %q", op)
 	}
@@ -670,106 +868,10 @@ func dispatchOperation(childSession, op string, request map[string]any) (any, er
 	return nil, last
 }
 
-// server is this process's link: one per session, started at session start by whichever extension gets there first
-// (the subagents part and the permission model both call Start with the same session id) and stopped once at
-// session shutdown. sessionLinkErr is why it is down, kept so the first caller that needs it says why instead of
-// pretending the peer was merely busy.
-var (
-	serverMu       sync.Mutex
-	server         *parentLink
-	serverID       string
-	sessionLinkErr error
-)
-
-// Start opens this session's link server at the agreed path. Idempotent for the same session id — the second
-// caller gets the running server — and a different id replaces it. The listen error is recorded for SendToChild
-// and returned, so a caller that cares can log it and one that does not simply ignores it.
-func Start(sessionID string) error {
-	serverMu.Lock()
-	defer serverMu.Unlock()
-	if server != nil && serverID == sessionID {
-		return nil
-	}
-	l, err := listenParentLink(sessionID)
-	old := server
-	server, serverID, sessionLinkErr = l, sessionID, err
-	if old != nil {
-		old.close()
-	}
-	return err
-}
-
-// Stop closes the server and every connection on it (the shell's and the children's). Idempotent: a second stop,
-// or one with nothing running, does nothing.
-func Stop() {
-	serverMu.Lock()
-	l := server
-	server, serverID, sessionLinkErr = nil, "", nil
-	serverMu.Unlock()
-	if l != nil {
-		l.close()
-	}
-}
-
-// On subscribes a local handler to the events that arrive on channel (the shell's pushes). It never fails: the
-// registry is in-process, so a subscription either lands or the process is already gone. The returned func
-// unsubscribes this exact registration; calling it twice is harmless.
-func On(channel string, fn func(data any)) func() {
-	subMu.Lock()
-	nextSubID++
-	id := nextSubID
-	subs[channel] = append(subs[channel], sub{id: id, fn: fn})
-	subMu.Unlock()
-	return func() {
-		subMu.Lock()
-		defer subMu.Unlock()
-		list := subs[channel]
-		for i, held := range list {
-			if held.id == id {
-				subs[channel] = append(list[:i], list[i+1:]...)
-				return
-			}
-		}
-	}
-}
-
-// sub is one subscription: an id, so an unsubscribe removes its own registration exactly even after others came
-// and went, and the handler itself.
-type sub struct {
-	id uint64
-	fn func(any)
-}
-
-var (
-	subMu     sync.Mutex
-	subs      = map[string][]sub{}
-	nextSubID uint64
-)
-
-// dispatch runs every handler bound to channel, in registration order. Handlers are this Package's own and run on
-// the shell connection's read goroutine — one at a time, so a dialog opened for an ask holds the next event for as
-// long as the dialog is open (the socket buffers it).
-func dispatch(channel string, data any) {
-	subMu.Lock()
-	list := append([]sub{}, subs[channel]...)
-	subMu.Unlock()
-	for _, held := range list {
-		held.fn(data)
-	}
-}
-
-// Emit pushes one event to the shell peer. It fails when the server is not listening or the shell is not connected
-// — the shell publishes its snapshots when it connects, and an ask fails
-// closed rather than being replayed onto a second connection.
-func Emit(channel string, data any) error {
-	serverMu.Lock()
-	l := server
-	err := sessionLinkErr
-	serverMu.Unlock()
+// Emit pushes one event to this session's shell peer.
+func (s *Session) Emit(channel string, data any) error {
+	l := s.linkRef()
 	if l == nil {
-		if err != nil {
-			return fmt.Errorf("the link is down: %w", err)
-		}
 		return errors.New("the link is not listening")
 	}
 	l.mu.Lock()
@@ -790,18 +892,11 @@ func Emit(channel string, data any) error {
 	return writeErr
 }
 
-// BroadcastToChildSubscribers pushes one event frame to every child agent
-// currently subscribed with role "policy" on this session's link. It is
-// event-driven: callers invoke it only when the policy actually changes. A
-// failed write forgets that subscriber; other subscribers still receive it.
-func BroadcastToChildSubscribers(channel string, data any) error {
-	serverMu.Lock()
-	l, linkErr := server, sessionLinkErr
-	serverMu.Unlock()
+// BroadcastToChildSubscribers pushes one event to every policy subscriber of
+// this session.
+func (s *Session) BroadcastToChildSubscribers(channel string, data any) error {
+	l := s.linkRef()
 	if l == nil {
-		if linkErr != nil {
-			return fmt.Errorf("the link is down: %w", linkErr)
-		}
 		return errors.New("the link is not listening")
 	}
 	line, err := json.Marshal(map[string]any{"event": map[string]any{"channel": channel, "data": data}})
@@ -831,22 +926,14 @@ func BroadcastToChildSubscribers(channel string, data any) error {
 	return firstErr
 }
 
-// SendToChild runs one operation on a child's link and returns the reply's data (nil when the operation answers with
-// none).
-func SendToChild(session string, request map[string]any) (any, error) {
-	return SendToChildWithTimeout(session, request, linkAckTimeout)
+// SendToChild runs one operation on a child's link over this session.
+func (s *Session) SendToChild(session string, request map[string]any) (any, error) {
+	return s.SendToChildWithTimeout(session, request, linkAckTimeout)
 }
 
-// SendToChildWithTimeout is SendToChild with an operation-specific deadline.
-// Long waits still have one request and one reply; the deadline is not a poll.
-func SendToChildWithTimeout(session string, request map[string]any, timeout time.Duration) (any, error) {
-	serverMu.Lock()
-	l, linkErr := server, sessionLinkErr
-	serverMu.Unlock()
+func (s *Session) SendToChildWithTimeout(session string, request map[string]any, timeout time.Duration) (any, error) {
+	l := s.linkRef()
 	if l == nil {
-		if linkErr != nil {
-			return nil, fmt.Errorf("this session has no parent link: %w", linkErr)
-		}
 		return nil, errors.New("this session has no parent link")
 	}
 	if session == "" {
@@ -856,11 +943,185 @@ func SendToChildWithTimeout(session string, request map[string]any, timeout time
 }
 
 // CancelChild wakes a pending operation by closing its child connection.
-func CancelChild(session string) {
-	serverMu.Lock()
-	l := server
-	serverMu.Unlock()
-	if l != nil {
+func (s *Session) CancelChild(session string) {
+	if l := s.linkRef(); l != nil {
 		l.cancelChild(session)
+	}
+}
+
+// Legacy package-level API (single-session callers and tests): Start/Stop track
+// one reference per call and route package-level Emit/On/OnOperation through the
+// most recently started session. Production parts hold *Session endpoints.
+var (
+	legacyMu      sync.Mutex
+	legacyOrder   []*Session
+	legacyCurrent *Session
+	legacyErr     error
+	legacyPending = &Session{subs: map[string][]sub{}, ops: map[string][]operationSub{}}
+)
+
+func (s *Session) migrateTo(dst *Session) {
+	s.subMu.Lock()
+	subMap := s.subs
+	s.subs = map[string][]sub{}
+	s.subMu.Unlock()
+	if len(subMap) > 0 {
+		dst.subMu.Lock()
+		for ch, list := range subMap {
+			dst.subs[ch] = append(dst.subs[ch], list...)
+		}
+		dst.subMu.Unlock()
+	}
+	s.opMu.Lock()
+	opMap := s.ops
+	s.ops = map[string][]operationSub{}
+	s.opMu.Unlock()
+	if len(opMap) > 0 {
+		dst.opMu.Lock()
+		for op, list := range opMap {
+			dst.ops[op] = append(dst.ops[op], list...)
+		}
+		dst.opMu.Unlock()
+	}
+}
+
+// Start opens this session's link server at the agreed path. Repeated starts
+// for the same session share one endpoint (reference-counted); a different
+// session starts its own listener and leaves the earlier one running.
+func Start(sessionID string) error {
+	s, err := StartSession(sessionID)
+	legacyMu.Lock()
+	legacyErr = err
+	if err == nil {
+		// StartSession returned the one reference this legacy Start owns;
+		// Stop releases exactly that reference under sessionsMu.
+		legacyOrder = append(legacyOrder, s)
+		legacyCurrent = s
+		legacyMu.Unlock()
+		legacyPending.migrateTo(s)
+		return nil
+	}
+	legacyMu.Unlock()
+	return err
+}
+
+// Stop releases one legacy Start reference (the most recent session started via
+// the legacy API), closing its listener when no reference remains.
+func Stop() {
+	legacyMu.Lock()
+	var s *Session
+	if n := len(legacyOrder); n > 0 {
+		s = legacyOrder[n-1]
+		legacyOrder = legacyOrder[:n-1]
+	}
+	if n := len(legacyOrder); n > 0 {
+		legacyCurrent = legacyOrder[n-1]
+	} else {
+		legacyCurrent = nil
+	}
+	legacyErr = nil
+	legacyMu.Unlock()
+	if s != nil {
+		s.Stop()
+	}
+}
+
+// StopSession releases one reference held by sessionID.
+func StopSession(sessionID string) {
+	sessionsMu.Lock()
+	s := sessions[sessionID]
+	sessionsMu.Unlock()
+	if s != nil {
+		s.Stop()
+	}
+}
+
+func legacySession() *Session {
+	legacyMu.Lock()
+	defer legacyMu.Unlock()
+	if legacyCurrent != nil {
+		return legacyCurrent
+	}
+	return legacyPending
+}
+
+// On subscribes a local handler to the events that arrive on channel.
+func On(channel string, fn func(data any)) func() {
+	legacyMu.Lock()
+	s := legacyCurrent
+	legacyMu.Unlock()
+	if s == nil {
+		s = legacyPending
+	}
+	return s.On(channel, fn)
+}
+
+// OnOperation registers a server-side operation.
+func OnOperation(op string, fn OperationHandler) func() {
+	legacyMu.Lock()
+	s := legacyCurrent
+	legacyMu.Unlock()
+	if s == nil {
+		s = legacyPending
+	}
+	return s.OnOperation(op, fn)
+}
+
+// Emit pushes one event to the current legacy session's shell peer.
+func Emit(channel string, data any) error {
+	legacyMu.Lock()
+	s, linkErr := legacyCurrent, legacyErr
+	legacyMu.Unlock()
+	if s == nil {
+		if linkErr != nil {
+			return fmt.Errorf("the link is down: %w", linkErr)
+		}
+		return errors.New("the link is not listening")
+	}
+	return s.Emit(channel, data)
+}
+
+// BroadcastToChildSubscribers pushes one event to the current legacy session's
+// policy subscribers.
+func BroadcastToChildSubscribers(channel string, data any) error {
+	legacyMu.Lock()
+	s, linkErr := legacyCurrent, legacyErr
+	legacyMu.Unlock()
+	if s == nil {
+		if linkErr != nil {
+			return fmt.Errorf("the link is down: %w", linkErr)
+		}
+		return errors.New("the link is not listening")
+	}
+	return s.BroadcastToChildSubscribers(channel, data)
+}
+
+// SendToChild runs one operation on a child's link over the current legacy
+// session.
+func SendToChild(session string, request map[string]any) (any, error) {
+	return SendToChildWithTimeout(session, request, linkAckTimeout)
+}
+
+// SendToChildWithTimeout is SendToChild with an operation-specific deadline.
+func SendToChildWithTimeout(session string, request map[string]any, timeout time.Duration) (any, error) {
+	legacyMu.Lock()
+	s, linkErr := legacyCurrent, legacyErr
+	legacyMu.Unlock()
+	if s == nil {
+		if linkErr != nil {
+			return nil, fmt.Errorf("this session has no parent link: %w", linkErr)
+		}
+		return nil, errors.New("this session has no parent link")
+	}
+	return s.SendToChildWithTimeout(session, request, timeout)
+}
+
+// CancelChild wakes a pending operation on the current legacy session.
+func CancelChild(session string) {
+	legacyMu.Lock()
+	s := legacyCurrent
+	legacyMu.Unlock()
+	if s != nil {
+		s.CancelChild(session)
 	}
 }

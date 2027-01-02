@@ -21,7 +21,12 @@ import (
 )
 
 // sidecarVersion is the file's format version: a reader refuses a file written by a later format than it knows.
-const sidecarVersion = 1
+// Version 2 persists the backend-neutral launchSpec. Version 1 files (raw RPC argv) are still readable for the
+// fleet views, but a v1 run is never silently resumed as an SDK child: `resume` refuses it explicitly.
+const (
+	sidecarVersion       = 2
+	legacySidecarVersion = 1
+)
 
 // sidecarPath is a session's sidecar in its session directory; "" when either half is missing — an in-memory session
 // has no file to sit beside, so it persists nothing.
@@ -43,25 +48,28 @@ type sidecarFile struct {
 // sidecarRun is one run's persisted record: the fields the fleet views and the control actions read, without the
 // control channel (a restored run is not live) and without the environment.
 type sidecarRun struct {
-	ID          string        `json:"id"`
-	Mode        string        `json:"mode"`
-	Name        string        `json:"name"`
-	Task        string        `json:"task"`
-	Cwd         string        `json:"cwd"`
-	StartedAt   *time.Time    `json:"startedAt,omitempty"`
-	EndedAt     *time.Time    `json:"endedAt,omitempty"`
-	ResumedFrom string        `json:"resumedFrom,omitempty"`
-	TurnNotice  string        `json:"turnNotice,omitempty"`
-	OutputPath  string        `json:"outputPath,omitempty"`
-	AnswerMode  string        `json:"answerMode,omitempty"`
-	SessionDir  string        `json:"sessionDir,omitempty"`
-	SessionID   string        `json:"sessionId,omitempty"`
-	Child       sidecarChild  `json:"child"`
-	Steps       []sidecarStep `json:"steps"`
+	ID          string     `json:"id"`
+	Mode        string     `json:"mode"`
+	Name        string     `json:"name"`
+	Task        string     `json:"task"`
+	Cwd         string     `json:"cwd"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	EndedAt     *time.Time `json:"endedAt,omitempty"`
+	ResumedFrom string     `json:"resumedFrom,omitempty"`
+	TurnNotice  string     `json:"turnNotice,omitempty"`
+	OutputPath  string     `json:"outputPath,omitempty"`
+	AnswerMode  string     `json:"answerMode,omitempty"`
+	SessionDir  string     `json:"sessionDir,omitempty"`
+	SessionID   string     `json:"sessionId,omitempty"`
+	SessionFile string     `json:"sessionFile,omitempty"`
+	// Launch is the backend-neutral launch specification (sidecar v2).
+	Launch *launchSpec `json:"launch,omitempty"`
+	// Child is only read from a legacy v1 sidecar; v2 never writes an argv.
+	Child *sidecarChild `json:"child,omitempty"`
+	Steps []sidecarStep `json:"steps"`
 }
 
-// sidecarChild is the child's request (run.go's childRequest) without OnOutput, OnSession (rebound by the next step)
-// and Env (never written; rebuilt by the restore).
+// sidecarChild is a legacy v1 child request: the old RPC program and argv. Kept for reading v1 files only.
 type sidecarChild struct {
 	Bin   string   `json:"bin,omitempty"`
 	Args  []string `json:"args,omitempty"`
@@ -146,6 +154,9 @@ func (f *fleetState) sidecarLocked(liveToPaused bool, now time.Time) sidecarFile
 		Runs:    make([]sidecarRun, 0, len(f.runs)),
 	}
 	for _, r := range f.runs {
+		r.ctrlMu.Lock()
+		outputPath, answerMode := r.outputPath, r.answerMode
+		r.ctrlMu.Unlock()
 		sr := sidecarRun{
 			ID:          r.id,
 			Mode:        r.mode,
@@ -156,17 +167,23 @@ func (f *fleetState) sidecarLocked(liveToPaused bool, now time.Time) sidecarFile
 			EndedAt:     timePtr(r.endedAt),
 			ResumedFrom: r.resumedFrom,
 			TurnNotice:  r.turnNotice,
-			OutputPath:  r.outputPath,
-			AnswerMode:  r.answerMode,
+			OutputPath:  outputPath,
+			AnswerMode:  answerMode,
 			SessionDir:  r.sessionDir,
 			SessionID:   r.sessionID,
-			Child: sidecarChild{
-				Bin:   r.childReq.Bin,
-				Args:  r.childReq.Args,
-				Stdin: r.childReq.Stdin,
-				Cwd:   r.childReq.Cwd,
-			},
-			Steps: make([]sidecarStep, 0, len(r.steps)),
+			SessionFile: r.sessionFile,
+			Launch:      cloneSpec(r.launch),
+			Steps:       make([]sidecarStep, 0, len(r.steps)),
+		}
+		if r.legacy {
+			// A v1 legacy record keeps its old child description so rewriting a session's
+			// sidecar never turns a legacy run into something it was not.
+			if r.legacyChild != nil {
+				childCopy := *r.legacyChild
+				sr.Child = &childCopy
+			} else if r.childReq.Bin != "" {
+				sr.Child = &sidecarChild{Bin: r.childReq.Bin, Args: r.childReq.Args, Stdin: r.childReq.Stdin, Cwd: r.childReq.Cwd}
+			}
 		}
 		for _, s := range r.steps {
 			ss := sidecarStep{
@@ -258,7 +275,7 @@ func (f *fleetState) restore(dir, sessionID string) bool {
 	if err := json.Unmarshal(data, &file); err != nil {
 		return false // a corrupt or foreign file is no file: the session starts with an empty fleet
 	}
-	if file.Version != sidecarVersion || file.Session != sessionID {
+	if (file.Version != sidecarVersion && file.Version != legacySidecarVersion) || file.Session != sessionID {
 		return false
 	}
 	runs := make([]*runRecord, 0, len(file.Runs))
@@ -267,7 +284,18 @@ func (f *fleetState) restore(dir, sessionID string) bool {
 		if n, ok := runNumberOf(sr.ID); ok && n+1 > next {
 			next = n + 1
 		}
-		if r := runFromSidecar(sr, fleetNow()); r != nil {
+		var r *runRecord
+		if file.Version == legacySidecarVersion || (sr.Launch == nil && sr.Child != nil) {
+			r = runFromLegacySidecar(sr, fleetNow())
+		} else {
+			r = runFromSidecar(sr, fleetNow())
+		}
+		if r != nil {
+			r.fleet = f
+			r.rt = f.runtime()
+			for _, st := range r.steps {
+				st.fleet = f
+			}
 			runs = append(runs, r)
 		}
 	}
@@ -302,50 +330,10 @@ func backgroundTasksFromArgs(args []string) bool {
 	return true // no pinned tool set means Pig's defaults, which may include a shell
 }
 
-// runFromSidecar rebuilds one run: a fresh control channel (nothing restored is live), the recorded child request
-// with its environment rebuilt (never written) and its binary re-resolved when the recorded one is gone, and every
-// queued or running step paused — it did not complete, so it may not claim to be going. A record without a child
-// step has nothing to show or control and is dropped.
-func runFromSidecar(sr sidecarRun, now time.Time) *runRecord {
-	if sr.ID == "" || len(sr.Steps) == 0 {
-		return nil
-	}
-	mode := sr.Mode
-	if mode == "" {
-		mode = "single"
-	}
-	r := &runRecord{
-		id:        sr.ID,
-		mode:      mode,
-		name:      sr.Name,
-		task:      sr.Task,
-		cwd:       sr.Cwd,
-		startedAt: timeVal(sr.StartedAt),
-		endedAt:   timeVal(sr.EndedAt),
-		done:      make(chan struct{}),
-		childReq: childRequest{
-			Bin: sr.Child.Bin, Args: sr.Child.Args, Stdin: sr.Child.Stdin, Cwd: sr.Child.Cwd,
-			SessionID:       sr.SessionID,
-			BackgroundTasks: backgroundTasksFromArgs(sr.Child.Args),
-		},
-		outputPath:  sr.OutputPath,
-		answerMode:  sr.AnswerMode,
-		sessionDir:  sr.SessionDir,
-		sessionID:   sr.SessionID,
-		resumedFrom: sr.ResumedFrom,
-		turnNotice:  sr.TurnNotice,
-		noticeSent:  true, // no live turn waits to deliver a settle notice for a restored run
-	}
-	// the environment the launch built (childEnv), from this process's depth and the step's agent as its role
-	role := sr.Name
-	if last := sr.Steps[len(sr.Steps)-1]; last.Agent != "" {
-		role = last.Agent
-	}
-	depth, _ := subagentDepth(os.Getenv)
-	r.childReq.Env = childEnv(os.Environ(), depth, role)
-	if r.childReq.Bin == "" || !fileExists(r.childReq.Bin) {
-		r.childReq.Bin = pigBinary()
-	}
+// rebuildSteps restores the step records shared by both sidecar formats, pausing any
+// queued/running/blank step (its child did not survive the process).
+func rebuildSteps(sr sidecarRun, now time.Time) []*stepRecord {
+	steps := make([]*stepRecord, 0, len(sr.Steps))
 	for _, ss := range sr.Steps {
 		s := &stepRecord{
 			agent:        ss.Agent,
@@ -373,7 +361,112 @@ func runFromSidecar(sr sidecarRun, now time.Time) *runRecord {
 		if s.startedAt.IsZero() {
 			s.startedAt = s.endedAt // durations subtract startedAt; a step that never began ends where it pauses
 		}
-		r.steps = append(r.steps, s)
+		steps = append(steps, s)
+	}
+	return steps
+}
+
+// runFromSidecar rebuilds one v2 run from its backend-neutral launch spec. Restored runs
+// are not live and never claim a settlement notification.
+func runFromSidecar(sr sidecarRun, now time.Time) *runRecord {
+	if sr.ID == "" || len(sr.Steps) == 0 {
+		return nil
+	}
+	mode := sr.Mode
+	if mode == "" {
+		mode = "single"
+	}
+	spec := cloneSpec(sr.Launch)
+	sessionDir, sessionID, sessionFile := sr.SessionDir, sr.SessionID, sr.SessionFile
+	if spec != nil {
+		if spec.SessionDir != "" {
+			sessionDir = spec.SessionDir
+		}
+		if spec.SessionID != "" {
+			sessionID = spec.SessionID
+		}
+		if spec.SessionFile != "" {
+			sessionFile = spec.SessionFile
+		}
+	}
+	r := &runRecord{
+		id:          sr.ID,
+		mode:        mode,
+		name:        sr.Name,
+		task:        sr.Task,
+		cwd:         sr.Cwd,
+		startedAt:   timeVal(sr.StartedAt),
+		endedAt:     timeVal(sr.EndedAt),
+		done:        make(chan struct{}),
+		launch:      spec,
+		outputPath:  sr.OutputPath,
+		answerMode:  sr.AnswerMode,
+		sessionDir:  sessionDir,
+		sessionID:   sessionID,
+		sessionFile: sessionFile,
+		resumedFrom: sr.ResumedFrom,
+		turnNotice:  sr.TurnNotice,
+		noticeSent:  true, // no live turn waits to deliver a settle notice for a restored run
+		steps:       rebuildSteps(sr, now),
+	}
+	if spec != nil {
+		// A synthesized legacy request keeps the pre-existing view/control readers working;
+		// resume translates the launch spec instead.
+		r.childReq = childRequest{
+			Bin: pigBinary(), Args: spec.legacyArgs(), Stdin: "Task: " + sr.Task, Cwd: spec.Cwd,
+			SessionID: sessionID, BackgroundTasks: spec.BackgroundTasks,
+		}
+	}
+	return r
+}
+
+// runFromLegacySidecar reads a v1 (RPC argv) run for the fleet views and status. It is
+// marked legacy and `resume` refuses it explicitly rather than silently changing what an
+// old run's child means.
+func runFromLegacySidecar(sr sidecarRun, now time.Time) *runRecord {
+	if sr.ID == "" || len(sr.Steps) == 0 {
+		return nil
+	}
+	mode := sr.Mode
+	if mode == "" {
+		mode = "single"
+	}
+	var legacyChild sidecarChild
+	if sr.Child != nil {
+		legacyChild = *sr.Child
+	}
+	r := &runRecord{
+		id:        sr.ID,
+		mode:      mode,
+		name:      sr.Name,
+		task:      sr.Task,
+		cwd:       sr.Cwd,
+		startedAt: timeVal(sr.StartedAt),
+		endedAt:   timeVal(sr.EndedAt),
+		done:      make(chan struct{}),
+		childReq: childRequest{
+			Bin: legacyChild.Bin, Args: legacyChild.Args, Stdin: legacyChild.Stdin, Cwd: legacyChild.Cwd,
+			SessionID: sr.SessionID, BackgroundTasks: backgroundTasksFromArgs(legacyChild.Args),
+		},
+		outputPath:  sr.OutputPath,
+		answerMode:  sr.AnswerMode,
+		sessionDir:  sr.SessionDir,
+		sessionID:   sr.SessionID,
+		resumedFrom: sr.ResumedFrom,
+		turnNotice:  sr.TurnNotice,
+		noticeSent:  true,
+		legacy:      true,
+		legacyChild: &legacyChild,
+		steps:       rebuildSteps(sr, now),
+	}
+	role := sr.Name
+	if last := sr.Steps[len(sr.Steps)-1]; last.Agent != "" {
+		role = last.Agent
+	}
+	depth, _ := subagentDepth(os.Getenv)
+	r.childReq.Env = childEnv(os.Environ(), depth, role)
+	if r.childReq.Bin == "" || !fileExists(r.childReq.Bin) {
+		r.childReq.Bin = pigBinary()
 	}
 	return r
 }

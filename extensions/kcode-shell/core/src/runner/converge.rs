@@ -120,17 +120,24 @@ pub struct Status {
 /// The process-wide bookkeeping (one per process — `Engine::shared()`).
 pub struct Engine {
     snap: Mutex<Snap>,
+    runner: Mutex<crate::runner::RunnerConfig>,
 }
 
 impl Default for Engine {
     fn default() -> Self {
         Engine {
             snap: Mutex::new(Snap::new()),
+            runner: Mutex::new(crate::runner::RunnerConfig::default()),
         }
     }
 }
 
 impl Engine {
+    /// A fresh engine for one extension instance (logical session isolation).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Go package-level `eng`.
     pub fn shared() -> &'static Engine {
         static SHARED: OnceLock<Engine> = OnceLock::new();
@@ -139,6 +146,26 @@ impl Engine {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Snap> {
         self.snap.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Install this session's runner configuration (shellPath/userland/helpers).
+    pub fn set_runner_config(&self, config: crate::runner::RunnerConfig) {
+        *self.runner.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    /// Read this session's runner configuration.
+    pub fn runner_config(&self) -> crate::runner::RunnerConfig {
+        self.runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear this engine for a replacement session sharing the extension
+    /// instance, so the next session_start starts at epoch 1 with its own
+    /// policy state.
+    pub fn reset(&self) {
+        *self.lock() = Snap::new();
     }
 
     /// Record the initial state at `session_start` (epoch 1). Idempotent.

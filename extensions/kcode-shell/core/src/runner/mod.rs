@@ -33,6 +33,17 @@ pub mod shell;
 
 use crate::policy::Mode;
 
+/// Per-extension-instance runner configuration resolved at session_start from
+/// this session's settings/cwd. Passed through a launch so two logical
+/// sessions sharing a cell never overwrite each other's shellPath, userlandDir
+/// or agent helper PATH.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunnerConfig {
+    pub shell_path: String,
+    pub userland_dir: String,
+    pub helpers_dir: String,
+}
+
 /// Names a runner backend (Go `runner.Kind` — kept verbatim for `/sandbox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -122,13 +133,13 @@ pub const ERR_SHELL_UNAVAILABLE: &str = "bash shell could not be resolved (shell
 pub const ERR_SHELL_UNAVAILABLE: &str =
     "bash shell could not be resolved (shellPath, then PATH, then the standard shell locations)";
 
-fn chain_verdict() -> Selected {
+fn chain_verdict_for(configured_shell_path: &str) -> Selected {
     // Availability is "resolve a shell" on every platform (resolveability,
     // never spawn). Confinement itself is mxc's per-host `Containment::Process`
     // selection — ProcessContainer (Windows), Bubblewrap (Linux), Seatbelt
     // (macOS) — and if the host lacks the backend (e.g. `bwrap` off PATH) the
     // spawn fails with the backend's real cause, fail-closed.
-    if shell::resolve().is_err() {
+    if shell::resolve_for(configured_shell_path).is_err() {
         return Selected {
             kind: Kind::Unavailable,
             enforcement: Enforcement::Full,
@@ -147,20 +158,21 @@ fn chain_verdict() -> Selected {
     }
 }
 
-/// Resolve the runner chain once per process (availability checks only —
-/// "resolveability, never spawn").
-pub fn select(_probe_timeout_ms: i32) -> Selected {
-    static CACHED: std::sync::OnceLock<Selected> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(chain_verdict)
+/// Resolve the runner chain for one session's runner config (availability
+/// checks only — "resolveability, never spawn"). Executable resolution itself
+/// is cached by configured shellPath input; the verdict is not pinned to the
+/// first process-wide answer, so one bad shellPath cannot poison siblings.
+pub fn select_for(config: &RunnerConfig, _probe_timeout_ms: i32) -> Selected {
+    chain_verdict_for(&config.shell_path)
 }
 
-/// Tests only (Go `ResetCache` — the shell cache reset covers most needs;
-/// this exists because `OnceLock` has no reset).
-#[cfg(test)]
-pub fn reset_select_cache_for_test() {
-    // verdict derives entirely from shell::resolve, whose cache IS resettable;
-    // select's OnceLock is only read after shell state is stable in tests.
+/// Selection with no configured shellPath or helper directories.
+pub fn select(probe_timeout_ms: i32) -> Selected {
+    select_for(&RunnerConfig::default(), probe_timeout_ms)
 }
+
+#[cfg(test)]
+pub fn reset_select_cache_for_test() {}
 
 /// Renders the `/sandbox` "runner:" line.
 pub fn describe(sel: Selected, effective: Mode) -> String {
@@ -233,5 +245,28 @@ mod tests {
         }
         assert_eq!(Kind::WindowsAcl.as_str(), "windows-acl");
         assert_eq!(Kind::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn engine_instances_keep_their_own_runner_config() {
+        let a = converge::Engine::new();
+        let b = converge::Engine::new();
+        let cfg_a = RunnerConfig {
+            shell_path: "C:/shells/a/bash.exe".to_string(),
+            userland_dir: "C:/userland/a".to_string(),
+            helpers_dir: "C:/helpers/a".to_string(),
+        };
+        let cfg_b = RunnerConfig {
+            shell_path: "C:/shells/b/bash.exe".to_string(),
+            userland_dir: "C:/userland/b".to_string(),
+            helpers_dir: "C:/helpers/b".to_string(),
+        };
+        a.set_runner_config(cfg_a.clone());
+        b.set_runner_config(cfg_b.clone());
+        assert_eq!(a.runner_config(), cfg_a);
+        assert_eq!(b.runner_config(), cfg_b);
+        // Re-setting B leaves A's configuration untouched.
+        b.set_runner_config(RunnerConfig::default());
+        assert_eq!(a.runner_config(), cfg_a);
     }
 }

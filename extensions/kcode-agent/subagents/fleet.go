@@ -40,8 +40,9 @@ const (
 // maxFleetRuns bounds what the registry remembers, as the original's DEFAULT_MAX_RUNS bounds its snapshot.
 const maxFleetRuns = 20
 
-// stepRecord is one child process: a single run's only step, or one step of a chain run.
+// stepRecord is one child turn/session: a single run's only step, or one step of a chain run.
 type stepRecord struct {
+	fleet     *fleetState // the registry that owns the run (session-instance local)
 	agent     string
 	task      string
 	thinking  string // the child's thinking level (the running glyph's tone in the fleet inspector)
@@ -81,23 +82,34 @@ type runRecord struct {
 	// the launch options the call set (runopts.go): the run's deadline, the checkpoint lead before it, where the
 	// answer is persisted, and how it returns (inline or file-only). All guarded by ctrlMu, all set before the run
 	// starts — except forkSessionID, which fork.go sets before the launch goroutine reads it.
-	timeoutMs       int
-	checkpointMs    int
-	outputPath      string
-	answerMode      string
-	forkSessionID   string
-	deadlineAt      time.Time
-	deadlineArmed   bool
-	deadlineStopped bool
-	deadlineTimer   *time.Timer
-	deadlineStop    chan struct{}
-	timedOut        bool
-	childReq        childRequest
-	steerer         childSteerer // the running child's steer channel (rpc.go), under ctrlMu: nil while no child runs
-	sessionDir      string       // where the child's session file lives (hidden children), for steer and resume
-	sessionID       string
-	resumedFrom     string
-	noticeSent      bool // the settle notification for the current turns went out (notify.go)
+	timeoutMs        int
+	checkpointMs     int
+	outputPath       string
+	answerMode       string
+	forkSessionID    string
+	forkSessionFile  string
+	resolvedModel    *launchModel
+	resolvedModelObj map[string]any
+	deadlineAt       time.Time
+	deadlineArmed    bool
+	deadlineStopped  bool
+	deadlineTimer    *time.Timer
+	deadlineStop     chan struct{}
+	timedOut         bool
+	fleet            *fleetState      // the registry that owns this run
+	rt               *subagentRuntime // the extension instance that launched it
+	launch           *launchSpec      // backend-neutral launch spec (SDK runs and sidecar v2)
+	child            *childHandle     // the live SDK child session while the run has one
+	childReq         childRequest
+	steerer          childSteerer // the running child's steer channel, under ctrlMu: nil while no child runs
+	sessionDir       string       // where the child's session file lives (hidden children), for steer and resume
+	sessionID        string
+	sessionFile      string
+	legacy           bool // restored from a v1 RPC sidecar: viewable, never silently resumed
+	legacyChild      *sidecarChild
+	sessionGen       uint64 // runtime session generation that launched this run
+	resumedFrom      string
+	noticeSent       bool // the settle notification for the current turns went out (notify.go)
 
 	steerMu       sync.Mutex
 	pendingSteers []string // messages queued for the run's next turns (steer without a live link, follow_up)
@@ -108,6 +120,41 @@ type runRecord struct {
 	// (extension.go): the child runs with exactly that set (run.go). Set
 	// before the launch goroutine starts, read after — never concurrently.
 	parentTools []string
+}
+
+// setResolvedModel records the concrete model the launch tier resolved to (the SDK
+// session option and sidecar v2 both use it).
+func (r *runRecord) setResolvedModel(ref *launchModel, object map[string]any) {
+	r.ctrlMu.Lock()
+	if ref != nil {
+		m := *ref
+		r.resolvedModel = &m
+	}
+	r.resolvedModelObj = object
+	r.ctrlMu.Unlock()
+}
+
+func (r *runRecord) getResolvedModel() (*launchModel, map[string]any) {
+	r.ctrlMu.Lock()
+	defer r.ctrlMu.Unlock()
+	if r.resolvedModel == nil {
+		return nil, r.resolvedModelObj
+	}
+	m := *r.resolvedModel
+	return &m, r.resolvedModelObj
+}
+
+// setForkSession records the branched session id and file a context:fork launch continues.
+func (r *runRecord) setForkSession(id, file string) {
+	r.ctrlMu.Lock()
+	r.forkSessionID, r.forkSessionFile = id, file
+	r.ctrlMu.Unlock()
+}
+
+func (r *runRecord) getForkSessionFile() string {
+	r.ctrlMu.Lock()
+	defer r.ctrlMu.Unlock()
+	return r.forkSessionFile
 }
 
 // setParentTools records the parent session's active tools for this run's
@@ -128,7 +175,7 @@ func (r *runRecord) getParentTools() []string {
 	return r.parentTools
 }
 
-// terminate stops the run's child process: intent is stateStopped (stop) or statePaused (interrupt, steer). It reports
+// terminate stops the run's child turn: intent is stateStopped (stop) or statePaused (interrupt, steer). It reports
 // whether this call was the one that stopped it.
 func (r *runRecord) terminate(intent runState) bool {
 	r.ctrlMu.Lock()
@@ -194,8 +241,14 @@ func (r *runRecord) isLive() bool {
 // resumable is whether the run's session may be continued (the original: a stopped run is not resumable). A run
 // without a pinned session dir/id — an in-memory run — has nothing to resume.
 func (r *runRecord) resumable() bool {
+	if r.legacy || r.isLive() || r.state() == stateStopped {
+		return false
+	}
+	if spec := r.launchSpec(); spec != nil {
+		return spec.SessionFile != "" || (spec.SessionDir != "" && spec.SessionID != "")
+	}
 	_, dir, id := r.getLaunch()
-	return !r.isLive() && r.state() != stateStopped && dir != "" && id != ""
+	return dir != "" && id != ""
 }
 
 // fleetState is the session's run registry and the widget's source.
@@ -214,17 +267,21 @@ type fleetState struct {
 	persistPath    string
 	persistSession string
 	persisting     bool
+	rt             *subagentRuntime
 }
 
-var fleet = &fleetState{next: 1}
+func newFleetState() *fleetState { return &fleetState{next: 1} }
+
+var fleet = newFleetState()
 
 // fleetNow is the clock the views read; tests replace it.
 var fleetNow = time.Now
 
 // beginRun registers a run at its first child. mode is "single" or "chain"; name the agent or chain name.
 func (f *fleetState) beginRun(mode, name, task, cwd string) *runRecord {
+	rt := f.runtime()
 	f.mu.Lock()
-	r := &runRecord{id: "run-" + strconv.Itoa(f.next), mode: mode, name: name, task: task, cwd: cwd, startedAt: fleetNow(), done: make(chan struct{})}
+	r := &runRecord{id: "run-" + strconv.Itoa(f.next), mode: mode, name: name, task: task, cwd: cwd, startedAt: fleetNow(), done: make(chan struct{}), fleet: f, rt: rt, sessionGen: rt.currentGeneration()}
 	f.next++
 	f.runs = append(f.runs, r)
 	if excess := len(f.runs) - maxFleetRuns; excess > 0 {
@@ -246,46 +303,104 @@ func (f *fleetState) beginRun(mode, name, task, cwd string) *runRecord {
 	return r
 }
 
+// ownerFleet is the registry that owns r (the default registry for a bare record in tests).
+func (r *runRecord) ownerFleet() *fleetState {
+	if r.fleet != nil {
+		return r.fleet
+	}
+	return fleet
+}
+
+// ownerRuntime is the extension instance that owns this run.
+func (r *runRecord) ownerRuntime() *subagentRuntime {
+	if r.rt != nil {
+		return r.rt
+	}
+	if r.fleet != nil && r.fleet.rt != nil {
+		return r.fleet.rt
+	}
+	return defaultRuntime
+}
+
+func (s *stepRecord) ownerFleet() *fleetState {
+	if s != nil && s.fleet != nil {
+		return s.fleet
+	}
+	return fleet
+}
+
 // addStep registers the run's next child; the step index is the order of the calls. The step is complete when it is
 // appended (registry.mu makes it visible).
 func (r *runRecord) addStep(agent, task, thinking string) *stepRecord {
-	s := &stepRecord{agent: agent, task: task, thinking: thinking, state: stateQueued}
-	fleet.mu.Lock()
+	f := r.ownerFleet()
+	s := &stepRecord{fleet: f, agent: agent, task: task, thinking: thinking, state: stateQueued}
+	f.mu.Lock()
 	s.noticeKind = r.turnNotice
 	r.steps = append(r.steps, s)
 	r.noticeSent = false // the new turn settles again
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
 	return s
 }
 
 // setTurnNotice names the completion notice every detached turn of this run carries ("Background task"; a turn its
 // tool call reports itself leaves it empty).
 func (r *runRecord) setTurnNotice(kind string) {
-	fleet.mu.Lock()
+	f := r.ownerFleet()
+	f.mu.Lock()
 	r.turnNotice = kind
-	fleet.mu.Unlock()
+	f.mu.Unlock()
 }
 
 // setLaunch records what a later turn needs to continue the child (steer, resume).
 func (r *runRecord) setLaunch(req childRequest, dir, id string) {
-	fleet.mu.Lock()
+	f := r.ownerFleet()
+	f.mu.Lock()
 	r.childReq, r.sessionDir, r.sessionID = req, dir, id
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
+}
+
+// setLaunchSpec records the backend-neutral launch specification a later turn continues from.
+func (r *runRecord) setLaunchSpec(spec *launchSpec) {
+	f := r.ownerFleet()
+	copySpec := cloneSpec(spec)
+	f.mu.Lock()
+	r.launch = copySpec
+	if copySpec != nil {
+		r.sessionDir, r.sessionID, r.sessionFile = copySpec.SessionDir, copySpec.SessionID, copySpec.SessionFile
+	}
+	f.mu.Unlock()
+	f.persist()
+}
+
+func (r *runRecord) launchSpec() *launchSpec {
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cloneSpec(r.launch)
+}
+
+func (r *runRecord) getSessionFile() string {
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return r.sessionFile
 }
 
 // getLaunch is setLaunch's reader.
 func (r *runRecord) getLaunch() (childRequest, string, string) {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return r.childReq, r.sessionDir, r.sessionID
 }
 
 // lastThinking is the thinking level of the run's last turn (a new turn shares it).
 func (r *runRecord) lastThinking() string {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(r.steps) == 0 {
 		return ""
 	}
@@ -294,25 +409,28 @@ func (r *runRecord) lastThinking() string {
 
 // setResumedFrom marks the run as a follow-up of another.
 func (r *runRecord) setResumedFrom(id string) {
-	fleet.mu.Lock()
+	f := r.ownerFleet()
+	f.mu.Lock()
 	r.resumedFrom = id
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
 }
 
 // begin marks a step as running.
 func (s *stepRecord) begin() {
-	fleet.mu.Lock()
+	f := s.ownerFleet()
+	f.mu.Lock()
 	s.state = stateRunning
 	s.startedAt = fleetNow()
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
 }
 
 // touchLive records child activity and the output produced so far (the fleet views show it live while the child runs).
 func (s *stepRecord) touchLive(stdout string) {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := s.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	s.lastActivity = fleetNow()
 	if stdout != "" {
 		s.output = stdout
@@ -325,16 +443,30 @@ func (s *stepRecord) pinSession(dir, id string) {
 	if dir == "" || id == "" {
 		return
 	}
-	fleet.mu.Lock()
+	f := s.ownerFleet()
+	f.mu.Lock()
 	s.sessionDir, s.sessionID = dir, id
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
+}
+
+// pinSessionFile records the child's exact persisted session file path.
+func (s *stepRecord) pinSessionFile(file string) {
+	if file == "" {
+		return
+	}
+	f := s.ownerFleet()
+	f.mu.Lock()
+	s.session = file
+	f.mu.Unlock()
+	f.persist()
 }
 
 // setNotice records the completion notification this turn delivers when its run settles (notify.go).
 func (s *stepRecord) setNotice(kind, info string) {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := s.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	s.noticeKind, s.noticeInfo = kind, info
 }
 
@@ -374,11 +506,15 @@ func (r *runRecord) nextSteer() (string, bool) {
 
 // runningChildSession is the running turn's pinned child session id (the parent link routes by it).
 func (r *runRecord) runningChildSession() string {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, s := range r.steps {
 		if s.state == stateRunning {
-			return s.sessionID
+			if s.sessionID != "" {
+				return s.sessionID
+			}
+			return r.sessionID
 		}
 	}
 	return ""
@@ -386,8 +522,9 @@ func (r *runRecord) runningChildSession() string {
 
 // markSteerReply records that steering reached the running turn: its completion is delivered as a steer reply.
 func (r *runRecord) markSteerReply() {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, s := range r.steps {
 		if s.state == stateRunning {
 			s.noticeInfo = " (steer reply)"
@@ -409,21 +546,23 @@ func (s *stepRecord) sessionPath() string {
 
 // finish ends a step; state is complete, failed, paused or stopped.
 func (s *stepRecord) finish(state runState, output, errText, session string, exit int) {
-	fleet.mu.Lock()
+	f := s.ownerFleet()
+	f.mu.Lock()
 	s.state = state
 	s.endedAt = fleetNow()
 	s.output = output
 	s.err = errText
 	s.exit = exit
 	s.session = session
-	fleet.mu.Unlock()
-	fleet.persist()
+	f.mu.Unlock()
+	f.persist()
 }
 
 // state is the run's state: its steps' aggregate (the original's aggregateStepStatus), or stopped/queued while it lives.
 func (r *runRecord) state() runState {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return r.stateLocked()
 }
 
@@ -448,8 +587,9 @@ func (r *runRecord) stateLocked() runState {
 
 // endedAt is when the run's last step ended, or the zero time while it lives.
 func (r *runRecord) ended() time.Time {
-	fleet.mu.Lock()
-	defer fleet.mu.Unlock()
+	f := r.ownerFleet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return r.endedLocked()
 }
 
@@ -498,6 +638,20 @@ func (r *runRecord) copyLocked() *runRecord {
 		c.steps[i] = &cp
 	}
 	return c
+}
+
+// runByID returns this fleet's run for an id (a private snapshot copy). Each logical session's fleet owns its own
+// run ids; this lookup never reads another session's fleet.
+func (f *fleetState) runByID(id string) *runRecord {
+	if f == nil {
+		f = fleet
+	}
+	for _, r := range f.snapshot() {
+		if r.id == id {
+			return r
+		}
+	}
+	return nil
 }
 
 // find returns a private copy of the run with this id (the status views read it).
@@ -1108,7 +1262,13 @@ func statusRunText(r *runRecord) string {
 	// Resume continues the launch's pinned session; the hint offers only
 	// what the action accepts.
 	_, dir, id := r.getLaunch()
-	if dir != "" && id != "" {
+	canResume := dir != "" && id != ""
+	if spec := r.launchSpec(); spec != nil {
+		canResume = spec.SessionFile != "" || (spec.SessionDir != "" && spec.SessionID != "")
+	}
+	if r.legacy {
+		lines = append(lines, "Resume: unavailable; legacy RPC sidecar runs cannot be resumed safely.")
+	} else if canResume {
 		if len(r.steps) == 1 {
 			lines = append(lines, fmt.Sprintf(`Revive: subagent({ action: "resume", id: "%s", message: "..." })`, r.id))
 		} else {
@@ -1246,11 +1406,11 @@ func init() {
 	// `includeProgress` reaches status as it reaches every action: the original's shared params schema accepts it
 	// (its schemas.ts) and its run-status.ts reads nothing of it — only the execution path fills details.progress
 	// (subagent-executor.ts). Status validates it as the run path does and returns no progress, as the original does.
-	registerAction("status", []string{"id", "runId", "view", "index", "lines", "includeProgress"}, func(_ sdk.Context, params map[string]any) (any, error) {
+	registerRuntimeAction("status", []string{"id", "runId", "view", "index", "lines", "includeProgress"}, func(rt *subagentRuntime, _ sdk.Context, params map[string]any) (any, error) {
 		if _, msg := includeProgressParam(params); msg != "" {
 			return nil, sdk.NewToolError(msg)
 		}
-		text, mode, errMsg := statusView(params)
+		text, mode, errMsg := rt.statusView(params)
 		if errMsg != "" {
 			return nil, sdk.NewToolError(errMsg)
 		}
@@ -1261,18 +1421,22 @@ func init() {
 // fleetCommand is `/subagents-fleet`, the fleet inspector: the original's TUI overlay (its SubagentFleetComponent via
 // ui.custom) when the host has a UI, and its textual fallback otherwise (observability.md: "Without a TUI,
 // /subagents-fleet retains the textual ... fallback").
-func fleetCommand(ctx sdk.Context, _ string) error {
+func fleetCommand(ctx sdk.Context, args string) error {
+	return defaultRuntime.fleetCommand(ctx, args)
+}
+
+func (rt *subagentRuntime) fleetCommand(ctx sdk.Context, _ string) error {
 	if !ctx.HasUI() {
-		ctx.Notify(fleetText(fleet.snapshot(), fleetNow()), "info")
+		ctx.Notify(fleetText(rt.fleet.snapshot(), fleetNow()), "info")
 		return nil
 	}
-	if !fleetInspectorOpen.CompareAndSwap(false, true) {
+	if !rt.beginFleetInspectorOpen() {
 		ctx.Notify("Subagent fleet inspector is already open.", "info")
 		return nil
 	}
-	defer fleetInspectorOpen.Store(false)
+	defer rt.endFleetInspector()
 	margin := 1
-	_, err := ctx.Custom(newFleetInspector(ctx), sdk.RemoteOverlayOptions{
+	_, err := ctx.Custom(newFleetInspector(ctx, rt.fleet), sdk.RemoteOverlayOptions{
 		Overlay: true,
 		OverlayOptions: &sdk.OverlayOptions{
 			Anchor:    "center",
@@ -1291,19 +1455,23 @@ func fleetCommand(ctx sdk.Context, _ string) error {
 // statusView is the original's inspectSubagentStatus over the port's runs: the fleet view, the active runs list, one
 // run's status block, or one run's transcript tail. It returns the text and its detail mode, or an error message.
 func statusView(params map[string]any) (text, mode, errMsg string) {
+	return defaultRuntime.statusView(params)
+}
+
+func (rt *subagentRuntime) statusView(params map[string]any) (text, mode, errMsg string) {
 	view, _ := params["view"].(string)
 	if view != "" && view != "fleet" && view != "transcript" {
 		return "", "", fmt.Sprintf("Unknown status view: %s. Valid: fleet, transcript.", view)
 	}
 	if view == "fleet" {
-		return fleetText(fleet.snapshot(), fleetNow()), "management", ""
+		return fleetText(rt.fleet.snapshot(), fleetNow()), "management", ""
 	}
 	id, _ := params["id"].(string)
 	if id == "" {
 		id, _ = params["runId"].(string)
 	}
 	if id == "" {
-		active := fleet.active()
+		active := rt.fleet.active()
 		if view == "transcript" {
 			switch len(active) {
 			case 0:
@@ -1314,10 +1482,10 @@ func statusView(params map[string]any) (text, mode, errMsg string) {
 				return "", "", fmt.Sprintf("Transcript view requires an id when %d active async runs exist. Use subagent({ action: \"status\", view: \"fleet\" }) to choose one.", len(active))
 			}
 		} else {
-			return statusListText(fleet.snapshot(), fleetNow()), "single", ""
+			return statusListText(rt.fleet.snapshot(), fleetNow()), "single", ""
 		}
 	}
-	r := fleet.find(id)
+	r := rt.fleet.find(id)
 	if r == nil {
 		return "", "", fmt.Sprintf("Async run '%s' was not found in the active session.", id)
 	}

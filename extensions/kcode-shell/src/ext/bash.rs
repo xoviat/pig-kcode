@@ -17,7 +17,8 @@ use crate::bg::{lifecycle, output, ui, BackgroundReason, Handle as _};
 use crate::policy::{config::Config, Mode};
 use crate::runner::converge::{Engine, State as ConvergeState};
 use crate::runner::proc::{self, Spec};
-use crate::runner::{payload, powershell, request, select, shell, ErrUnavailable};
+use crate::runner::RunnerConfig;
+use crate::runner::{payload, powershell, request, shell, ErrUnavailable};
 use pig_sdk::{Context, ToolDefinition, ToolResult};
 use serde_json::{json, Value};
 
@@ -102,26 +103,59 @@ impl Flavor {
 
 /// The composed bash tool (every platform).
 pub fn bash_definition() -> ToolDefinition {
-    definition(Flavor::Bash)
+    bash_definition_with(
+        Registry::new(),
+        std::sync::Arc::new(Engine::new()),
+        std::sync::Arc::new(crate::ext::permission::Permission::new(None, None)),
+    )
+}
+
+/// Per-extension-instance bash definition: its own background registry,
+/// policy engine and permission bridge.
+pub fn bash_definition_with(
+    registry: Registry,
+    engine: std::sync::Arc<Engine>,
+    permission: std::sync::Arc<crate::ext::permission::Permission>,
+) -> ToolDefinition {
+    definition(Flavor::Bash, registry, engine, permission)
 }
 
 /// The composed PowerShell tool — same options and behavior as `bash`,
 /// except it has no `run_in_wsl`. Registered on Windows only.
 pub fn powershell_definition() -> ToolDefinition {
-    definition(Flavor::PowerShell)
+    powershell_definition_with(
+        Registry::new(),
+        std::sync::Arc::new(Engine::new()),
+        std::sync::Arc::new(crate::ext::permission::Permission::new(None, None)),
+    )
+}
+
+pub fn powershell_definition_with(
+    registry: Registry,
+    engine: std::sync::Arc<Engine>,
+    permission: std::sync::Arc<crate::ext::permission::Permission>,
+) -> ToolDefinition {
+    definition(Flavor::PowerShell, registry, engine, permission)
 }
 
 /// ONE builder for both tools: identical options, guidelines and execute
 /// path, with the flavor's shell, description, and (bash only, and only
 /// where WSL is detected) `run_in_wsl` parameter.
-fn definition(flavor: Flavor) -> ToolDefinition {
+fn definition(
+    flavor: Flavor,
+    registry: Registry,
+    engine: std::sync::Arc<Engine>,
+    permission: std::sync::Arc<crate::ext::permission::Permission>,
+) -> ToolDefinition {
     let log_dir = std::env::temp_dir().join("pi-bg-tasks");
     let mut def = ToolDefinition::new(
         flavor.tool_name(),
         flavor.label(),
         description(flavor),
         parameters(flavor, &log_dir),
-        move |ctx: &Context, params: Value| execute(ctx, params, flavor),
+        move |ctx: &Context, params: Value| {
+            execute(ctx, params, flavor, &registry, &engine, &permission)
+        },
     );
     def.prompt_snippet = Some(
         "Run shell commands; long-running commands auto-background, or use run_in_background=true"
@@ -232,7 +266,14 @@ fn wsl_requested(flavor: Flavor, params: &Value) -> Result<bool, String> {
 }
 
 /// The composed execute path — one for both flavors.
-fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
+fn execute(
+    ctx: &Context,
+    params: Value,
+    flavor: Flavor,
+    reg: &Registry,
+    engine: &Engine,
+    permission: &crate::ext::permission::Permission,
+) -> ToolResult {
     let command = params
         .get("command")
         .and_then(Value::as_str)
@@ -245,8 +286,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     if let Err(e) = lifecycle::require_existing_cwd(&cwd) {
         return ToolResult::Error(e);
     }
-    let reg = Registry::shared();
-    let port = install_notifier(ctx);
+    let port = install_notifier(ctx, reg);
     // ONE registry critical section takes the cap slot (the old
     // check-then-act let two concurrent calls both pass a stale check and
     // spawn past the cap). Foreground AND background both count, and the
@@ -311,10 +351,11 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
         return ToolResult::Error(crate::wsl::unsupported_error());
     }
 
-    let rc = match resolve_call(ctx, &params, &cfg, &command) {
+    let rc = match resolve_call(ctx, &params, &cfg, &command, permission) {
         Ok(rc) => rc,
         Err(e) => return ToolResult::Error(e), // fail-closed: nothing executed
     };
+    let runner_cfg = engine.runner_config();
 
     let id = reg.new_job_id();
     let log_path = crate::bg::registry::log_path_for(&id)
@@ -331,7 +372,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
         temp: std::env::temp_dir().to_string_lossy().into_owned(),
         extras: cfg.extra_writable_dirs.clone(),
     };
-    let converged = match Engine::shared().bind(state) {
+    let converged = match engine.bind(state) {
         Ok(s) => s,
         Err(err) => {
             crate::bg::dbg::trace(json!({
@@ -351,7 +392,16 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     let spec = match if wsl {
         crate::wsl::build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
     } else {
-        build_spec(flavor, &rc.mode, &cwd, &command, &log_path, &converged, &id)
+        build_spec_with(
+            &runner_cfg,
+            flavor,
+            &rc.mode,
+            &cwd,
+            &command,
+            &log_path,
+            &converged,
+            &id,
+        )
     } {
         Ok(s) => s,
         Err(e) => {
@@ -365,7 +415,7 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     crate::bg::dbg::trace(json!({
         "phase": "start", "id": id, "mode": rc.mode.as_str(),
         "confined": crate::policy::is_confined(rc.mode),
-        "epoch": Engine::shared().snapshot().epoch,
+        "epoch": engine.snapshot().epoch,
         "tool": flavor.tool_name(),
         "shell": spec.argv[0], "bg": run_bg, "wsl": wsl, "cwd": cwd, "log": log_path
     }));
@@ -404,7 +454,8 @@ fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     }
 
     run_foreground(
-        ctx, reg, &port, slot, spec, rc, id, command, log_path, timeout_ms, &cfg, &tcid, wsl,
+        ctx, reg, engine, &port, slot, spec, rc, id, command, log_path, timeout_ms, &cfg, &tcid,
+        wsl,
     )
 }
 
@@ -454,6 +505,7 @@ const STARTUP_MAX_ATTEMPTS: u32 = 3;
 /// `job_id` seeds the startup handshake token for the eligible (Windows Git
 /// Bash, confined) case and names the payload script when an over-long
 /// command moves into a file; it is unused otherwise.
+#[cfg(test)]
 fn build_spec(
     flavor: Flavor,
     mode: &Mode,
@@ -463,8 +515,31 @@ fn build_spec(
     converged: &ConvergeState,
     job_id: &str,
 ) -> Result<Spec, String> {
+    build_spec_with(
+        &RunnerConfig::default(),
+        flavor,
+        mode,
+        cwd,
+        command,
+        log_path,
+        converged,
+        job_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_spec_with(
+    runner: &RunnerConfig,
+    flavor: Flavor,
+    mode: &Mode,
+    cwd: &str,
+    command: &str,
+    log_path: &str,
+    converged: &ConvergeState,
+    job_id: &str,
+) -> Result<Spec, String> {
     let mut spec = match flavor {
-        Flavor::Bash => bash_spec(mode, cwd, command, log_path)?,
+        Flavor::Bash => bash_spec(runner, mode, cwd, command, log_path)?,
         Flavor::PowerShell => powershell_spec(mode, cwd, command, log_path)?,
     };
     if !crate::policy::is_confined(*mode) {
@@ -476,7 +551,7 @@ fn build_spec(
         payload::move_payload_into_script_shaped(&mut spec, job_id, flavor.payload_shape())?;
         return Ok(spec);
     }
-    if select(0).kind == crate::runner::Kind::Unavailable {
+    if crate::runner::select_for(runner, 0).kind == crate::runner::Kind::Unavailable {
         return Err(ErrUnavailable {
             detail: String::new(),
         }
@@ -500,7 +575,7 @@ fn build_spec(
     payload::move_payload_into_script_shaped(&mut spec, job_id, flavor.payload_shape())?;
 
     let roots = crate::policy::writable_roots(*mode, &converged.workspace, &converged.extras);
-    let mut req = request::build_request(&spec.argv, cwd, &spec.env_extra, &roots);
+    let mut req = request::build_request_with(runner, &spec.argv, cwd, &spec.env_extra, &roots);
     // A confined job must be able to READ its own payload script. On
     // Windows/macOS the broad system root already covers it; on Linux the
     // broad-read list deliberately excludes `/tmp`, so the file gets an
@@ -515,8 +590,14 @@ fn build_spec(
 
 /// The bash spawn: the resolved shell (a `bash.exe` on Windows) with its
 /// `-c` payload.
-fn bash_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Result<Spec, String> {
-    let shell = match shell::resolve() {
+fn bash_spec(
+    runner: &RunnerConfig,
+    mode: &Mode,
+    cwd: &str,
+    command: &str,
+    log_path: &str,
+) -> Result<Spec, String> {
+    let shell = match shell::resolve_for(&runner.shell_path) {
         Ok(s) => s,
         Err(e) => {
             if crate::policy::is_confined(*mode) {
@@ -679,6 +760,7 @@ fn startup_token(job_id: &str) -> String {
 fn run_foreground(
     ctx: &Context,
     reg: &Registry,
+    engine: &Engine,
     port: &Arc<dyn crate::bg::SdkPort>,
     slot: JobSlot,
     spec: Spec,
@@ -785,7 +867,7 @@ fn run_foreground(
         if !streaming && now >= quick_end {
             streaming = true;
             streamer.start();
-            ui::show_background_hint(port.as_ref());
+            ui::show_background_hint(reg, port.as_ref());
             hinted = true;
             continue;
         }
@@ -814,7 +896,7 @@ fn run_foreground(
         match event {
             Ok(ForegroundEvent::Exit(e)) => {
                 lifecycle::finish_foreground_job(reg, &job, e.clone());
-                outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl));
+                outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl, engine));
                 break;
             }
             Ok(ForegroundEvent::Pause(reason)) => {
@@ -823,7 +905,7 @@ fn run_foreground(
                 // manufacturing a background completion notification.
                 if let Some(e) = handle.try_wait() {
                     lifecycle::finish_foreground_job(reg, &job, e.clone());
-                    outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl));
+                    outcome = Some(finish_foreground(&rc, &e, &log_path, cfg, wsl, engine));
                     break;
                 }
                 lifecycle::promote_to_background(reg, tcid, &job, true);
@@ -861,7 +943,7 @@ fn run_foreground(
     // the foreground slot on every exit path.
     drop(streamer);
     if hinted {
-        ui::clear_background_hint(port.as_ref());
+        ui::clear_background_hint(reg, port.as_ref());
     }
     reg.remove_foreground(tcid);
 
@@ -887,6 +969,7 @@ fn finish_foreground(
     log_path: &str,
     _cfg: &Config,
     wsl: bool,
+    engine: &Engine,
 ) -> Result<String, String> {
     let mut output = output::read_bounded_tail(log_path, crate::bg::OUTPUT_PREVIEW_CHARS as i64);
     let notes = escalation_notes(rc);
@@ -909,7 +992,7 @@ fn finish_foreground(
             // No host work on the tool path beyond the synchronous heal: the
             // next bind re-validates under a fresh epoch (runner-failure
             // heal parity).
-            Engine::shared().invalidate();
+            engine.invalidate();
             return Err(format!(
                 "SANDBOX_UNAVAILABLE ({}): sandbox runner failed before the command ran: {fatal} \
                  The command was NOT executed — the sandbox re-converges on the next call; \

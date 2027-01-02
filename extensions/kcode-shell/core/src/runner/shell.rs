@@ -13,6 +13,7 @@
 //! (`%SystemRoot%\System32\bash.exe`), which would run the command inside a
 //! distro, past this extension's policy. Cached per process.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -25,34 +26,32 @@ use crate::runner::ERR_SHELL_UNAVAILABLE;
 /// a call that might have worked.
 pub const MIN_GIT_BASH_VERSION: &str = "2.98.0-rc0.windows.1";
 
-static CONFIGURED: Mutex<String> = Mutex::new(String::new());
-static RESOLVED: Mutex<Option<String>> = Mutex::new(None);
+// Executable resolution is genuinely process-global but cached by the input
+// configured shellPath, so two sessions with different shellPath values never
+// overwrite each other's answer. Only successful resolutions are cached.
+static RESOLVED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Record the configured bash (settings' `shellPath`) and invalidate the
-/// cache. Empty returns to default resolution.
-pub fn set_configured_shell(p: &str) {
-    let mut c = g(&CONFIGURED);
-    *c = p.to_string();
-    drop(c);
-    *g(&RESOLVED) = None;
-}
-
-/// The configured `shellPath` override ("" = none).
-pub fn configured_shell() -> String {
-    g(&CONFIGURED).clone()
-}
-
-/// Find the bash to run (cached; per-host order above).
+/// Find the bash to run using default resolution (no configured shellPath).
 pub fn resolve() -> Result<String, String> {
-    if let Some(p) = g(&RESOLVED).clone() {
+    resolve_for("")
+}
+
+/// Find the bash to run for a specific configured shellPath. Cached per input
+/// configured value (only successes), so sessions with different settings are
+/// isolated while identical process-wide executable lookups are shared.
+pub fn resolve_for(configured: &str) -> Result<String, String> {
+    if let Some(p) = g(&RESOLVED)
+        .as_ref()
+        .and_then(|m| m.get(configured).cloned())
+    {
         return Ok(p);
     }
     let mut candidates: Vec<String> = Vec::new();
-    let configured = configured_shell();
+    let configured = configured.to_string();
     if !configured.is_empty() {
         // Explicit user choice wins outright — on Windows it still may not
         // be the WSL launcher (refused in the candidate loop below).
@@ -116,7 +115,9 @@ pub fn resolve() -> Result<String, String> {
             // Go: EvalSymlinks-else-Clean shape, but dunce-cleaned (no `\\?\`
             // prefix in user-visible shell paths).
             let abs = crate::policy::canonical(&c);
-            *g(&RESOLVED) = Some(abs.clone());
+            g(&RESOLVED)
+                .get_or_insert_with(HashMap::new)
+                .insert(configured.clone(), abs.clone());
             return Ok(abs);
         }
     }
@@ -226,6 +227,11 @@ pub fn reset_shell_cache() {
 }
 
 #[cfg(test)]
+pub fn resolution_cache_len() -> usize {
+    g(&RESOLVED).as_ref().map_or(0, HashMap::len)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -244,8 +250,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("bash.exe");
         std::fs::write(&exe, b"MZ").unwrap();
-        set_configured_shell(&exe.to_string_lossy());
-        let got = resolve().unwrap();
+        let got = resolve_for(&exe.to_string_lossy()).unwrap();
         assert!(got.replace('\\', "/").ends_with("bash.exe"), "{got}");
         assert!(
             !got.contains("\\\\?\\"),
@@ -253,8 +258,7 @@ mod tests {
         );
         // a configured-but-missing path falls through to the next candidate
         // (Go parity: candidates are stat-gated)
-        set_configured_shell("C:\\custom\\bash.exe");
-        match resolve() {
+        match resolve_for("C:\\custom\\bash.exe") {
             Ok(p) => assert_ne!(
                 p.to_lowercase(),
                 "c:\\custom\\bash.exe",
@@ -262,7 +266,6 @@ mod tests {
             ),
             Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
         }
-        set_configured_shell("");
         reset_shell_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -280,8 +283,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("bash.exe");
         std::fs::write(&exe, b"MZ").unwrap();
-        set_configured_shell(&exe.to_string_lossy());
-        let got = resolve().expect("an existing configured shell wins, Git Bash or not");
+        let got = resolve_for(&exe.to_string_lossy())
+            .expect("an existing configured shell wins, Git Bash or not");
         assert!(got.replace('\\', "/").ends_with("bash.exe"), "{got}");
         assert!(
             !got.contains("\\\\?\\"),
@@ -290,8 +293,7 @@ mod tests {
 
         // a configured-but-missing path falls through (candidates stay
         // stat-gated; no version probe runs before the stat)
-        set_configured_shell("C:\\custom\\missing\\bash.exe");
-        match resolve() {
+        match resolve_for("C:\\custom\\missing\\bash.exe") {
             Ok(p) => assert_ne!(
                 p.to_lowercase(),
                 "c:\\custom\\missing\\bash.exe",
@@ -299,7 +301,6 @@ mod tests {
             ),
             Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
         }
-        set_configured_shell("");
         reset_shell_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -321,14 +322,13 @@ mod tests {
             eprintln!("SKIP: no WSL launcher on this host");
             return;
         }
-        set_configured_shell(&launcher.to_string_lossy());
-        let err = resolve().expect_err("the WSL launcher must never become the shell");
+        let err = resolve_for(&launcher.to_string_lossy())
+            .expect_err("the WSL launcher must never become the shell");
         assert!(err.starts_with("REFUSED"), "{err}");
         assert!(err.contains("Subsystem for Linux"), "{err}");
         assert!(err.contains("run_in_wsl"), "the supported way out: {err}");
         assert!(err.contains("Git Bash"), "the supported shell: {err}");
         assert!(err.contains("NOT executed"), "fail-closed: {err}");
-        set_configured_shell("");
         reset_shell_cache();
     }
 
@@ -353,13 +353,38 @@ mod tests {
     fn resolve_finds_something_on_this_host_or_fails_cleanly() {
         let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
         reset_shell_cache();
-        set_configured_shell("");
         match resolve() {
             Ok(p) => assert!(!p.is_empty()),
             // no bash anywhere: one clean failure that names the candidates
             // (and, on Windows, the supported shell to install)
             Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE, "clean failure: {e}"),
         }
+    }
+
+    #[test]
+    fn resolution_cache_is_keyed_by_configured_input() {
+        let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let base =
+            std::env::temp_dir().join(format!("kcode-shell-resolve-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first = base.join("first.sh");
+        let second = base.join("second.sh");
+        std::fs::write(&first, b"#!/bin/sh").unwrap();
+        std::fs::write(&second, b"#!/bin/sh").unwrap();
+        let first_s = first.to_string_lossy().into_owned();
+        let second_s = second.to_string_lossy().into_owned();
+        let got_first = resolve_for(&first_s).expect("first configured shell");
+        let got_second = resolve_for(&second_s).expect("second configured shell");
+        assert_ne!(
+            got_first, got_second,
+            "distinct configured inputs must not share a cache entry"
+        );
+        assert_eq!(crate::policy::canonical(&first_s), got_first);
+        assert_eq!(crate::policy::canonical(&second_s), got_second);
+        // Resolving the second input must not overwrite the first input's entry.
+        assert_eq!(resolve_for(&first_s).unwrap(), got_first);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]

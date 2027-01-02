@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"sync"
 )
 
 // inspectTempPattern names the snapshots: a random middle (os.CreateTemp) and the .jsonl suffix pig's path
@@ -46,6 +45,10 @@ func (terminalInspector) Owns(InspectorContext) bool { return false }
 // Open snapshots the child's transcript and starts the tab on the copy.
 func (terminalInspector) Open(ctx InspectorContext, launch InspectorLaunch, _ map[string]any) (string, error) {
 	target := ctx.Target
+	rt := ctx.rt
+	if rt == nil {
+		rt = defaultRuntime
+	}
 	wt, err := inspectFindWT()
 	if err != nil {
 		return "", err
@@ -56,13 +59,13 @@ func (terminalInspector) Open(ctx InspectorContext, launch InspectorLaunch, _ ma
 	if _, err := os.Stat(target.Session); err != nil {
 		return "", fmt.Errorf("%s has no child session to open.", target.RunID)
 	}
-	copyPath, err := snapshotSessionForInspect(target.Session)
+	copyPath, err := rt.snapshotSessionForInspect(target.Session)
 	if err != nil {
 		return "", errors.New("The session could not be copied: " + err.Error())
 	}
 	title := fmt.Sprintf("subagent %s · %s", target.RunID, target.Agent)
 	if err := inspectSpawn(wtTabArgs(wt, copyPath, target.Cwd, title, launch.Executable)); err != nil {
-		discardInspectCopy(copyPath)
+		rt.discardInspectCopy(copyPath)
 		return "", errors.New("The Windows Terminal tab could not open: " + err.Error())
 	}
 	return fmt.Sprintf("Opened %s (%s) in a new Windows Terminal tab.", target.RunID, target.Agent), nil
@@ -81,19 +84,19 @@ func wtTabArgs(wt, sessionPath, cwd, title, pig string) []string {
 	}
 }
 
-// runByID is the registry's run for an id (the inspector's items are built from a snapshot; this reads a fresh one).
+// runByID is the default runtime's run for an id (kept for package tests).
 func runByID(id string) *runRecord {
-	for _, r := range fleet.snapshot() {
-		if r.id == id {
-			return r
-		}
-	}
-	return nil
+	return defaultRuntime.runByID(id)
+}
+
+// snapshotSessionForInspect is the default runtime's snapshot helper (package tests).
+func snapshotSessionForInspect(src string) (string, error) {
+	return defaultRuntime.snapshotSessionForInspect(src)
 }
 
 // snapshotSessionForInspect copies src to a named temp .jsonl, trims a torn tail a live child may have left, and
-// holds the copy open against writes. The original is only read.
-func snapshotSessionForInspect(src string) (string, error) {
+// holds the copy open against writes. The original is only read. The snapshot is owned by this runtime.
+func (rt *subagentRuntime) snapshotSessionForInspect(src string) (string, error) {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return "", err
@@ -113,7 +116,7 @@ func snapshotSessionForInspect(src string) (string, error) {
 		os.Remove(path)
 		return "", err
 	}
-	if err := holdInspectCopy(path); err != nil {
+	if err := rt.holdInspectCopy(path); err != nil {
 		os.Remove(path)
 		return "", err
 	}
@@ -142,44 +145,46 @@ func trimInspectTail(data []byte) []byte {
 }
 
 // holdInspectCopy opens the blocking handle on a finished copy (inspect_windows.go).
-func holdInspectCopy(path string) error {
+func (rt *subagentRuntime) holdInspectCopy(path string) error {
 	h, err := openInspectHold(path)
 	if err != nil {
 		return err
 	}
-	inspectMu.Lock()
-	inspectHeld[path] = h
-	inspectMu.Unlock()
+	rt.inspectMu.Lock()
+	if rt.inspectHeld == nil {
+		rt.inspectHeld = map[string]*os.File{}
+	}
+	rt.inspectHeld[path] = h
+	rt.inspectMu.Unlock()
 	return nil
 }
 
 // discardInspectCopy closes and removes one copy whose tab never opened.
-func discardInspectCopy(path string) {
-	inspectMu.Lock()
-	h := inspectHeld[path]
-	delete(inspectHeld, path)
-	inspectMu.Unlock()
+func (rt *subagentRuntime) discardInspectCopy(path string) {
+	rt.inspectMu.Lock()
+	h := rt.inspectHeld[path]
+	delete(rt.inspectHeld, path)
+	rt.inspectMu.Unlock()
 	if h != nil {
 		_ = h.Close()
 	}
 	_ = os.Remove(path)
 }
 
-// closeInspectTempFiles releases every snapshot: the handles close, then the files go. A tab that still holds one
-// open fails the remove and leaves it for the OS temp cleanup — nothing here may fail the shutdown.
-func closeInspectTempFiles() {
-	inspectMu.Lock()
-	held := inspectHeld
-	inspectHeld = map[string]*os.File{}
-	inspectMu.Unlock()
+// closeInspectTempFiles releases every snapshot owned by this runtime: the handles close, then the files go. A tab
+// that still holds one open fails the remove and leaves it for the OS temp cleanup — nothing here may fail shutdown.
+func (rt *subagentRuntime) closeInspectTempFiles() {
+	rt.inspectMu.Lock()
+	held := rt.inspectHeld
+	rt.inspectHeld = map[string]*os.File{}
+	rt.inspectMu.Unlock()
 	for path, h := range held {
 		_ = h.Close()
 		_ = os.Remove(path)
 	}
 }
 
-// inspectMu guards inspectHeld.
-var inspectMu sync.Mutex
-
-// inspectHeld is every snapshot copy and its blocking handle, closed and removed at session shutdown.
-var inspectHeld = map[string]*os.File{}
+// closeInspectTempFiles is the default runtime's cleanup helper (package tests).
+func closeInspectTempFiles() {
+	defaultRuntime.closeInspectTempFiles()
+}

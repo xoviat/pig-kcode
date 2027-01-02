@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -118,20 +118,34 @@ struct Shared<T: LinkStream> {
     timing: Timing,
     dial: Dial<T>,
     connected: Connected,
+    handlers: Arc<Mutex<Handlers>>,
 }
-
-/// The event handlers this end registered: channel → (id, handler).
-static HANDLERS: Mutex<Option<Handlers>> = Mutex::new(None);
 
 type Handler = Arc<dyn Fn(&Value) + Send + Sync>;
 type Handlers = HashMap<String, Vec<(u64, Handler)>>;
+type ConnectedHook = Arc<dyn Fn() + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl<T: LinkStream> Shared<T> {
+    #[cfg(test)]
     fn new(timing: Timing, dial: Dial<T>, connected: Connected) -> Self {
+        Self::with_handlers(
+            timing,
+            dial,
+            connected,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
+    fn with_handlers(
+        timing: Timing,
+        dial: Dial<T>,
+        connected: Connected,
+        handlers: Arc<Mutex<Handlers>>,
+    ) -> Self {
         Shared {
             state: Mutex::new(State {
                 generation: 0,
@@ -141,6 +155,7 @@ impl<T: LinkStream> Shared<T> {
             timing,
             dial,
             connected,
+            handlers,
         }
     }
 
@@ -294,7 +309,12 @@ impl<T: LinkStream> Shared<T> {
     fn read_connection(self: Arc<Self>, mut reader: T, my: u64, id: u64) {
         while self.current_generation() == my {
             match reader.read_line() {
-                Ok(line) => dispatch(&line),
+                Ok(line) => {
+                    if self.current_generation() != my {
+                        break;
+                    }
+                    dispatch_handlers(&self.handlers, &line);
+                }
                 Err(_) => break,
             }
         }
@@ -335,79 +355,108 @@ impl<T: LinkStream> Shared<T> {
     }
 }
 
-fn production() -> &'static Arc<Shared<Stream>> {
-    static PRODUCTION: OnceLock<Arc<Shared<Stream>>> = OnceLock::new();
-    PRODUCTION.get_or_init(|| {
-        Arc::new(Shared::new(
+/// One extension instance's link client: its own connection supervisor,
+/// handler registry and connected hooks. Two logical sessions sharing a cell
+/// process each own a Link and never dispatch each other's events.
+pub struct Link {
+    shared: Arc<Shared<Stream>>,
+    handlers: Arc<Mutex<Handlers>>,
+    next_id: AtomicU64,
+    connected_hooks: Arc<Mutex<Vec<ConnectedHook>>>,
+}
+
+impl Link {
+    pub fn new() -> Self {
+        let handlers: Arc<Mutex<Handlers>> = Arc::new(Mutex::new(HashMap::new()));
+        let connected_hooks: Arc<Mutex<Vec<ConnectedHook>>> = Arc::new(Mutex::new(Vec::new()));
+        let hooks = Arc::clone(&connected_hooks);
+        let shared = Arc::new(Shared::with_handlers(
             Timing {
                 first_delay: FIRST_CONNECT_DELAY,
                 retry_delay: RECONNECT_DELAY,
             },
             Arc::new(dial_session),
-            Arc::new(notify_connected),
-        ))
-    })
-}
-
-/// Start the client for this session's agent. A lone supervisor owns dialing:
-/// first attempt 750ms from now, retries every 15s while disconnected, and
-/// event-driven reconnection after a later disconnect.
-pub fn start(session_id: String) {
-    production().start(session_id);
-}
-
-/// Close the connection and supersede its reader and supervisor: every later
-/// emit fails until a new [`start`], and the old supervisor cannot reconnect.
-pub fn stop() {
-    production().stop();
-}
-
-/// Subscribe a handler to the events arriving on channel. The returned
-/// closure unsubscribes exactly this registration; calling it twice is
-/// harmless.
-pub fn on(
-    channel: &str,
-    handler: impl Fn(&Value) + Send + Sync + 'static,
-) -> Box<dyn FnOnce() + Send> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    {
-        let mut g = lock(&HANDLERS);
-        g.get_or_insert_with(HashMap::new)
-            .entry(channel.to_string())
-            .or_default()
-            .push((id, Arc::new(handler)));
-    }
-    let channel = channel.to_string();
-    Box::new(move || {
-        let mut g = lock(&HANDLERS);
-        if let Some(list) = g.as_mut().and_then(|h| h.get_mut(&channel)) {
-            list.retain(|(held, _)| *held != id);
+            Arc::new(move || {
+                let list = lock(&hooks).clone();
+                for hook in list {
+                    hook();
+                }
+            }),
+            Arc::clone(&handlers),
+        ));
+        Link {
+            shared,
+            handlers,
+            next_id: AtomicU64::new(1),
+            connected_hooks,
         }
-    })
+    }
+
+    /// Called whenever the supervisor establishes a connection (initial or
+    /// reconnect): permission re-requests its snapshot and events publish one.
+    pub fn add_connected_hook(&self, hook: ConnectedHook) {
+        lock(&self.connected_hooks).push(hook);
+    }
+
+    /// Start the client for this session's agent. A lone supervisor owns
+    /// dialing: first attempt 750ms from now, retries every 15s while
+    /// disconnected, and event-driven reconnection after a later disconnect.
+    pub fn start(&self, session_id: String) {
+        self.shared.start(session_id);
+    }
+
+    /// Close the connection and supersede its reader and supervisor.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+
+    /// Subscribe a handler to the events arriving on channel on this link.
+    pub fn on(
+        &self,
+        channel: &str,
+        handler: impl Fn(&Value) + Send + Sync + 'static,
+    ) -> Box<dyn FnOnce() + Send> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut g = lock(&self.handlers);
+            g.entry(channel.to_string())
+                .or_default()
+                .push((id, Arc::new(handler)));
+        }
+        let channel = channel.to_string();
+        let handlers = Arc::clone(&self.handlers);
+        Box::new(move || {
+            let mut g = lock(&handlers);
+            if let Some(list) = g.get_mut(&channel) {
+                list.retain(|(held, _)| *held != id);
+            }
+        })
+    }
+
+    pub fn emit(&self, channel: &str, data: Value) -> io::Result<()> {
+        self.shared.emit(channel, data)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    #[cfg(test)]
+    fn dispatch_line(&self, line: &str) {
+        dispatch_handlers(&self.handlers, line);
+    }
 }
 
-/// Push one event to the agent. Fails fast with `NotConnected` while the
-/// supervisor is not connected; an outbound event never dials. If the write
-/// fails, the event is not replayed (an approval request must never be
-/// duplicated) and the supervisor reconnects on its schedule.
-pub fn emit(channel: &str, data: Value) -> io::Result<()> {
-    production().emit(channel, data)
-}
-
-pub fn is_connected() -> bool {
-    production().is_connected()
+impl Default for Link {
+    fn default() -> Self {
+        Link::new()
+    }
 }
 
 fn dial_session(session_id: &str) -> io::Result<(Stream, Stream)> {
     let path = path(session_id).map_err(io::Error::other)?;
     check_dial_dir(path.parent().unwrap_or(Path::new(""))).map_err(io::Error::other)?;
     connect(&path, session_id)
-}
-
-fn notify_connected() {
-    crate::ext::events::publish_on_connect();
-    crate::ext::permission::request_mode();
 }
 
 /// Dial the agent's endpoint and say hello: this session's id with the
@@ -439,7 +488,7 @@ fn connect(path: &Path, session_id: &str) -> io::Result<(Stream, Stream)> {
 /// One incoming line: an event dispatches to the channel's handlers;
 /// anything else is not this protocol (the agent sends the shell events
 /// and nothing else) and is dropped.
-fn dispatch(line: &str) {
+fn dispatch_handlers(handlers: &Arc<Mutex<Handlers>>, line: &str) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return;
     };
@@ -455,9 +504,8 @@ fn dispatch(line: &str) {
     // Clone the handlers OUT from under the lock: a handler may
     // unsubscribe (or emit) and must not deadlock on the registry.
     let handlers = {
-        let g = lock(&HANDLERS);
-        g.as_ref()
-            .and_then(|h| h.get(channel))
+        let g = lock(handlers);
+        g.get(channel)
             .map(|list| list.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>())
     };
     for handler in handlers.into_iter().flatten() {
@@ -779,25 +827,58 @@ mod tests {
     fn dispatch_reaches_the_registered_handler_only() {
         use std::sync::atomic::AtomicI32;
         static HITS: AtomicI32 = AtomicI32::new(0);
-        let off = on("test:channel", |_| {
+        let link = Link::new();
+        let off = link.on("test:channel", |_| {
             HITS.fetch_add(1, Ordering::SeqCst);
         });
-        dispatch(r#"{"event":{"channel":"test:channel","data":{"x":1}}}"#);
-        dispatch(r#"{"event":{"channel":"test:other","data":1}}"#);
-        dispatch(r#"{"no":"event"}"#);
+        link.dispatch_line(r#"{"event":{"channel":"test:channel","data":{"x":1}}}"#);
+        link.dispatch_line(r#"{"event":{"channel":"test:other","data":1}}"#);
+        link.dispatch_line(r#"{"no":"event"}"#);
         assert_eq!(HITS.load(Ordering::SeqCst), 1, "exactly the matching event");
         off();
-        dispatch(r#"{"event":{"channel":"test:channel","data":{}}}"#);
+        link.dispatch_line(r#"{"event":{"channel":"test:channel","data":{}}}"#);
         assert_eq!(HITS.load(Ordering::SeqCst), 1, "the unsubscribe removed it");
+    }
+
+    #[test]
+    fn two_link_instances_keep_separate_handlers_and_connections() {
+        use std::sync::atomic::AtomicUsize;
+        let a = Link::new();
+        let b = Link::new();
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let a_off = a.on("iso:channel", {
+            let hits = a_hits.clone();
+            move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let _b_off = b.on("iso:channel", {
+            let hits = b_hits.clone();
+            move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        a.dispatch_line(r#"{"event":{"channel":"iso:channel","data":{}}}"#);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 0, "A dispatched into B");
+        b.dispatch_line(r#"{"event":{"channel":"iso:channel","data":{}}}"#);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+        a_off();
+        a.dispatch_line(r#"{"event":{"channel":"iso:channel","data":{}}}"#);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn emit_without_a_connection_fails() {
         // No supervisor was started for this test process's generation… but a
         // parallel test may have one: supersede everything first.
-        stop();
+        let link = Link::new();
+        link.stop();
         assert!(
-            emit("test:channel", json!({})).is_err(),
+            link.emit("test:channel", json!({})).is_err(),
             "an emit with no connection must fail — the callers fall back exactly as with no listener"
         );
     }

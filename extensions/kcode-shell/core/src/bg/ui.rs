@@ -4,9 +4,7 @@
 //!
 //! The status pill lives in `lifecycle::render_status_pill`. Signatures take
 //! `&Registry` (Go hardcoded the process singleton inside these helpers);
-//! callers pass `Registry::shared()` in production — keeps tests hermetic.
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! callers pass the extension instance's registry.
 
 use serde_json::json;
 
@@ -18,14 +16,10 @@ use crate::bg::registry::{BackgroundReason, Job, JobStatus, Registry};
 const HINT_KEY: &str = "bg-hint";
 const HINT_TEXT: &str = "(ctrl+shift+b to run in background)";
 
-// Ref-count: parallel foreground commands share one hint key.
-static ACTIVE_HINT: AtomicUsize = AtomicUsize::new(0);
-
-/// Show the hint on the 0→1 transition; `port` must be live (called during
-/// a tool run).
-pub fn show_background_hint(port: &dyn SdkPort) {
-    let n = ACTIVE_HINT.fetch_add(1, Ordering::SeqCst) + 1;
-    if n == 1 {
+/// Show the hint on this registry's 0→1 transition; `port` must be live
+/// (called during a tool run).
+pub fn show_background_hint(reg: &Registry, port: &dyn SdkPort) {
+    if reg.increment_active_hint() == 1 {
         let _ = port.set_widget(
             HINT_KEY,
             Some(json!([HINT_TEXT])),
@@ -34,14 +28,9 @@ pub fn show_background_hint(port: &dyn SdkPort) {
     }
 }
 
-/// Release one hint; clears on the last 1→0.
-pub fn clear_background_hint(port: &dyn SdkPort) {
-    let prev = ACTIVE_HINT.load(Ordering::SeqCst);
-    if prev == 0 {
-        return;
-    }
-    let n = ACTIVE_HINT.fetch_sub(1, Ordering::SeqCst) - 1;
-    if n == 0 {
+/// Release one hint on this registry; clears on its last 1→0.
+pub fn clear_background_hint(reg: &Registry, port: &dyn SdkPort) {
+    if reg.decrement_active_hint() {
         let _ = port.set_widget(HINT_KEY, None, None);
     }
 }
@@ -161,7 +150,7 @@ mod tests {
     use super::*;
     use crate::bg::mock::MockPort;
     use crate::bg::registry::ForegroundSlot;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -229,30 +218,69 @@ mod tests {
 
     #[test]
     fn hint_refcount_shares_one_key() {
-        // Net-zero on the process-global counter so the test is re-runnable.
+        let reg = Registry::new();
         let port = MockPort::new();
-        show_background_hint(&port);
-        show_background_hint(&port);
+        show_background_hint(&reg, &port);
+        show_background_hint(&reg, &port);
         {
             let w = crate::bg::glock(&port.widgets);
             assert_eq!(w.len(), 1, "second show does not re-set");
             assert_eq!(w[0].0, "bg-hint");
             assert_eq!(w[0].1, Some(json!(["(ctrl+shift+b to run in background)"])));
         }
-        clear_background_hint(&port);
+        clear_background_hint(&reg, &port);
         {
             let w = crate::bg::glock(&port.widgets);
             assert_eq!(w.len(), 1, "still held by the other reference");
         }
-        clear_background_hint(&port);
+        clear_background_hint(&reg, &port);
         {
             let w = crate::bg::glock(&port.widgets);
             assert_eq!(w.len(), 2, "last release clears");
             assert_eq!(w[1].1, None);
         }
-        clear_background_hint(&port); // underflow guard: no-op
+        clear_background_hint(&reg, &port); // underflow guard: no-op
         let w = crate::bg::glock(&port.widgets);
         assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn hint_refcounts_are_isolated_per_registry() {
+        let reg_a = Registry::new();
+        let reg_b = Registry::new();
+        let port_a = MockPort::new();
+        let port_b = MockPort::new();
+        // Two sessions each hold their own hint; neither sees the other's count.
+        show_background_hint(&reg_a, &port_a);
+        show_background_hint(&reg_a, &port_a);
+        show_background_hint(&reg_b, &port_b);
+        {
+            let a = crate::bg::glock(&port_a.widgets);
+            let b = crate::bg::glock(&port_b.widgets);
+            assert_eq!(a.len(), 1, "A shows once");
+            assert_eq!(a[0].1, Some(json!(["(ctrl+shift+b to run in background)"])));
+            assert_eq!(b.len(), 1, "B shows on its own port");
+            assert_eq!(b[0].1, Some(json!(["(ctrl+shift+b to run in background)"])));
+        }
+        // B's final clear clears only B (global count would still be 2 from A);
+        // A's widget stays live until A's own references are released.
+        clear_background_hint(&reg_b, &port_b);
+        {
+            let a = crate::bg::glock(&port_a.widgets);
+            let b = crate::bg::glock(&port_b.widgets);
+            assert_eq!(a.len(), 1, "A's hint is untouched by B");
+            assert_eq!(b.len(), 2, "B's own hint clears independently");
+            assert_eq!(b[1].1, None);
+        }
+        clear_background_hint(&reg_a, &port_a);
+        {
+            let a = crate::bg::glock(&port_a.widgets);
+            assert_eq!(a.len(), 1, "A's second reference still holds its widget");
+        }
+        clear_background_hint(&reg_a, &port_a);
+        let a = crate::bg::glock(&port_a.widgets);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].1, None);
     }
 
     #[test]

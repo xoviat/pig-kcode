@@ -78,13 +78,6 @@ pub const CAUSE_SESSION_START: &str = "session-start";
 /// the other side must not stay blind after a (re)connect.
 pub const CAUSE_CONNECT: &str = "connect";
 
-/// Publish one status now that the agent link is connected — the pump
-/// calls this on every (re)connect, nothing more than [`publish`] with the
-/// connect cause.
-pub fn publish_on_connect() {
-    publish(CAUSE_CONNECT);
-}
-
 fn g<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -101,10 +94,10 @@ pub fn payload(busy: bool, running: usize, session: &str, cause: &str) -> Value 
     })
 }
 
-/// This session's current status, read live from the registry (one
+/// This session's current status, read live from its registry (one
 /// snapshot: `busy` is derived from the same `running` list it reports).
-pub fn current(ctx: &Context, cause: &str) -> Value {
-    let (running, _, _) = Registry::shared().snapshot();
+pub fn current_for(registry: &Registry, ctx: &Context, cause: &str) -> Value {
+    let (running, _, _) = registry.snapshot();
     payload(
         !running.is_empty(),
         running.len(),
@@ -113,44 +106,18 @@ pub fn current(ctx: &Context, cause: &str) -> Value {
     )
 }
 
-/// Push the current status on [`STATUS_CHANNEL`] over the link. Never
-/// fails the caller — the trace is the only thing a transport failure
-/// costs (same contract as `dbg::trace`). This is the emitter thread's
-/// job; everything else goes through [`publish`].
-pub fn emit(ctx: &Context, cause: &str) {
-    let data = current(ctx, cause);
-    let outcome = crate::ext::link::emit(STATUS_CHANNEL, data.clone());
-    let record = match outcome {
-        Ok(()) => json!({
-            "phase": "event_bus_status", "channel": STATUS_CHANNEL, "cause": cause,
-            "busy": data["busy"], "running": data["running"], "session": data["session"]
-        }),
-        Err(e) => json!({
-            "phase": "event_bus_emit_failed", "channel": STATUS_CHANNEL, "cause": cause,
-            "err": e.to_string()
-        }),
-    };
-    crate::bg::dbg::trace(record);
-}
-
 /// What the emitter thread runs for one emission — the ONLY place a host
 /// RPC happens. `install` sets it (capturing the session's `Context`);
 /// tests substitute a slow stand-in to prove the publish path never waits.
 type Deliver = Arc<dyn Fn(&'static str) + Send + Sync>;
 
-static DELIVER: Mutex<Option<Deliver>> = Mutex::new(None);
-
 /// What the wiring needs from a registered receive endpoint: close it.
-/// Every swap and `uninstall` must close the previous handler explicitly —
-/// a reinstall that skipped it would leave the old handler registered (and
-/// answering every request) for the rest of the process. Tests drive the
-/// same lifecycle with a counting stand-in.
 trait Endpoint: Send + 'static {
     fn close(self: Box<Self>);
 }
 
-/// A link subscription: the unsubscribe closure [`crate::ext::link::on`]
-/// returned, as an endpoint.
+/// A link subscription: the unsubscribe closure [`Link::on`] returned, as an
+/// endpoint.
 struct LinkEndpoint(Box<dyn FnOnce() + Send>);
 
 impl Endpoint for LinkEndpoint {
@@ -159,35 +126,9 @@ impl Endpoint for LinkEndpoint {
     }
 }
 
-/// The receive endpoint's registration, held until [`uninstall`].
-static REQUEST_SUB: Mutex<Option<Box<dyn Endpoint>>> = Mutex::new(None);
-
-/// Close the currently registered receive endpoint, if any (idempotent:
-/// the slot is emptied first, so no handler can be closed twice).
-fn close_request_endpoint() {
-    let old = g(&REQUEST_SUB).take();
-    if let Some(old) = old {
-        old.close();
-    }
-}
-
-/// Swap in a freshly registered endpoint: the previous handler is closed
-/// FIRST (never two live at once — a request must not be answered twice),
-/// then the new one takes the slot. A `None` from `register` (a failed
-/// registration) leaves no handler behind; the failure is traced.
-fn replace_request_endpoint(register: impl FnOnce() -> Option<Box<dyn Endpoint>>) {
-    close_request_endpoint();
-    if let Some(endpoint) = register() {
-        *g(&REQUEST_SUB) = Some(endpoint);
-    }
-}
-
 /// The hand-off: one pending emission (latest wins — no queue), whether the
 /// bus is armed for this session, whether the emitter thread exists, and
-/// whether a delivery is running right now (`in_flight` is set in the same
-/// critical section that takes `pending`, so [`uninstall`]'s drain can
-/// never observe "nothing pending" while a delivery it must wait for is
-/// between the take and the hand-off).
+/// whether a delivery is running right now.
 struct Hand {
     pending: Option<&'static str>,
     armed: bool,
@@ -195,93 +136,246 @@ struct Hand {
     in_flight: bool,
 }
 
-static HAND: Mutex<Hand> = Mutex::new(Hand {
-    pending: None,
-    armed: false,
-    started: false,
-    in_flight: false,
-});
-static WAKE: Condvar = Condvar::new();
-/// Signalled whenever a delivery finishes — what [`uninstall`]'s bounded
-/// drain waits on.
-static DRAIN: Condvar = Condvar::new();
+/// One extension instance's status event publisher: its registry, link,
+/// retained delivery context, request endpoint and emitter hand-off. Two
+/// logical sessions sharing a cell process each own an `Events` and never
+/// share task-status emissions or shutdown.
+#[derive(Clone)]
+pub struct Events {
+    inner: Arc<EventsInner>,
+}
 
-/// Hand one emission to the emitter thread and return at once — the whole
-/// cost of publishing, on ANY path (a task's start/exit, `session_start`,
-/// the request handler): take the lock, remember the reason, wake the
-/// thread. Nothing here waits on a listener, a socket or the emitter.
-///
-/// Latest wins: a reason the emitter has not reached yet is overwritten by
-/// the next one (a status is a state — the newest reason is the truthful
-/// answer, and a request that lands behind a flip still gets a status).
-pub fn publish(cause: &'static str) {
-    // Lock order: never hold `HAND` while taking `DELIVER`.
-    let deliverable = g(&DELIVER).is_some();
-    {
-        let mut hand = g(&HAND);
-        if !hand.armed || !deliverable {
-            return; // no session, or the bus is down: nothing to tell
+struct EventsInner {
+    registry: Registry,
+    link: Option<Arc<crate::ext::link::Link>>,
+    deliver: Mutex<Option<Deliver>>,
+    request_sub: Mutex<Option<Box<dyn Endpoint>>>,
+    hand: Mutex<Hand>,
+    wake: Condvar,
+    drain: Condvar,
+}
+
+impl Events {
+    pub fn new(registry: Registry, link: Option<Arc<crate::ext::link::Link>>) -> Self {
+        Events {
+            inner: Arc::new(EventsInner {
+                registry,
+                link,
+                deliver: Mutex::new(None),
+                request_sub: Mutex::new(None),
+                hand: Mutex::new(Hand {
+                    pending: None,
+                    armed: false,
+                    started: false,
+                    in_flight: false,
+                }),
+                wake: Condvar::new(),
+                drain: Condvar::new(),
+            }),
         }
-        hand.pending = Some(cause);
     }
-    if claim_worker() {
-        std::thread::spawn(worker_loop);
+
+    fn lock_hand(&self) -> MutexGuard<'_, Hand> {
+        g(&self.inner.hand)
     }
-    WAKE.notify_one();
+
+    fn lock_deliver(&self) -> MutexGuard<'_, Option<Deliver>> {
+        g(&self.inner.deliver)
+    }
+
+    fn lock_request_sub(&self) -> MutexGuard<'_, Option<Box<dyn Endpoint>>> {
+        g(&self.inner.request_sub)
+    }
+
+    /// Publish one status now that the agent link is connected.
+    pub fn publish_on_connect(&self) {
+        self.publish(CAUSE_CONNECT);
+    }
+
+    pub fn current(&self, ctx: &Context, cause: &str) -> Value {
+        current_for(&self.inner.registry, ctx, cause)
+    }
+
+    /// Push the current status on [`STATUS_CHANNEL`] over this link. Never
+    /// fails the caller — the trace is the only thing a transport failure
+    /// costs (same contract as `dbg::trace`).
+    pub fn emit(&self, ctx: &Context, cause: &str) {
+        let data = self.current(ctx, cause);
+        let outcome = match &self.inner.link {
+            Some(link) => link.emit(STATUS_CHANNEL, data.clone()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the agent link is not configured",
+            )),
+        };
+        let record = match outcome {
+            Ok(()) => json!({
+                "phase": "event_bus_status", "channel": STATUS_CHANNEL, "cause": cause,
+                "busy": data["busy"], "running": data["running"], "session": data["session"]
+            }),
+            Err(e) => json!({
+                "phase": "event_bus_emit_failed", "channel": STATUS_CHANNEL, "cause": cause,
+                "err": e.to_string()
+            }),
+        };
+        crate::bg::dbg::trace(record);
+    }
+
+    /// Close the currently registered receive endpoint, if any.
+    fn close_request_endpoint(&self) {
+        let old = self.lock_request_sub().take();
+        if let Some(old) = old {
+            old.close();
+        }
+    }
+
+    fn replace_request_endpoint(&self, register: impl FnOnce() -> Option<Box<dyn Endpoint>>) {
+        self.close_request_endpoint();
+        if let Some(endpoint) = register() {
+            *self.lock_request_sub() = Some(endpoint);
+        }
+    }
+
+    /// Hand one emission to the emitter thread and return at once.
+    pub fn publish(&self, cause: &'static str) {
+        let deliverable = self.lock_deliver().is_some();
+        {
+            let mut hand = self.lock_hand();
+            if !hand.armed || !deliverable {
+                return;
+            }
+            hand.pending = Some(cause);
+        }
+        if self.claim_worker() {
+            let inner = Arc::clone(&self.inner);
+            std::thread::spawn(move || worker_loop(inner));
+        }
+        self.inner.wake.notify_one();
+    }
+
+    pub fn busy_listener(&self) -> crate::bg::status::BusyListener {
+        let events = self.clone();
+        Arc::new(move |_busy: bool| events.publish(CAUSE_FLIP))
+    }
+
+    pub fn on_request_endpoint(&self) -> Box<dyn FnOnce() + Send> {
+        match &self.inner.link {
+            Some(link) => {
+                let events = self.clone();
+                link.on(REQUEST_CHANNEL, move |_request| {
+                    events.publish(CAUSE_REQUEST);
+                })
+            }
+            None => Box::new(|| {}),
+        }
+    }
+
+    /// Wire both endpoints for this session: arm the emitter with this
+    /// session's `Context`, start it, register the receive endpoint, install
+    /// the flip listener on this instance's registry, and publish one status.
+    pub fn install(self: &Arc<Self>, ctx: &Context) {
+        let session_ctx = ctx.clone();
+        let this = Arc::clone(self);
+        *self.lock_deliver() = Some(Arc::new(move |cause| this.emit(&session_ctx, cause)));
+        let endpoint = self.clone();
+        self.replace_request_endpoint(move || {
+            Some(Box::new(LinkEndpoint(endpoint.on_request_endpoint())))
+        });
+        self.inner.registry.set_listener(Some(self.busy_listener()));
+        self.lock_hand().armed = true;
+        self.start_worker();
+        self.publish(CAUSE_SESSION_START);
+    }
+
+    /// Disarm and drain this session's event bus (bounded).
+    pub fn uninstall(&self) {
+        self.uninstall_within(DRAIN_TIMEOUT);
+    }
+
+    pub fn uninstall_within(&self, timeout: Duration) {
+        self.inner.registry.set_listener(None);
+        self.close_request_endpoint();
+        {
+            self.lock_hand().armed = false;
+            // Wake an idle worker so it observes the disarm and exits rather
+            // than retaining this EventsInner forever.
+            self.inner.wake.notify_all();
+        }
+        let drained = self.drain_emissions(timeout);
+        *self.lock_deliver() = None;
+        if !drained {
+            crate::bg::dbg::trace(json!({
+                "phase": "event_bus_drain_timeout", "timeout_ms": timeout.as_millis()
+            }));
+        }
+    }
+
+    fn drain_emissions(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut hand = self.lock_hand();
+        loop {
+            // Wait for pending/in-flight to drain AND for the worker to leave
+            // its loop (`started = false`), so a following install starts
+            // exactly one fresh worker and cannot race an exiting old one.
+            if hand.pending.is_none() && !hand.in_flight && !hand.started {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (h, _) = self
+                .inner
+                .drain
+                .wait_timeout(hand, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            hand = h;
+        }
+    }
+
+    fn claim_worker(&self) -> bool {
+        let mut hand = self.lock_hand();
+        if hand.started {
+            return false;
+        }
+        hand.started = true;
+        true
+    }
+
+    fn start_worker(&self) {
+        if self.claim_worker() {
+            let inner = Arc::clone(&self.inner);
+            std::thread::spawn(move || worker_loop(inner));
+        }
+    }
 }
 
-/// Claim the emitter thread if it does not exist yet: the flag is set
-/// under the lock, so exactly one caller ever wins and exactly one thread
-/// runs, whether the first emission comes from `install` or from a test.
-fn claim_worker() -> bool {
-    let mut hand = g(&HAND);
-    if hand.started {
-        return false;
-    }
-    hand.started = true;
-    true
-}
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Ensure the one emitter thread exists (once per process; it idles on the
-/// condvar between emissions and is stopped only by the process going
-/// away — [`uninstall`] disarms the bus, drains what is pending or in
-/// flight, and releases the session's `Context`).
-fn start_worker() {
-    if claim_worker() {
-        std::thread::spawn(worker_loop);
-    }
-}
-
-/// The emitter: take the newest pending reason, deliver it OFF every
-/// plugin path, repeat. A panicking delivery is contained (traced) so one
-/// bad moment cannot kill the bus for the rest of the session.
-fn worker_loop() {
+fn worker_loop(inner: Arc<EventsInner>) {
     loop {
-        // Taking `pending` and raising `in_flight` are ONE critical
-        // section, so the drain below sees a delivery from its start to
-        // its end — never a gap where the emission looks abandoned.
         let cause = {
-            let mut hand = g(&HAND);
+            let mut hand = g(&inner.hand);
             loop {
                 if let Some(cause) = hand.pending.take() {
                     hand.in_flight = true;
                     break cause;
                 }
-                hand = match WAKE.wait(hand) {
+                if !hand.armed && !hand.in_flight {
+                    // Disarmed and drained: exit and release the worker slot.
+                    hand.started = false;
+                    inner.drain.notify_all();
+                    return;
+                }
+                hand = match inner.wake.wait(hand) {
                     Ok(h) => h,
                     Err(p) => p.into_inner(),
                 };
             }
         };
-        // Clone OUT of the lock: a `match` on `g(&DELIVER).clone()`
-        // would keep the mutex guard alive for the whole delivery (a
-        // scrutinee temporary lives until the end of the match), blocking
-        // `publish` and `uninstall` behind a foreign listener.
-        let deliver = g(&DELIVER).clone();
+        let deliver = g(&inner.deliver).clone();
         match deliver {
             Some(deliver) => {
-                // A panicking delivery is contained (traced) so one bad
-                // moment cannot kill the bus for the rest of the session.
                 let panicked =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(cause)))
                         .is_err();
@@ -292,123 +386,13 @@ fn worker_loop() {
                 }
             }
             None => {
-                // Disarmed and drained past this emission (or a test reset
-                // the bus): nothing retains a `Context` to deliver with.
                 crate::bg::dbg::trace(json!({
                     "phase": "event_bus_delivery_dropped", "cause": cause
                 }));
             }
         }
-        // Release the in-flight claim and wake the drain in every case.
-        g(&HAND).in_flight = false;
-        DRAIN.notify_all();
-    }
-}
-
-/// The core seam's listener: a busy-state flip → one hand-off. It never
-/// emits (the emitter thread does), so the task's start/exit path that
-/// fires it is never held by a listener — see [`publish`]. The value the
-/// seam passes is only the trigger: the payload is read fresh when the
-/// emission is delivered.
-pub fn busy_listener() -> crate::bg::status::BusyListener {
-    Arc::new(|_busy: bool| publish(CAUSE_FLIP))
-}
-
-/// Register the RECEIVE endpoint: any event on [`REQUEST_CHANNEL`] is
-/// answered with a status on [`STATUS_CHANNEL`] (`cause:"request"`), from
-/// the emitter thread — the handler itself only publishes, so a requester
-/// is never held by another extension's status listener either.
-///
-/// A requester subscribes to [`STATUS_CHANNEL`] FIRST, then emits the
-/// request — an emission has no return value, the answer is the event it
-/// hears back.
-pub fn on_request_endpoint() -> Box<dyn FnOnce() + Send> {
-    crate::ext::link::on(REQUEST_CHANNEL, |_request| {
-        publish(CAUSE_REQUEST);
-    })
-}
-
-/// Wire both endpoints for this session: arm the emitter with this
-/// session's `Context`, start it, register the receive endpoint (closing
-/// the previous handler first — a reinstall never leaves two live),
-/// install the flip listener on the core seam, and publish one status
-/// right away — a subscriber that arrives before the first task is not
-/// blind. Called from `session_start`; safe to call again.
-pub fn install(ctx: &Context) {
-    let session_ctx = ctx.clone();
-    *g(&DELIVER) = Some(Arc::new(move |cause| emit(&session_ctx, cause)));
-    start_worker();
-    replace_request_endpoint(|| Some(Box::new(LinkEndpoint(on_request_endpoint()))));
-    crate::bg::status::set_listener(Some(busy_listener()));
-    g(&HAND).armed = true;
-    publish(CAUSE_SESSION_START);
-}
-
-/// How long [`uninstall`] waits for the bus to go quiet. The emissions of
-/// a shutdown are a couple of host emits — milliseconds normally; the
-/// bound exists only so a foreign listener that never returns cannot hang
-/// `session_shutdown` forever.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Disarm the bus for this session — the whole shutdown contract:
-///
-/// 1. **no new work**: the flip listener is removed and the receive
-///    endpoint unsubscribed (both handlers, so nothing answers or
-///    publishes afterwards);
-/// 2. **bounded drain**: whatever is pending or already in flight — the
-///    kill loop's last flips — is delivered before anything is released
-///    ([`drain_emissions`]);
-/// 3. **release**: the retained `Context` is dropped, so the session's
-///    context is not pinned by this module any more.
-///
-/// The drain is BOUNDED ([`DRAIN_TIMEOUT`]): if a listener blocks past
-/// it, `uninstall` returns anyway — best-effort past the bound, and the
-/// delivery in flight keeps its own `Arc` clone of the context until it
-/// returns. Called from `session_shutdown` AFTER the running tasks are
-/// killed, so those final flips are not lost.
-pub fn uninstall() {
-    uninstall_within(DRAIN_TIMEOUT);
-}
-
-/// [`uninstall`] with an explicit drain budget (tests shrink it).
-fn uninstall_within(timeout: Duration) {
-    // 1. Disarm first: after this, `publish` refuses every new emission
-    //    (the armed check happens under `HAND`, so no publish can slip a
-    //    new `pending` in behind the drain's back).
-    crate::bg::status::set_listener(None);
-    close_request_endpoint();
-    g(&HAND).armed = false;
-    // 2. Acknowledge the emissions that are pending AND the one in
-    //    flight, then 3. release the retained context.
-    let drained = drain_emissions(timeout);
-    *g(&DELIVER) = None;
-    if !drained {
-        crate::bg::dbg::trace(json!({
-            "phase": "event_bus_drain_timeout", "timeout_ms": timeout.as_millis()
-        }));
-    }
-}
-
-/// Wait (bounded) for the emitter to go quiet: no emission pending and
-/// none in flight. `false` = the budget ran out — the caller releases the
-/// bus anyway (a blocked foreign listener must not hang shutdown), and an
-/// emission the worker has not taken yet is then dropped with the
-/// released `Context` (traced as `event_bus_delivery_dropped`).
-fn drain_emissions(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let mut hand = g(&HAND);
-    loop {
-        if hand.pending.is_none() && !hand.in_flight {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        let (h, _) = DRAIN
-            .wait_timeout(hand, deadline - now)
-            .unwrap_or_else(|p| p.into_inner());
-        hand = h;
+        g(&inner.hand).in_flight = false;
+        inner.drain.notify_all();
     }
 }
 
@@ -419,27 +403,18 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    /// The emitter thread and the hand-off are process-global: serialize
-    /// against each other.
-    static TEST_MU: Mutex<()> = Mutex::new(());
-
-    /// Rearms nothing and leaves no state behind, so a failed assertion
-    /// cannot leak a listener, an arm flag, a delivery or a registered
-    /// endpoint into the next test. The emitter thread itself is
-    /// process-lifetime (started once).
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            crate::bg::status::set_listener(None);
-            close_request_endpoint();
-            g(&HAND).armed = false;
-            g(&HAND).pending = None;
-            *g(&DELIVER) = None;
-        }
+    fn new_events() -> Arc<Events> {
+        Arc::new(Events::new(Registry::new(), None))
     }
 
-    /// Poll `done` until it holds, or fail after `2s` (deliveries run on
-    /// the emitter thread, never on the caller's).
+    fn set_deliver(ev: &Events, deliver: Option<Deliver>) {
+        *ev.lock_deliver() = deliver;
+    }
+
+    fn arm(ev: &Events, value: bool) {
+        ev.lock_hand().armed = value;
+    }
+
     fn wait_for(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done() {
@@ -452,8 +427,6 @@ mod tests {
     fn the_endpoints_are_the_documented_channels() {
         assert_eq!(STATUS_CHANNEL, "kcode-shell:status");
         assert_eq!(REQUEST_CHANNEL, "kcode-shell:status.request");
-        // the send endpoint is a prefix of the receive one only by
-        // coincidence — they must never collapse into one channel
         assert_ne!(STATUS_CHANNEL, REQUEST_CHANNEL);
     }
 
@@ -466,150 +439,100 @@ mod tests {
             assert_eq!(p["running"], 2, "{cause}");
             assert_eq!(p["session"], "sess-1", "{cause}");
             assert_eq!(p["cause"], cause, "{cause}");
-            assert!(
-                p["ts"].as_str().is_some_and(|ts| !ts.is_empty()),
-                "{cause}: an RFC3339 timestamp travels with every status"
-            );
+            assert!(p["ts"].as_str().is_some_and(|ts| !ts.is_empty()));
         }
         let idle = payload(false, 0, "", CAUSE_SESSION_START);
         assert_eq!(idle["busy"], false);
         assert_eq!(idle["running"], 0);
-        assert_eq!(
-            idle["session"], "",
-            "a session-less caller still gets a status"
-        );
+        assert_eq!(idle["session"], "");
     }
 
-    /// `busy` is DERIVED from the `running` list in the same snapshot, so
-    /// the two can never disagree in one payload.
     #[test]
     fn busy_is_derived_from_the_running_list() {
-        let (running, _, _) = Registry::shared().snapshot();
+        let reg = Registry::new();
+        let (running, _, _) = reg.snapshot();
         let p = payload(!running.is_empty(), running.len(), "sess", CAUSE_FLIP);
-        assert_eq!(
-            p["busy"],
-            p["running"].as_u64().unwrap_or(0) > 0,
-            "busy ⇔ running > 0 in one payload"
-        );
+        assert_eq!(p["busy"], p["running"].as_u64().unwrap_or(0) > 0);
     }
 
-    /// THE contract: publishing never waits for a delivery. A listener
-    /// that blocks for 300 ms must not hold the caller — this is the task
-    /// start/exit path, `session_start` and the request handler.
     #[test]
     fn publish_returns_before_the_delivery_does() {
-        let _t = g(&TEST_MU);
-        let _guard = Guard;
+        let ev = new_events();
         let sink = Arc::new(Mutex::new(Vec::new()));
-        *g(&DELIVER) = Some(Arc::new({
-            let sink = sink.clone();
-            move |cause: &'static str| {
-                std::thread::sleep(Duration::from_millis(300));
-                sink.lock().unwrap().push(cause);
-            }
-        }));
-        g(&HAND).armed = true;
-
-        let started = Instant::now();
-        publish(CAUSE_FLIP);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "the publish path must not wait for a delivery: {elapsed:?}"
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let sink = sink.clone();
+                move |cause: &'static str| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    sink.lock().unwrap().push(cause);
+                }
+            })),
         );
-        // …and the emission still arrives, on the emitter thread
+        arm(&ev, true);
+        let started = Instant::now();
+        ev.publish(CAUSE_FLIP);
+        assert!(started.elapsed() < Duration::from_millis(100));
         wait_for("the delivery", || {
             sink.lock().unwrap().contains(&CAUSE_FLIP)
         });
     }
 
-    /// No queue: the pending slot holds ONE reason, so a reason the emitter
-    /// has not reached yet is replaced by the newest. Two flips behind a
-    /// slow delivery collapse into the state they ended at — and a request
-    /// behind them still gets its status.
     #[test]
     fn pending_is_latest_wins_not_a_queue() {
-        let _t = g(&TEST_MU);
-        let _guard = Guard;
-        // A gate the TEST controls: the emitter blocks inside the delivery
-        // until it is released, so the pending slot can only be read after
-        // that — which is exactly the window under test.
+        let ev = new_events();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate_rx));
         let (rec_tx, rec_rx) = mpsc::channel::<&'static str>();
-        *g(&DELIVER) = Some(Arc::new({
-            let gate = gate.clone();
-            move |cause| {
-                let _ = rec_tx.send(cause);
-                let _ = gate.lock().unwrap().recv(); // hold the emitter here
-            }
-        }));
-        g(&HAND).armed = true;
-
-        publish(CAUSE_SESSION_START);
-        // the emitter is now inside that delivery: it recorded the cause
-        // and is waiting on the gate
-        let first = rec_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first delivery");
-        assert_eq!(first, CAUSE_SESSION_START);
-
-        // two more reasons while it is held: the older one is overwritten
-        publish(CAUSE_FLIP);
-        publish(CAUSE_REQUEST);
-        let _ = gate_tx.send(()); // release the first delivery
-        let second = rec_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second delivery");
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let gate = gate.clone();
+                move |cause| {
+                    let _ = rec_tx.send(cause);
+                    let _ = gate.lock().unwrap().recv();
+                }
+            })),
+        );
+        arm(&ev, true);
+        ev.publish(CAUSE_SESSION_START);
         assert_eq!(
-            second, CAUSE_REQUEST,
-            "the newest reason wins; the flip coalesced"
+            rec_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CAUSE_SESSION_START
         );
-
-        // …and nothing else was queued behind it: the emitter is inside
-        // the second delivery (already recorded, now gated)
-        assert!(
-            rec_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-            "one slot, not a queue: no third delivery"
+        ev.publish(CAUSE_FLIP);
+        ev.publish(CAUSE_REQUEST);
+        let _ = gate_tx.send(());
+        assert_eq!(
+            rec_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CAUSE_REQUEST
         );
-        // release the second delivery so the emitter is idle again for the
-        // next test (dropping `gate_tx` would do it; explicit is clearer)
+        assert!(rec_rx.recv_timeout(Duration::from_millis(150)).is_err());
         let _ = gate_tx.send(());
     }
 
-    /// THE shutdown contract: an emission pending across the disarm AND
-    /// the delivery already in flight are BOTH acknowledged before
-    /// `uninstall` returns, only then is the retained `Context` released —
-    /// and everything published afterwards is refused.
     #[test]
     fn uninstall_drains_pending_and_in_flight_then_releases_the_context() {
-        let _t = g(&TEST_MU);
-        let _guard = Guard;
-        // The emitter is held INSIDE a delivery (a gated foreign listener).
-        // A flag, not a token: EVERY delivery waits on it until the test
-        // opens it (a channel token would be consumed by the first one).
+        let ev = new_events();
         let gate_closed = Arc::new(AtomicBool::new(true));
         let (rec_tx, rec_rx) = mpsc::channel::<&'static str>();
-        *g(&DELIVER) = Some(Arc::new({
-            let gate_closed = gate_closed.clone();
-            move |cause| {
-                let _ = rec_tx.send(cause);
-                while gate_closed.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let gate_closed = gate_closed.clone();
+                move |cause| {
+                    let _ = rec_tx.send(cause);
+                    while gate_closed.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
-            }
-        }));
-        g(&HAND).armed = true;
-
-        publish(CAUSE_SESSION_START);
-        let first = rec_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first delivery");
-        assert_eq!(first, CAUSE_SESSION_START); // the emitter is now in flight
-
-        publish(CAUSE_FLIP); // pending across the shutdown — the kill loop's last flip
-                             // …and the gate opens only AFTER `uninstall` has started waiting,
-                             // so the drain really waits for both emissions.
+            })),
+        );
+        arm(&ev, true);
+        ev.publish(CAUSE_SESSION_START);
+        let first = rec_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, CAUSE_SESSION_START);
+        ev.publish(CAUSE_FLIP);
         let releaser = {
             let gate_closed = gate_closed.clone();
             std::thread::spawn(move || {
@@ -617,105 +540,60 @@ mod tests {
                 gate_closed.store(false, Ordering::SeqCst);
             })
         };
-
         let started = Instant::now();
-        uninstall_within(Duration::from_secs(2));
-        let elapsed = started.elapsed();
-        releaser.join().expect("releaser");
-
-        // Both emissions landed before `uninstall` returned — no sender of
-        // the recorder is left, so the channel then reports the disconnect.
+        ev.uninstall_within(Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        releaser.join().unwrap();
         let mut got = vec![first];
         while let Ok(cause) = rec_rx.recv_timeout(Duration::from_millis(200)) {
             got.push(cause);
         }
-        assert_eq!(
-            got,
-            vec![CAUSE_SESSION_START, CAUSE_FLIP],
-            "the pending flip is delivered with the in-flight one"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "drained well within the bound: {elapsed:?}"
-        );
-
-        // The retained context is released, and the bus refuses everything
-        // afterwards (post-uninstall publish = no-op).
-        assert!(
-            g(&DELIVER).is_none(),
-            "the session's Context is not retained"
-        );
-        publish(CAUSE_REQUEST);
+        assert_eq!(got, vec![CAUSE_SESSION_START, CAUSE_FLIP]);
+        assert!(ev.lock_deliver().is_none());
+        ev.publish(CAUSE_REQUEST);
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            g(&HAND).pending,
-            None,
-            "a post-uninstall publish is refused"
-        );
-        assert!(!g(&HAND).in_flight, "…and never starts a delivery");
+        assert_eq!(ev.lock_hand().pending, None);
+        assert!(!ev.lock_hand().in_flight);
     }
 
-    /// The bound: a foreign listener that never returns delays shutdown by
-    /// the drain budget and no longer — `uninstall` still releases the
-    /// context and still refuses new work, and the emitter survives.
     #[test]
     fn uninstall_is_bounded_by_a_listener_that_never_returns() {
-        let _t = g(&TEST_MU);
-        let _guard = Guard;
+        let ev = new_events();
         let gate_closed = Arc::new(AtomicBool::new(true));
         let (rec_tx, rec_rx) = mpsc::channel::<&'static str>();
-        *g(&DELIVER) = Some(Arc::new({
-            let gate_closed = gate_closed.clone();
-            move |cause| {
-                let _ = rec_tx.send(cause);
-                while gate_closed.load(Ordering::SeqCst) {
-                    // a foreign listener that never returns
-                    std::thread::sleep(Duration::from_millis(5));
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let gate_closed = gate_closed.clone();
+                move |cause| {
+                    let _ = rec_tx.send(cause);
+                    while gate_closed.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
-            }
-        }));
-        g(&HAND).armed = true;
-
-        publish(CAUSE_SESSION_START);
-        let first = rec_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("in flight");
-        assert_eq!(first, CAUSE_SESSION_START);
-
+            })),
+        );
+        arm(&ev, true);
+        ev.publish(CAUSE_SESSION_START);
+        assert_eq!(
+            rec_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CAUSE_SESSION_START
+        );
         let started = Instant::now();
-        uninstall_within(Duration::from_millis(250));
+        ev.uninstall_within(Duration::from_millis(250));
         let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(200),
-            "the drain really waits for the bound: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "and gives up at the bound: {elapsed:?}"
-        );
-        assert!(g(&DELIVER).is_none(), "the context is released even so");
-        publish(CAUSE_FLIP); // refused: the bus is down
-
-        // Let the hung delivery finish so the emitter is idle again for
-        // the next test — and prove nothing new was delivered after the
-        // bound expired.
+        assert!(elapsed >= Duration::from_millis(200));
+        assert!(elapsed < Duration::from_secs(2));
+        assert!(ev.lock_deliver().is_none());
+        ev.publish(CAUSE_FLIP);
         gate_closed.store(false, Ordering::SeqCst);
-        wait_for("the emitter to go idle", || !g(&HAND).in_flight);
-        assert!(rec_rx.try_recv().is_err(), "no emission after the disarm");
+        wait_for("the emitter to go idle", || !ev.lock_hand().in_flight);
+        assert!(rec_rx.try_recv().is_err());
     }
 
-    /// Endpoint lifecycle: a reinstall closes the previous handler EXACTLY
-    /// once before the new one registers (never two live — a request must
-    /// not be answered twice), a failed registration leaves nothing
-    /// behind, and closing is idempotent. Driven through the same
-    /// [`replace_request_endpoint`] `install` and `uninstall` use, with a
-    /// counting stand-in (a real `Subscription`'s state is not observable
-    /// from this crate — see [`Endpoint`]).
     #[test]
     fn every_reinstall_and_uninstall_closes_the_previous_handler_once() {
-        let _t = g(&TEST_MU);
-        let _guard = Guard;
-
+        let ev = new_events();
         struct Counted(Arc<AtomicUsize>);
         impl Endpoint for Counted {
             fn close(self: Box<Self>) {
@@ -728,40 +606,102 @@ mod tests {
         };
         let (first, first_closes) = counted();
         let (second, second_closes) = counted();
-
-        // first wiring: nothing closed yet
-        replace_request_endpoint(|| Some(Box::new(first)));
+        ev.replace_request_endpoint(|| Some(Box::new(first)));
         assert_eq!(first_closes.load(Ordering::SeqCst), 0);
-
-        // reinstall: the old handler goes BEFORE the new one registers
-        replace_request_endpoint(|| Some(Box::new(second)));
-        assert_eq!(
-            first_closes.load(Ordering::SeqCst),
-            1,
-            "the previous handler is unsubscribed"
-        );
-        assert_eq!(
-            second_closes.load(Ordering::SeqCst),
-            0,
-            "the new one is live"
-        );
-
-        // a failed registration (the `Err` path `install` maps to `None`)
-        // still closes the old handler and leaves no slot behind
-        replace_request_endpoint(|| None);
+        ev.replace_request_endpoint(|| Some(Box::new(second)));
+        assert_eq!(first_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(second_closes.load(Ordering::SeqCst), 0);
+        ev.replace_request_endpoint(|| None);
         assert_eq!(second_closes.load(Ordering::SeqCst), 1);
-        assert!(
-            g(&REQUEST_SUB).is_none(),
-            "no handler survives a failed registration"
-        );
+        assert!(ev.lock_request_sub().is_none());
+        ev.close_request_endpoint();
+        ev.close_request_endpoint();
+        assert_eq!(second_closes.load(Ordering::SeqCst), 1);
+    }
 
-        // idempotent: closing again never closes twice
-        close_request_endpoint();
-        close_request_endpoint();
-        assert_eq!(
-            second_closes.load(Ordering::SeqCst),
-            1,
-            "never closed twice"
+    #[test]
+    fn uninstall_exits_worker_and_reinstall_starts_one_fresh_worker() {
+        let ev = new_events();
+        let first = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let second = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let sink = first.clone();
+                move |cause| sink.lock().unwrap().push(cause)
+            })),
         );
+        arm(&ev, true);
+        ev.start_worker();
+        ev.publish(CAUSE_SESSION_START);
+        wait_for("first delivery", || {
+            first.lock().unwrap().contains(&CAUSE_SESSION_START)
+        });
+        ev.uninstall();
+        {
+            let hand = ev.lock_hand();
+            assert!(!hand.started, "worker must exit after uninstall");
+            assert!(hand.pending.is_none());
+            assert!(!hand.in_flight);
+        }
+        // Reinstall (same logical events instance): a fresh worker is claimed
+        // and delivers to the new sink; the old worker does not run again.
+        set_deliver(
+            &ev,
+            Some(Arc::new({
+                let sink = second.clone();
+                move |cause| sink.lock().unwrap().push(cause)
+            })),
+        );
+        arm(&ev, true);
+        ev.start_worker();
+        ev.publish(CAUSE_REQUEST);
+        wait_for("fresh worker delivery", || {
+            second.lock().unwrap().contains(&CAUSE_REQUEST)
+        });
+        assert_eq!(first.lock().unwrap().len(), 1);
+        ev.uninstall();
+        assert!(!ev.lock_hand().started);
+    }
+
+    #[test]
+    fn two_events_instances_keep_separate_status_and_deliveries() {
+        let a = new_events();
+        let b = new_events();
+        let a_sink = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let b_sink = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        set_deliver(
+            &a,
+            Some(Arc::new({
+                let sink = a_sink.clone();
+                move |cause| sink.lock().unwrap().push(cause)
+            })),
+        );
+        set_deliver(
+            &b,
+            Some(Arc::new({
+                let sink = b_sink.clone();
+                move |cause| sink.lock().unwrap().push(cause)
+            })),
+        );
+        arm(&a, true);
+        arm(&b, true);
+        a.publish(CAUSE_FLIP);
+        wait_for("A delivery", || {
+            a_sink.lock().unwrap().contains(&CAUSE_FLIP)
+        });
+        assert!(b_sink.lock().unwrap().is_empty(), "A's event reached B");
+        b.publish(CAUSE_REQUEST);
+        wait_for("B delivery", || {
+            b_sink.lock().unwrap().contains(&CAUSE_REQUEST)
+        });
+        assert!(!a_sink.lock().unwrap().contains(&CAUSE_REQUEST));
+        a.uninstall();
+        assert!(b.lock_hand().armed);
+        assert!(b.lock_deliver().is_some());
+        b.publish(CAUSE_SESSION_START);
+        wait_for("B after A uninstall", || {
+            b_sink.lock().unwrap().contains(&CAUSE_SESSION_START)
+        });
     }
 }

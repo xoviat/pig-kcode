@@ -50,9 +50,10 @@ func resolveModelTier(param any, agentModel string) (string, error) {
 	return normalizeModelTier(agentModel)
 }
 
-// concreteModel is the model a child actually spawns with: "" for the default
-// tier — the child runs with pig's own default model, no --model flag — or the
-// reasoning model the pig-whoami config names for the reasoning tier.
+// concreteModel is the legacy RPC argv model spelling: "" for the default tier
+// (the old child CLI selected pig's default) or the reasoning model the
+// pig-whoami config names. SDK launches resolve the concrete default model in
+// launch.go's resolveTierModel instead.
 func concreteModel(ctx sdk.Context, tier string) (string, error) {
 	if tier == modelDefault {
 		return "", nil
