@@ -62,9 +62,9 @@ type WorkerWake struct {
 }
 
 type workerWakeSession struct {
-	reasons *awake.Reasons
-	ctx     sdk.Context
-	active  int
+	reasons  *awake.Reasons
+	settings func() awake.Settings
+	active   int
 }
 
 // AcquireWorker adds one worker hold to the current session and returns its
@@ -80,7 +80,7 @@ func (w *WorkerWake) AcquireWorker() func() {
 		w.mu.Unlock()
 		return func() {}
 	}
-	settings := readSettings(s.ctx)
+	settings := s.settings()
 	if !settings.Enabled {
 		w.mu.Unlock()
 		return func() {}
@@ -106,9 +106,23 @@ func (w *WorkerWake) AcquireWorker() func() {
 	}
 }
 
-func (w *WorkerWake) setSession(reasons *awake.Reasons, ctx sdk.Context) {
+// replaceSession installs next for a session_start, replacing old. A
+// replacement session can reuse this extension instance while the previous
+// Reasons still holds run, task, or worker reasons on the shared engine:
+// detach the controller first, clear the old Reasons so the engine is
+// released, and only then make the new session available for acquisitions.
+// Clearing old before installing next also keeps a concurrent new acquisition
+// from racing the old hold's release.
+func (w *WorkerWake) replaceSession(old, next *awake.Reasons, settings func() awake.Settings) {
+	if settings == nil {
+		settings = func() awake.Settings { return awake.DefaultSettings() }
+	}
 	w.mu.Lock()
-	w.sess = &workerWakeSession{reasons: reasons, ctx: ctx}
+	w.sess = nil // stale releases and acquisitions from old become no-ops
+	if old != nil && old != next {
+		old.Clear()
+	}
+	w.sess = &workerWakeSession{reasons: next, settings: settings}
 	w.mu.Unlock()
 }
 
@@ -143,6 +157,14 @@ func RegisterWithWake(ext *sdk.Extension) *WorkerWake {
 	var linkSess *link.Session
 
 	ext.OnSessionStart(func(ctx sdk.Context, _ map[string]any) (any, error) {
+		// A replacement session_start can reuse this extension instance: stop
+		// the old subscription and release the old Reasons before installing
+		// the new session so the shared engine is never stranded by the old
+		// instance and a new acquisition cannot race its release.
+		if w := watcher.Swap(nil); w != nil {
+			w.Stop()
+		}
+		oldReasons := reasons.Swap(nil)
 		var sess *link.Session
 		if sid, err := ctx.SessionManager().GetSessionID(); err == nil && sid != "" {
 			if s, err := link.StartSession(sid); err == nil {
@@ -163,8 +185,8 @@ func RegisterWithWake(ext *sdk.Extension) *WorkerWake {
 				ctx.ClearStatus(statusKey)
 			}
 		})
+		wake.replaceSession(oldReasons, r, func() awake.Settings { return readSettings(ctx) })
 		reasons.Store(r)
-		wake.setSession(r, ctx)
 		settings := readSettings(ctx)
 		if !settings.Enabled {
 			return nil, nil
