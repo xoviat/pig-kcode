@@ -770,14 +770,46 @@ var sgrSequence = regexp.MustCompile("\x1b" + `\[[0-9;:?]*[ -/]*[@-~]`)
 // parts so a trailing break still ends the row.
 var lineBreak = regexp.MustCompile(`\r\n?|\n`)
 
-// visibleWidth is a string's display width: escape sequences are zero (pi-tui counts double-width runes as two; rune
-// count is the port's approximation).
+// pi-tui expands every visible tab to a fixed three spaces (widthx.VisibleWidth and
+// NormalizeTerminalOutput). The host paints that expansion, so measuring a raw tab as one
+// rune lets a tabbed row grow past the frame and lose its right border when the host clips it.
+const fleetTabExpansion = "   "
+
+// expandTabs expands visible tabs to pi-tui's fixed width while leaving ANSI escape sequences intact.
+func expandTabs(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2*strings.Count(s, "\t"))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			if loc := sgrSequence.FindStringIndex(s[i:]); loc != nil {
+				b.WriteString(s[i : i+loc[1]])
+				i += loc[1]
+				continue
+			}
+		}
+		if s[i] == '\t' {
+			b.WriteString(fleetTabExpansion)
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// visibleWidth is a string's display width: escape sequences are zero and tabs expand like pi-tui's
+// widthx (pi-tui counts double-width runes as two; rune count is the port's approximation).
 func visibleWidth(s string) int {
-	return utf8.RuneCountInString(sgrSequence.ReplaceAllString(s, ""))
+	return utf8.RuneCountInString(sgrSequence.ReplaceAllString(expandTabs(s), ""))
 }
 
 // truncVisible cuts a string at display width, keeping its escape sequences so styling still closes.
 func truncVisible(s string, width int) string {
+	s = expandTabs(s)
 	if visibleWidth(s) <= width {
 		return s
 	}
@@ -825,6 +857,7 @@ func wrapPlain(s string, width int) []string {
 	if width < 1 {
 		width = 1
 	}
+	s = expandTabs(s)
 	if !strings.ContainsAny(s, "\r\n") {
 		return wrapPlainRow(s, width)
 	}

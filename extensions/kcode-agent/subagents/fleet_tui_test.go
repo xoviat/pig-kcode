@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MichaelKinsy/pigpen/components/pitui/widthx"
 )
 
 type plainTheme struct{}
@@ -75,6 +77,18 @@ func TestFleetInspectorRosterAndDetailLookLikeTheOriginal(t *testing.T) {
 		"╰" + space("─", 128) + "╯",
 	}
 	eq(t, got, want, "roster and detail")
+}
+
+// pi-tui paints a tab as three spaces (widthx.VisibleWidth/NormalizeTerminalOutput). The fleet helpers
+// must measure and emit the same expansion; otherwise a tabbed line grows past the frame and the host
+// clips its right border.
+func TestFleetInspectorWidthHelpersExpandTabsLikePitui(t *testing.T) {
+	eq(t, visibleWidth("a\tb"), 5, "tab width")
+	eq(t, visibleWidth("\x1b[31ma\tb\x1b[0m"), 5, "styled tab width")
+	eq(t, expandTabs("\x1b[31ma\tb\x1b[0m"), "\x1b[31ma   b\x1b[0m", "expand visible tabs, not ansi")
+	eq(t, truncVisible("a\tb", 4), "a   ", "truncated tab")
+	eq(t, fit("a\tb", 6), "a   b ", "fit tab")
+	eq(t, wrapPlain("a\tb", 5), []string{"a   b"}, "wrap tab")
 }
 
 func TestFleetInspectorNarrowTerminal(t *testing.T) {
@@ -248,6 +262,40 @@ func TestFleetInspectorRenderedLinesCarryNoBareControlBytes(t *testing.T) {
 	// The CRLF join is content the reader should still see, minus the control bytes.
 	if !strings.Contains(strings.Join(c.detailLines(200), "\n"), "Success: no issues found in 39 source files") {
 		t.Errorf("the tool result text is missing:\n%s", strings.Join(c.detailLines(200), "\n"))
+	}
+}
+
+// A bash result's source line carries a literal tab after file:line (rg -n of Go source). With tab width
+// undercounted, the fleet helpers padded one row too little, the host expanded the tab by two columns and
+// clipped the right border. Render must expand the tab before measuring, keeping every frame row at width.
+func TestFleetInspectorTabbedBashOutputKeepsTheRightBorder(t *testing.T) {
+	fleet.reset()
+	t.Cleanup(fleet.reset)
+	dir := tmp(t)
+	session := filepath.Join(dir, "1_c1.jsonl")
+	tabbed := `extensions/kcode-agent/subagents\\run_test.go:72:\t_, _, err = runAgent(nil, \".\", &AgentConfig{Name: \"a\", SystemPromptMode: \"replace\"}, \"bad\", \"\")`
+	writeFile(t, session, transcriptFixture+
+		`{"type":"message","id":"m7","timestamp":"2024-01-01T00:00:06Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_2","name":"bash","arguments":{"command":"rg -n runAgent"}}],"stopReason":"toolUse","model":"p/m","usage":{"totalTokens":10}}}`+"\n"+
+		`{"type":"message","id":"m8","timestamp":"2024-01-01T00:00:07Z","message":{"role":"toolResult","toolCallId":"call_2","toolName":"bash","content":[{"type":"text","text":"`+tabbed+`"}],"isError":false,"durationMs":400}}`+"\n")
+	r := fleet.beginRun("single", "scout", "find it", "/work")
+	s := r.addStep("scout", "find it", "")
+	s.state = stateRunning
+	s.startedAt = time.Unix(1700000000, 0)
+	s.sessionDir, s.sessionID = dir, "c1"
+	c := inspectorFor(t, 51) // same geometry as the 209-column overlay: detailWidth = 149
+	c.refreshSnapshotLocked()
+
+	lines := c.Render(198)
+	if !strings.Contains(strings.Join(lines, "\n"), "run_test.go:72:") {
+		t.Fatalf("the tabbed bash line is missing from the frame: %q", lines)
+	}
+	for i, line := range lines {
+		if strings.ContainsAny(line, "\r\n\t") {
+			t.Fatalf("row %d emitted a bare control byte: %q", i, line)
+		}
+		if got := widthx.VisibleWidth(line); got != 198 {
+			t.Errorf("row %d width = %d, want 198 (the host would clip the right border): %q", i, got, line)
+		}
 	}
 }
 
