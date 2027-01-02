@@ -7,6 +7,12 @@
 //! - **bare** (`danger-full-access`): `std::process` with `CREATE_NO_WINDOW`
 //!   and piped output feeding the same log/event pumps as confined jobs.
 //!
+//! Both backends give the child stdin EOF: bare connects `Stdio::null()`, and
+//! confined drops the untaken `MxcProcess` stdin pipe immediately after spawn.
+//! The mxc backends only close untaken stdin inside `wait()`, which this module
+//! defers until after an external OS exit notification — leaving it open would
+//! hang every command that reads stdin (rg without a path, `cat`, ...).
+//!
 //! Every spawn joins (or falls back around) a `KILL_ON_JOB_CLOSE` job object,
 //! so `bg_stop` / session shutdown / a hard extension death take the whole
 //! tree with them. Job/process handles are deliberately **never closed**
@@ -597,6 +603,10 @@ fn spawn_attempt(request: &ContainerRequest) -> Result<Started, String> {
     let pid = proc.id();
     let stdout = proc.take_stdout();
     let stderr = proc.take_stderr();
+    // Jobs never feed stdin: drop our write end now so the child reads EOF.
+    // mxc's wait() would close it, but the watcher only calls wait() AFTER the
+    // external exit notification — too late for a child blocked on stdin.
+    let _ = proc.take_stdin();
     let killed = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(ExitState::new());
     #[cfg(windows)]
@@ -1979,6 +1989,68 @@ mod tests {
     fn bash_or_skip() -> Option<String> {
         let shell = crate::runner::shell::resolve().ok()?;
         crate::runner::shell::is_bash_exe(&shell).then_some(shell)
+    }
+
+    /// A shell for a real confined spawn: Git Bash on Windows, `/bin/sh`
+    /// elsewhere. `None` only when Windows has no `bash.exe`.
+    fn confined_shell_or_skip() -> Option<String> {
+        #[cfg(windows)]
+        {
+            bash_or_skip()
+        }
+        #[cfg(not(windows))]
+        {
+            Some("/bin/sh".to_string())
+        }
+    }
+
+    /// Regression: every confined spawn hands the child EOF on stdin. The mxc
+    /// backends only close untaken stdin inside `wait()`, which the watcher
+    /// defers until after external exit detection — unless spawn_attempt drops
+    /// the stdin pipe immediately, a command blocked on stdin never exits.
+    #[test]
+    fn confined_spawn_closes_stdin() {
+        let _lock = testbench::serialize();
+        let Some(shell) = confined_shell_or_skip() else {
+            eprintln!("SKIP: no bash.exe available on this host");
+            return;
+        };
+        let dir = log_dir("pi-proc-confined-stdin");
+        let cwd = dir.to_string_lossy().into_owned();
+        let log = dir.join("job.log");
+        // `read` blocks until EOF (or a newline, never sent); `|| true` turns
+        // EOF's nonzero status into exit 0.
+        let argv = vec![shell, "-c".into(), "read line || true".into()];
+        let roots = crate::policy::writable_roots(crate::policy::Mode::WorkspaceWrite, &cwd, &[]);
+        let req = request::build_request(&argv, &cwd, &[], &roots);
+        let spec = Spec {
+            argv,
+            cwd,
+            env_extra: vec![],
+            log_path: log.to_string_lossy().into_owned(),
+            request: Some(req),
+            startup: None,
+            cleanup: vec![],
+        };
+        let h = match Handle::start(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("SKIP: confined spawn unavailable: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let exit = match h.wait_timeout(Duration::from_secs(10)) {
+            Some(exit) => exit,
+            None => {
+                h.kill();
+                let _ = h.wait_timeout(Duration::from_secs(5));
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("confined child blocked on stdin: EOF was never delivered");
+            }
+        };
+        assert_eq!(exit.code, 0, "stdin-reading command failed: {exit:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// End-to-end on a Windows host that has a `bash.exe`: the payload's own
